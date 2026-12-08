@@ -1841,11 +1841,22 @@
       const row = col.querySelector('.star-ratings-static');
       return row ? rowGameId(row) : null;
     };
+    // v1.8.2: on bare sorted views there is no [data-rating]; derive the server
+    // half-star from the row's own rendered width (%), else its rating link.
+    const serverStarsOf = col => {
+      const rated = col.querySelector('[data-rating]');
+      if (rated) return (parseFloat(rated.getAttribute('data-rating')) || 0) / 2;
+      const top = col.querySelector('.star-ratings-static .stars-top');
+      const width = top && top.style.width;
+      if (width && /%$/.test(width)) return parseFloat(width) / 20; // width% = stars/5*100
+      const link = col.querySelector('a[href*="rating:"]');
+      const lm = link && /rating:(\d+)/.exec(link.getAttribute('href'));
+      return lm ? parseInt(lm[1], 10) / 2 : 0;
+    };
     const ids = cols.map(gidOfCol).filter(Boolean);
     const key = cols.map(c => {
       const gid = gidOfCol(c);
-      const rated = c.querySelector('[data-rating]');
-      return gid + ':' + (rated ? rated.getAttribute('data-rating') : '');
+      return gid + ':' + serverStarsOf(c);
     }).join(',');
     const apply = () => {
       const ranked = cols.map((col, i) => {
@@ -1876,8 +1887,7 @@
         const gid = gidOfCol(col);
         if (gid == null) return;
         const lv = validStoredStars(items ? items[starsKey(gid)] : null);
-        const rated = col.querySelector('[data-rating]');
-        const sv = rated ? (parseFloat(rated.getAttribute('data-rating')) || 0) / 2 : 0;
+        const sv = serverStarsOf(col);
         exactStars.set(gid, lv != null ? lv : (sv > 0 ? sv : null));
       });
       apply();
@@ -1904,7 +1914,10 @@
     return [...document.querySelectorAll('.top-tooltip')].filter(col => {
       const a = col.querySelector('a[href]');
       const href = (a && a.getAttribute('href')) || '';
-      return href.startsWith(ownPrefix) && /rating:\d+/.test(href);
+      // v1.8.2: usernames can be percent-encoded in hrefs - compare decoded.
+      let path = href;
+      try { path = decodeURIComponent(href); } catch (_) {}
+      return path.startsWith(ownPrefix) && /rating:\d+/.test(path);
     });
   }
 
@@ -1951,6 +1964,7 @@
         const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
         const n = m ? parseInt(m[1], 10) : 0;
         if (n < 1 || n > 10) return;
+        a.__qsQc = qc; // v1.8.2: current snapshot for the hover handler
         a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
         let bars = [...a.querySelectorAll('.bar-h')];
         if (bars.length < 2) {
@@ -1979,6 +1993,9 @@
             const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
             // v1.8.1: 0.25 is no longer a rating - the lowest slot reads 0.5.
             const qi = Math.max(2, qiRaw);
+            // v1.8.2: read the CURRENT snapshot from the anchor - the closure's qc
+            // is stale after an in-page re-rating (storage change re-runs the pass).
+            const qcNow = a.__qsQc || qc;
             // v1.7.6: resolve the popper robustly: the reference's own
             // aria-describedby link first (per tippy's wiring), then any
             // actually-visible tippy box (computed style, not an inline regex).
@@ -2000,8 +2017,8 @@
             };
             const content = findContent();
             if (!content) return;
-            const cnt = qc[qi] || 0;
-            const total = qc.reduce((x, y) => x + y, 0) || 1;
+            const cnt = qcNow[qi] || 0;
+            const total = qcNow.reduce((x, y) => x + y, 0) || 1;
             const stars = qi / 4;
             const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
             content.textContent = cnt + ' | ' + shown + ' \u2605 Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
@@ -2173,6 +2190,7 @@
     // pending async work must not cross a navigation boundary — bump the epoch
     // so in-flight storage reads/renders from the old page are dropped.
     selfUsernameCache = undefined;
+    accountScope = ''; // v1.8.2: a Turbo navigation may land on another account/context
     interactionEpoch++;
     // v1.6.2: sort cache/requests must not cross a navigation either.
     exactKey = '';
