@@ -1741,15 +1741,19 @@
         // v1.5.4 (parity BUG-V153-2): resolve the advertised next against the
         // CURRENT page (relative src), and decide on the resolved URL, not on
         // nextSrc merely being truthy.
+        // v1.5.5 (race sign-off #1): resolve against the URL actually FETCHED
+        // (the collection root), not the subpage the viewer happens to be on.
         let next = null;
         if (nextSrc) {
           try {
-            const u = new URL(nextSrc, location.href);
+            const u = new URL(nextSrc, new URL(url, location.href));
             if (u.origin === location.origin) next = u.pathname + u.search;
-          } catch (_) { /* advertised but unusable -> stop below */ }
+          } catch (_) { /* advertised but unusable -> truncation below */ }
         }
         if (!next) {
-          if (nextSrc) break; // advertised next unusable: never guess further
+          // v1.5.5 (race sign-off #2): an advertised next we cannot follow means
+          // the collection MAY continue: treat as truncation, never as complete.
+          if (nextSrc) return null;
           if (seenIds.size === 0) break; // empty page: collection ended
           if (!newIds) break; // duplicate-only, nothing advertised: stop
         }
@@ -1866,6 +1870,8 @@
     if (target.parentElement) {
       try { target.parentElement.insertBefore(panel, target); }
       catch (err) { console.error(LOG, 'graph insert failed:', err); panel.remove(); }
+    } else {
+      panel.remove(); // v1.5.5: no parent -> don't keep a detached node
     }
   }
 
@@ -1991,6 +1997,8 @@
       // v1.5.4 (race verdict #3): same containment as the graph insert.
       try { target.parentElement.insertBefore(row, target); }
       catch (err) { console.error(LOG, 'filter insert failed:', err); row.remove(); }
+    } else {
+      row.remove(); // v1.5.5: no parent -> don't keep a detached node
     }
   }
 
