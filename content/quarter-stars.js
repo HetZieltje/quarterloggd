@@ -1,0 +1,1939 @@
+/* Backloggd Quarter Stars — content script
+ *
+ * Replaces Backloggd's native half-star rating widget with a quarter-star (0.25)
+ * version that looks identical: same FontAwesome glyph, font, size and colors are
+ * mirrored at runtime from the native widget's computed styles, so the clone is
+ * visually indistinguishable from the site's own widget in every context
+ * (game page, log modal, log sidebar).
+ *
+ * Submission: POST /rate/{gameId}  body rating=<stars*2> (site scale 0-10),
+ * headers X-CSRF-Token + X-Requested-With.  Clear: DELETE /delete-rating/{logId}.
+ */
+(() => {
+  'use strict';
+  if (window.__bgdQSLoaded) return;
+  window.__bgdQSLoaded = true;
+
+  const LOG = '[BQD]';
+  const EXT_VERSION = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest)
+    ? chrome.runtime.getManifest().version
+    : 'dev';
+  // Stamp the version on <html> so the MAIN-world bridge (and the user's
+  // console) can read it synchronously: document.documentElement.dataset.bgdQsVersion
+  document.documentElement.dataset.bgdQsVersion = EXT_VERSION;
+  const FALLBACK_GLYPH = '\uF005'; // FontAwesome solid star
+
+  // gameId -> { stars:number, logId:string|null, busy:boolean }
+  const state = new Map();
+  // gameId -> number|null (hover preview in stars, 0.25 steps)
+  const previews = new Map();
+  // Bumped on every user interaction (click/submit/clear). Async work that
+  // captured an older epoch (storage reads in initGame, revalidation timers)
+  // must not overwrite state the user changed meanwhile.
+  let interactionEpoch = 0;
+
+  /* ---------------- storage ---------------- */
+  // F10 hardening (v1.3.14, audit Race#7): storageGet returns a DISCRIMINATED
+  // result — {ok:true, value, present} vs {ok:false}. A failed read must never be
+  // mistaken for an absent key: callers that infer "no rating" from null would
+  // zero live state on a transient error (the v1.3.9 over-wipe class of bug).
+  // v1.3.17 (race N4): `present` separates an ABSENT key from a key-present null
+  // on successful reads (proof-of-absence callers must use it, not value==null).
+  // KNOWN LIMITATION (Race#14, deferred): storageSet/storageRemove still resolve
+  // regardless of lastError and writes are not serialized per game — we rely on
+  // Chrome's per-extension FIFO completion ordering for set/remove issued in JS
+  // order. F1's opSeq gates WHICH writes are issued, not their persistence order.
+  const storageGet = key => new Promise(res => {
+    try {
+      chrome.storage.local.get([key], items => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          console.warn(LOG, 'storageGet failed:', chrome.runtime.lastError.message);
+          res({ ok: false });
+          return;
+        }
+        res({
+          ok: true,
+          value: items && items[key] != null ? items[key] : null,
+          // v1.3.17 (race N4): value==null cannot distinguish ABSENT from a
+          // key-present null. Conservative callers (proof-of-absence) need this.
+          present: !!(items && Object.prototype.hasOwnProperty.call(items, key)),
+        });
+      });
+    } catch (_) { res({ ok: false }); }
+  });
+  const storageSet = (key, val) => new Promise(res => {
+    try {
+      chrome.storage.local.set({ [key]: val }, () => {
+        if (chrome.runtime && chrome.runtime.lastError) console.warn(LOG, 'storageSet failed:', chrome.runtime.lastError.message);
+        res();
+      });
+    } catch (_) { res(); }
+  });
+  const storageRemove = key => new Promise(res => {
+    try {
+      chrome.storage.local.remove([key], () => {
+        if (chrome.runtime && chrome.runtime.lastError) console.warn(LOG, 'storageRemove failed:', chrome.runtime.lastError.message);
+        res();
+      });
+    } catch (_) { res(); }
+  });
+  const logKey = gameId => `bgd_qs_log_${gameId}`;
+  const starsKey = gameId => `bgd_qs_stars_${gameId}`;
+
+  /* ---------------- page helpers ---------------- */
+  const csrf = () => {
+    const m = document.querySelector('meta[name="csrf-token"]');
+    return m ? m.content : '';
+  };
+
+  // Mirror the native widget's rendering: glyph char, font, size AND colors,
+  // so the clone is indistinguishable from the site's own widget.
+  function mirrorMetrics(field) {
+    let glyph = FALLBACK_GLYPH;
+    let fontFamily = 'FontAwesome';
+    let fontSize = '1.7rem';
+    let baseColor = '';
+    let fillColor = '';
+    const label = field && field.querySelector('label');
+    if (label) {
+      const cs = getComputedStyle(label, '::before');
+      const c = (cs.content || '').replace(/^["']|["']$/g, '');
+      if (c && c !== 'none' && c !== 'normal' && c !== 'attr()') glyph = c;
+      if (cs.fontFamily) fontFamily = cs.fontFamily;
+      if (cs.fontSize) fontSize = cs.fontSize;
+    }
+    // Unchecked (base) color: computed color of an unchecked label. The modal's
+    // radios carry no star-radio class, so match any radio in the field (both
+    // callers only ever pass a confirmed rating widget).
+    const fieldRadios = field ? [...field.querySelectorAll('input[type="radio"]')] : [];
+    // v1.3.19 (race N1): exact attribute matching instead of interpolating ids
+    // into CSS selectors (radio ids are site-controlled but the pattern is the
+    // same injection class).
+    const labelFor = r => r ? [...field.querySelectorAll('label')].find(l => l.htmlFor === r.id) : null;
+    const unchecked = fieldRadios.find(r => !r.checked);
+    if (unchecked) {
+      const lab = labelFor(unchecked) || unchecked.nextElementSibling;
+      const target = lab || label;
+      if (target) baseColor = getComputedStyle(target).color;
+    }
+    // Checked (fill) color: prefer the site's theme variable, fall back to a
+    // checked label's computed color, then a sane default.
+    fillColor = cssVar('--back-pink-dk');
+    if (!fillColor) {
+      const checked = fieldRadios.find(r => r.checked);
+      if (checked) {
+        const lab = labelFor(checked) || checked.nextElementSibling;
+        if (lab) fillColor = getComputedStyle(lab).color;
+      }
+    }
+    if (!fillColor) fillColor = '#e05c5c';
+    return { glyph, fontFamily, fontSize, baseColor, fillColor };
+  }
+
+  function cssVar(name) {
+    try {
+      const v = getComputedStyle(document.documentElement).getPropertyValue(name);
+      return v ? v.trim() : '';
+    } catch (_) { return ''; }
+  }
+
+  // Current rating in stars (0-5) from the native widget's checked radio.
+  function readNativeStars(field) {
+    const checked = field.querySelector('input.star-radio:checked');
+    if (!checked) return 0;
+    const v = parseFloat(checked.value);
+    return Number.isFinite(v) ? v / 2 : 0; // site scale 0-10 -> stars 0-5
+  }
+
+  function gameIdOf(field) {
+    const radio = field.querySelector('input.star-radio');
+    if (radio) {
+      const m = /^rating_(\d+)$/.exec(radio.name || '');
+      if (m) return m[1];
+    }
+    const meta = document.querySelector('#game-page-meta[data-game-id]');
+    if (meta && radio) return meta.dataset.gameId;
+    return null; // e.g. filter-sidebar fields: not a submittable rating widget
+  }
+
+  /* ---------------- state ---------------- */
+  // v1.3.27 (race NEW-1/NEW-2): remove a persisted log id only if it still is
+  // the id this operation proved gone. A concurrent initGame/adoption may have
+  // persisted a different LIVE id for the same game; that must never be erased.
+  function removeLogKeyIfMatches(gameId, expectedId) {
+    storageGet(logKey(gameId)).then(r => {
+      if (!r.ok || String(r.value) !== String(expectedId)) return;
+      // v1.3.28 (race NEW-1): the read is a snapshot from an earlier turn. An
+      // adoption may have persisted a DIFFERENT live id since (it also updates
+      // memory synchronously), so never remove over it. If the adoption lands
+      // after this callback, FIFO orders its set after our remove anyway.
+      const cur = state.get(gameId);
+      if (cur && cur.logId != null && String(cur.logId) !== String(expectedId)) return;
+      storageRemove(logKey(gameId));
+    });
+  }
+
+  // Strict stored rating parser (Race v1.3.15 NEW-5): storage values are written by
+  // this extension as plain numbers, so accept ONLY a finite number in (0, 5].
+  // Number(...) coercion would admit true, '4.25', ['4.25'], '0x1' and Infinity
+  // from corrupted/foreign storage and render them as ratings.
+  function validStoredStars(v) {
+    const n = typeof v === 'number' ? v : NaN;
+    // v1.3.25 (surface NEW-3): quarter alignment is part of the contract every
+    // writer follows; a non-quarter finite value is corrupt/foreign data.
+    return Number.isFinite(n) && n > 0 && n <= 5 && Number.isInteger(n * 4) ? n : null;
+  }
+
+  function seedState(gameId, nativeStars) {
+    let s = state.get(gameId);
+    if (!s) { s = { stars: 0, logId: null, busy: false, opSeq: 0 }; state.set(gameId, s); }
+    // Seed from the server render ONLY when we hold nothing better. The site's
+    // checked radio is FLOORED (integers/halves), so a live in-memory value with
+    // quarter precision must survive re-seeds — Turbo re-renders of an upgraded
+    // field, modal upgrades of an already-rated game, scan() revisits. The old
+    // unconditional `nativeStars > 0 ? nativeStars : s.stars` clobbered a live
+    // 4.25 back to the floored 4 whenever any widget re-created (audit F2).
+    // initGame() reconciles against chrome.storage afterwards and owns the
+    // stored-vs-native decision; this function must not pre-empt it.
+    if (!(s.stars > 0) && nativeStars > 0) s.stars = nativeStars;
+    return s;
+  }
+
+  // Per-game operation sequence (audit F1): every user-initiated mutation of a
+  // game's rating — game-page submit, modal click, clear, stale wipe — takes the
+  // next number. Async continuations that captured an older op must not write
+  // state/storage/rows after a newer action for the SAME game landed. Scoped per
+  // game on purpose: a global epoch would let an unrelated game's click abort an
+  // in-flight submit's persistence (losing its game_log_id capture).
+  function nextOp(gameId) {
+    const s = seedState(gameId, 0);
+    s.opSeq = (s.opSeq || 0) + 1;
+    return s.opSeq;
+  }
+
+  function setStateStars(gameId, stars) {
+    const s = state.get(gameId);
+    if (s) s.stars = stars;
+    renderAll(gameId);
+  }
+
+  // v1.3.18 (race F3 partial): never interpolate a caller-supplied id into a CSS
+  // selector. Bridge callers can pass arbitrary strings; `gameId="x\"y"` used to
+  // throw SyntaxError out of renderAll and strand s.busy. Filtering by dataset
+  // keeps rendering total for any id.
+  function fieldsFor(gameId) {
+    const id = String(gameId);
+    return [...document.querySelectorAll('.qs-field')].filter(w => w.dataset.gameId === id);
+  }
+
+  function renderAll(gameId) {
+    const s = state.get(gameId);
+    const hasPreview = previews.has(gameId) && previews.get(gameId) != null;
+    const stars = hasPreview ? previews.get(gameId) : (s ? s.stars : 0);
+    const fields = fieldsFor(gameId);
+    fields.forEach(w => paintWidget(w, stars, s, hasPreview));
+    // × clear-button visibility follows the COMMITTED rating (not hover preview).
+    // v1.3.16: modal clones now carry a × too, so no :not([data-qs-modal]) filter.
+    fields.forEach(w => w.querySelectorAll('.qs-cancel').forEach(c => {
+      c.classList.toggle('d-none', !(s && s.stars > 0));
+    }));
+    // keep the log modal's hidden mirror radio in sync with committed stars
+    if (s && fields.some(w => w.dataset.qsModal === '1')) {
+      syncMirrorRadio(gameId, s.stars);
+    }
+  }
+
+  /* ---------------- widget ---------------- */
+  function buildWidget(gameId, m, opts) {
+    opts = opts || {};
+    const widget = document.createElement('div');
+    // Inherit the native field's layout classes (col-auto mx-auto star-rating-field
+    // rating-log ...) so the clone sits in the site's own centered layout instead
+    // of hugging the left edge. Site rules targeting >input / >label are inert on
+    // the clone (it contains spans, not radios/labels).
+    widget.className = 'qs-field' + (opts.nativeClasses ? ' ' + opts.nativeClasses : '');
+    widget.dataset.gameId = gameId;
+    if (opts.modal) widget.dataset.qsModal = '1';
+    widget.style.setProperty('--qs-font', m.fontFamily);
+    widget.style.setProperty('--qs-size', m.fontSize);
+    if (m.baseColor) widget.style.setProperty('--qs-base-color', m.baseColor);
+    if (m.fillColor) widget.style.setProperty('--qs-fill-color', m.fillColor);
+
+    const stars = document.createElement('span');
+    stars.className = 'qs-stars';
+    for (let pos = 1; pos <= 5; pos++) {
+      const label = document.createElement('span');
+      label.className = 'qs-star';
+      label.dataset.pos = String(pos);
+      const base = document.createElement('span');
+      base.className = 'qs-base';
+      base.textContent = m.glyph;
+      const fill = document.createElement('span');
+      fill.className = 'qs-fill';
+      fill.textContent = m.glyph;
+      fill.setAttribute('aria-hidden', 'true');
+      label.append(base, fill);
+      stars.append(label);
+    }
+
+    // Native-style × clear button. Stock shows a small × left of rated stars;
+    // on game pages it lives inside the field we hide, so it vanished with it.
+    // Deliberately namespaced (.qs-cancel, NOT the site's .cancel-rating): the
+    // site's cancel handler (bundle @220820) is directly bound to
+    // `#modal-rating .cancel-rating, .star-rating-field.rating-log .cancel-rating`
+    // and reads game_log_id WITHOUT a guard, so a binding to our clone could
+    // issue DELETE /delete-rating/undefined. Our ported CSS (quarter-stars.css)
+    // replicates the site's .cancel-rating rules so it looks identical.
+    // v1.3.16 (surface NEW-3): modal clones get it too. The modal's native cancel
+    // sits inside #modal-rating, which upgradeModal() hides (display:none) — the
+    // old assumption "the modal has its own native cancel" left the log modal
+    // with NO clear affordance. clearRating matches the native handler's semantics
+    // (bundle @220806: immediate DELETE + UI reset); our namespaced class keeps
+    // the site's unguarded handler from binding to it.
+    // v1.3.17 (race N1): only when the widget is bound to a REAL per-game id.
+    // modalGameId() falls back to 'modal' when #game-page-meta is absent (log
+    // editor opened off a game page) — a × there would clear a synthetic bucket,
+    // never the actual game/log. No affordance is better than a wrong one.
+    if (/^\d+$/.test(String(gameId))) {
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.className = 'qs-cancel d-none';
+      const ic = document.createElement('i');
+      ic.className = 'fa-solid fa-xmark';
+      clr.append(ic);
+      clr.addEventListener('click', e => { e.preventDefault(); clearRating(gameId); });
+      // appendChild (not insertBefore): `stars` is only attached to the widget
+      // further below via widget.append(stars, aux), so at this point the widget
+      // is still empty and appending keeps × left of the star row (stock layout).
+      widget.appendChild(clr);
+    }
+
+    const aux = document.createElement('span');
+    aux.className = 'qs-aux';
+    const msg = document.createElement('span');
+    msg.className = 'qs-msg';
+    msg.hidden = true;
+    aux.append(msg);
+
+    widget.append(stars, aux);
+
+    // interaction (delegated on the stars wrapper)
+    stars.addEventListener('mousemove', e => {
+      const pos = zoneAt(stars, e.clientX);
+      if (pos) { previews.set(gameId, pos.stars); renderAll(gameId); }
+    });
+    stars.addEventListener('mouseleave', () => { previews.delete(gameId); renderAll(gameId); });
+    stars.addEventListener('click', e => {
+      const pos = zoneAt(stars, e.clientX);
+      if (!pos) return;
+      interactionEpoch++;
+      if (opts.modal) {
+        // Log-modal path: no immediate POST. The site collects the checked
+        // rating_modal radio at log-save time; our hidden mirror radio carries
+        // the exact decimal (see upgradeModal / syncMirrorRadio).
+        // F1: take the next op number so an in-flight submit/clear for this game
+        // drops its post-await writes instead of clobbering this newer click.
+        nextOp(gameId);
+        setStateStars(gameId, pos.stars);
+        storageSet(starsKey(gameId), pos.stars);
+        // Surface NEW-1 (v1.3.15): the site owns the actual POST on this path, so we
+        // never see the created game_log_id in a response. When the site already
+        // renders a delete control for this log, adopt its id now; otherwise scan()
+        // adopts it after the save (see adoptSiteLogId). Without it, a later clear
+        // can only reconcile locally and the rating resurrects after reload.
+        adoptSiteLogId(gameId);
+        // Surface#2: the log-modal submit path must refresh listing rows and
+        // profile cards too — otherwise a modal submit leaves painted surfaces
+        // stale until an unrelated mutation triggers scan() (the widget-submit
+        // branch does this via paintStaticRowsFor; mirror it here).
+        staticRowStars.set(gameId, pos.stars);
+        paintStaticRowsFor(gameId, pos.stars);
+        // Parity with the site's own #modal-rating input click handler
+        // (bundle @558331): clicking a star reveals the journal cancel button
+        // and checks the play toggle (= marks the log played/completed). The
+        // native radios are hidden, so replicate it on our clone's clicks.
+        const pt = document.getElementById('play_toggle_checkbox');
+        if (pt) pt.checked = true;
+        const cj = document.getElementById('cancel-journal-rating');
+        if (cj) cj.classList.remove('d-none');
+      } else {
+        submitRating(gameId, pos.stars);
+      }
+    });
+
+    // paint fresh on next frame (fonts may still be loading)
+    requestAnimationFrame(() => renderAll(gameId));
+    return widget;
+  }
+
+  // Which star position + quarter is under clientX? Returns { pos, stars } or null.
+  // Fractions are measured against the glyph box (not the padded label box);
+  // pointer in a padding gap snaps to the nearest glyph's edge quarter.
+  function zoneAt(starsEl, clientX) {
+    const labels = starsEl.children;
+    let nearest = null;
+    for (let i = 0; i < labels.length; i++) {
+      const base = labels[i].querySelector('.qs-base');
+      if (!base) continue;
+      const r = base.getBoundingClientRect();
+      if (r.width <= 0) continue;
+      if (clientX >= r.left && clientX <= r.right) {
+        const frac = (clientX - r.left) / r.width;
+        // epsilon keeps a pointer exactly on a quarter boundary (e.g. 50% of a
+        // star) in the upper quarter instead of dropping to the lower one
+        const q = Math.max(0, Math.min(3, Math.floor(frac * 4 + 1e-9)));
+        return { pos: i + 1, stars: i + (q + 1) / 4 };
+      }
+      const dist = Math.abs(clientX - (r.left + r.width / 2));
+      if (!nearest || dist < nearest.dist) nearest = { dist, left: r.left, i };
+    }
+    if (nearest) {
+      const q = clientX < nearest.left ? 0 : 3;
+      return { pos: nearest.i + 1, stars: nearest.i + (q + 1) / 4 };
+    }
+    return null;
+  }
+
+  // Paints every widget instance for a game: positions the clipped fill layer
+  // pixel-exactly over the base glyph and sets its width to the fill fraction.
+  // Geometry is measured fresh on every paint (cheap: 5 small elements), so
+  // scroll/resize/font-load never leaves stale values.
+  function paintWidget(widget, stars, s, isPreview) {
+    stars = Number(stars) || 0;
+    // Stamp state onto the DOM: this is the shared surface between the content
+    // script's isolated world and the main world (where the bridge reads it).
+    // Race#8: data-qs-stars carries the COMMITTED rating only — a hover preview
+    // must not leak into the bridge's .state reader. The visible fill uses the
+    // display value; data-qs-preview marks an active preview separately.
+    widget.dataset.qsStars = String(s ? s.stars : 0);
+    widget.dataset.qsLog = s && s.logId != null ? String(s.logId) : '';
+    if (isPreview) widget.dataset.qsPreview = String(stars);
+    else widget.removeAttribute('data-qs-preview');
+    const labels = widget.querySelectorAll('.qs-star');
+    labels.forEach((label, i) => {
+      const pos = i + 1;
+      const base = label.querySelector('.qs-base');
+      const fill = label.querySelector('.qs-fill');
+      if (!base || !fill) return;
+      const br = base.getBoundingClientRect();
+      const lr = label.getBoundingClientRect();
+      if (br.width <= 0) { fill.style.width = '0px'; fill.style.visibility = 'hidden'; return; }
+      // align the fill layer exactly over the base glyph box
+      fill.style.left = (br.left - lr.left) + 'px';
+      fill.style.top = (br.top - lr.top) + 'px';
+      fill.style.height = br.height + 'px';
+      let pct = 0;
+      if (stars >= pos) pct = 1;
+      else if (stars > pos - 1) pct = stars - (pos - 1);
+      const w = br.width * pct;
+      fill.style.width = w + 'px';
+      fill.style.visibility = w > 0 ? 'visible' : 'hidden';
+      // native hover-on-checked color (#fc6399) while previewing inside the
+      // current rating; otherwise the theme's checked color
+      fill.style.color = (isPreview && stars > 0 && stars <= (s ? s.stars : 0))
+        ? '#fc6399' : '';
+    });
+  }
+
+  // Replicates the site's post-rate DOM updates (bundle @251319 T() and
+  // @252103 A(), called from the native rate handler's success callback at
+  // @270984). Selectors mirror the minified originals exactly.
+  function applySitePostRateUI(gameId, logStatus) {
+    const id = String(gameId);
+    const byGame = sel => [...document.querySelectorAll(sel)].filter(el => el.getAttribute('game_id') === id);
+    // T(): fill the Played status button + record play_type on its button
+    byGame('.played-btn-container').forEach(el => {
+      el.classList.add('btn-play-fill');
+      const btn = el.querySelector('button');
+      if (btn) btn.setAttribute('play_type', logStatus || '');
+    });
+    // A(): swap the Log button for its "Edit your logs" variant. NOTE: the
+    // minified original uses an unquoted [game_id=N] selector, which is invalid
+    // CSS for numeric values (querySelectorAll throws SyntaxError) — we filter
+    // by attribute instead of interpolating the id into a selector at all.
+    byGame('.log-editor-btn').forEach(el => {
+      el.classList.add('btn-general');
+      el.classList.remove('btn-main');
+      const nw = el.querySelector('.log-editor-btn-new');
+      const ed = el.querySelector('.log-editor-btn-edit');
+      if (nw) nw.classList.add('d-none');
+      if (ed) ed.classList.remove('d-none');
+    });
+  }
+
+  /* ---------------- submission ---------------- */
+  // Race#2: a fetch that never settles would leave s.busy true forever, locking
+  // out every later submit/clear for this game. Bound each request with an
+  // AbortController; the abort surfaces as a normal catch (revert + flash).
+  // Race v1.3.16 (NEW-F1): the timer must stay armed until the BODY is read too.
+  // fetch() settles at response headers; a stalled body would otherwise hang
+  // res.clone().json() forever with busy=true (v1.3.15 cleared the timer too
+  // early). Aborting errors the body stream, which the classified catch rethrows
+  // into the outer revert path. Callers MUST call done() in a finally.
+  const FETCH_TIMEOUT_MS = 15000;
+  function startAbortTimer() {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), FETCH_TIMEOUT_MS);
+    return { signal: c.signal, done: () => clearTimeout(t) };
+  }
+
+  async function submitRating(gameId, stars) {
+    // seedState tolerates surfaces without an upgraded widget (static listing rows):
+    // the submission path must not depend on a clone existing.
+    const s = seedState(gameId, 0);
+    // v1.3.27 (surface NEW-2): strict TYPE + quarter invariants. The old
+    // Number(stars) coercion let true / '4.5' / ['4.5'] through as valid quarters.
+    if (typeof stars !== 'number' || !Number.isFinite(stars) || stars <= 0 || stars > 5 || !Number.isInteger(stars * 4)) {
+      console.warn(LOG, 'submitRating: rejecting invalid stars', stars);
+      return;
+    }
+    if (s.busy) return;
+    interactionEpoch++;
+    // Race v1.3.15 (NEW-1): capture the epoch this op belongs to. resetTurboCaches()
+    // bumps interactionEpoch on navigation but does NOT advance per-game opSeq, so
+    // the op check alone would let a pre-navigation request commit/revert onto the
+    // next page. Both checks are required after every await.
+    const epoch = interactionEpoch;
+    const op = nextOp(gameId); // F1: claim ownership of this game's rating state
+    s.busy = true;
+    const prevStars = s.stars;
+    // Race#9 (v1.3.19): once the server accepted the POST and we persisted the
+    // result, a later RENDER error must never be reported as a failed rating
+    // (the old catch reverted in-memory state even though server/storage had
+    // already committed). `committed` separates the two phases.
+    let committed = false;
+    // v1.3.20 (NIT-2): res.ok means the SERVER accepted the POST even if the
+    // body read later aborts; such a request must not be reverted as failed.
+    let serverAccepted = false;
+
+    const ratingValue = stars * 2; // site scale 0-10; quarters -> .5 fractions
+    const bound = startAbortTimer(); // NEW-F1: armed until the body read finishes
+    try {
+      // optimistic render is INSIDE the try: a render throw must not strand busy
+      setStateStars(gameId, stars);
+      flash(gameId, '', false);
+      const res = await fetch(`/rate/${gameId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-CSRF-Token': csrf(),
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: 'rating=' + encodeURIComponent(ratingValue),
+        credentials: 'same-origin',
+        signal: bound.signal,
+      });
+      console.log(LOG, 'POST /rate/' + gameId, 'rating=' + ratingValue, '->', res.status);
+      if (res.status === 403) {
+        throw Object.assign(new Error('eligible'), { eligible: true });
+      }
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      serverAccepted = true; // headers ok: a later body-read abort is not a failed rating
+
+      // capture game_log_id for the clear path (shape unverified -> log it).
+      // Race#15: only NUMERIC ids are usable — garbage ('undefined', '', 'abc')
+      // must never overwrite a valid id or poison the DELETE path.
+      let logId = null, logStatus = null;
+      try {
+        const j = await res.clone().json();
+        const candidates = [j && j.game_log_id, j && j.data?.game_log_id, j && j.gameLogId];
+        for (const c of candidates) {
+          if (c != null && /^\d+$/.test(String(c))) { logId = String(c); break; }
+        }
+        logStatus = j && (j.game_log_status ?? null);
+        if (logId == null) console.log(LOG, 'rate response JSON (no usable game_log_id found):', JSON.stringify(j).slice(0, 300));
+      } catch (err) {
+        // Race v1.3.15 (NEW-2): this catch exists to tolerate a NON-JSON body.
+        // It must not swallow abort/stream failures: after res.ok, an abort of
+        // the body read would otherwise fall through to the success commit
+        // (state/storage written, no log id, no revert). Only a genuine
+        // SyntaxError (non-JSON payload) is swallowed.
+        if (!(err && err.name === 'SyntaxError')) throw err;
+      }
+
+      // F1 freshness gate: a newer op for the SAME game (a log-modal click — the
+      // only mutation that can land while busy, since submit/clear bail on busy)
+      // committed after this POST went out. Last user action wins: do NOT
+      // overwrite its state/storage/rows with this stale captured value. Release
+      // busy here — nothing else would (the superseding modal click never set it).
+      // Race NEW-1: also drop work that crossed a Turbo navigation (epoch bump).
+      if (op !== s.opSeq || epoch !== interactionEpoch) {
+        console.log(LOG, 'submit for', gameId, 'superseded mid-flight; dropping stale write');
+        return; // finally releases busy
+      }
+      // Race#15: keep an existing valid id when the response carries none.
+      // From here on the mutation is COMMITTED: persistence and painting below may
+      // throw, but that is a render/storage problem, not a failed rating.
+      committed = true;
+      if (logId != null) {
+        s.logId = logId;
+        storageSet(logKey(gameId), s.logId);
+      }
+      storageSet(starsKey(gameId), stars);
+      staticRowStars.set(gameId, stars); // keep listing rows in sync without a reload
+      // F4: renderAll only repaints .qs-field clones — listing/profile surfaces
+      // need an explicit paint, or a successful submit leaves .star-ratings-static
+      // rows and .user-rating data-rating at the server's floored values until an
+      // unrelated mutation happens to trigger scan().
+      paintStaticRowsFor(gameId, stars);
+      // Parity with the site's own rate-handler success path (bundle @270984):
+      // A(game_id,true) flips the Log button to "Edit your logs" and
+      // T(game_id,true,game_log_status) fills the Played status button. We POST
+      // ourselves (native radios are hidden), so replicate both DOM updates —
+      // otherwise the row only reflects the rating after a full refresh.
+      applySitePostRateUI(gameId, logStatus);
+      renderAll(gameId);
+    } catch (err) {
+      console.error(LOG, 'submit failed:', err);
+      // v1.3.21 (race NEW-3): the server ACCEPTED the POST but the body read
+      // failed, so persistence/logId capture never ran. Persist stars
+      // best-effort so a reload does not restore stale storage; the existing
+      // log id (if any) stays as it was.
+      // v1.3.22 (surface F1): only while this op still owns the game. A stale
+      // accepted submit must not overwrite a NEWER persisted value.
+      if (serverAccepted && !committed) {
+        committed = true;
+        if (op === s.opSeq && epoch === interactionEpoch) {
+          try {
+            storageSet(starsKey(gameId), stars);
+            staticRowStars.set(gameId, stars);
+            paintStaticRowsFor(gameId, stars);
+          } catch (err3) { console.error(LOG, 'post-accept persistence failed:', err3); }
+        }
+      }
+      // Revert ONLY when nothing was committed and this op still owns the game.
+      // A committed mutation with a render error keeps its result; the next
+      // scan/repaint heals the DOM.
+      // v1.3.26 (surface NEW-1d): also only while the display still holds this
+      // op's optimistic value — a concurrent initGame restore must win.
+      if (!committed && !serverAccepted && op === s.opSeq && epoch === interactionEpoch) {
+        try {
+          if (Number(s.stars) === stars) {
+            setStateStars(gameId, prevStars);
+            flash(gameId, err && err.eligible ? "Game isn't eligible for ratings yet" : 'Rating failed — see console', true);
+          }
+        } catch (err2) {
+          console.error(LOG, 'submit revert render failed:', err2);
+        }
+      }
+    } finally {
+      s.busy = false; // Race#9: release the lock regardless of render errors
+      bound.done(); // NEW-F1: release the abort timer only after the body read settled
+    }
+  }
+
+  async function clearRating(gameId) {
+    const s = state.get(gameId);
+    if (!s || s.busy) return;
+    interactionEpoch++;
+    const epoch = interactionEpoch; // Race v1.3.15 (NEW-1): navigation invalidation
+    const op = nextOp(gameId); // F1: claim ownership (supersedes stale async work)
+    if (s.logId == null || !/^\d+$/.test(String(s.logId))) {
+      // Race v1.3.15 (NEW-4): a failed log-key read in initGame can leave us with no
+      // usable id even though storage still holds a valid one. Re-read ONCE before
+      // giving up on the server-side DELETE.
+      // v1.3.22 (race #2): claim busy BEFORE this await so a second clear cannot
+      // enter the same window; every early return below unwinds it (the DELETE
+      // path re-asserts it and the finally releases it).
+      s.busy = true;
+      const logRes = await storageGet(logKey(gameId));
+      if (op !== s.opSeq || epoch !== interactionEpoch) { s.busy = false; return; } // superseded or navigated
+      // Race v1.3.16 (NEW-F2): adoptSiteLogId may have restored s.logId while this
+      // read was in flight (it claims no op/epoch). Re-evaluate the CURRENT id
+      // first; only a still-unusable id may take the local-only fallback.
+      if (s.logId != null && /^\d+$/.test(String(s.logId))) {
+        // recovered in memory meanwhile: fall through to the real DELETE
+      } else if (logRes.ok && logRes.value != null && /^\d+$/.test(String(logRes.value)) &&
+          // v1.3.22 (surface F2): a persisted id this session proved DEAD must not
+          // preempt rendered-id recovery below.
+          !(deadLogIds.get(gameId) && deadLogIds.get(gameId).has(String(logRes.value)))) {
+        s.logId = String(logRes.value); // recovered from storage: fall through to the real DELETE
+      } else {
+        // v1.3.18 (race F1): a failed read must flash BEFORE the no-op return,
+        // or a clear with nothing in memory silently swallows the storage error.
+        if (!logRes.ok) {
+          // v1.3.17 (surface NEW-3): a FAILED log-key read proves nothing. Do not
+          // destroy the local stars/log copies on a transient storage error.
+          s.busy = false;
+          try { flash(gameId, 'Could not clear rating — storage unavailable', true); } catch (_) {}
+          return;
+        }
+        // nothing deletable server-side (missing or garbage id): reconcile locally
+        // instead of fetching /delete-rating/undefined and flashing an error.
+        if (s.logId == null && s.stars === 0) {
+          // v1.3.23 (surface NEW-3): clean a readable garbage log id; keep key-
+          // present null (not proved absent) and never touch failed reads.
+          if (logRes.present && logRes.value != null) storageRemove(logKey(gameId));
+          s.busy = false;
+          return;
+        }
+        console.log(LOG, 'clear without a usable log id for', gameId, '- clearing local state');
+        // v1.3.21 (race NEW-1): before destroying the local copy, try to recover a
+        // LIVE id from the rendered site control. A dead stored id must not loop
+        // forever, but a currently rendered id may be the real log.
+        let adopted = false;
+        if (s.stars > 0) {
+          // v1.3.23 (surface NEW-2): adoption renders; a render throw here must
+          // not escape with busy still claimed (the local branch below releases it).
+          try { adopted = adoptSiteLogId(gameId); }
+          catch (err) { console.error(LOG, 'adopt during clear recovery failed:', err); }
+        }
+        if (adopted && s.logId != null && /^\d+$/.test(String(s.logId))) {
+          // adopted a live id: fall through to the real DELETE below
+        } else {
+          // v1.3.19 (Race#9): a render throw must not reject the whole clear with
+          // partial local state.
+          try {
+            s.logId = null;
+            // Race NEW-4 + v1.3.16 NEW-F3 + v1.3.17 N4 + v1.3.20 NEW-3: drop the
+            // persisted id when the read proved it absent OR when it proved the
+            // value is present-but-garbage (not a usable id). Keep a key-present
+            // null and every failed read: neither proved what the id could be.
+            if (!logRes.present || logRes.value != null) storageRemove(logKey(gameId));
+            storageRemove(starsKey(gameId));
+            staticRowStars.set(gameId, null);
+            zeroStaticRowsFor(gameId);
+            zeroProfileCardsFor(gameId); // F4 family: tooltips must not offer a deleted rating
+            setStateStars(gameId, 0);
+          } catch (err) {
+            console.error(LOG, 'local clear failed:', err);
+          }
+          s.busy = false;
+          return;
+        }
+      }
+    }
+    s.busy = true;
+    const prevStars = s.stars;
+    // Race#9 (v1.3.19): committed flag as in submitRating.
+    let committed = false;
+    const bound = startAbortTimer(); // NEW-F1: armed until the request settles
+    // v1.3.18 (race F2): snapshot the ACTUAL request target. s.logId can change
+    // while the DELETE is in flight (adoption, another op); marking whatever it
+    // holds afterwards would record the wrong id as dead.
+    const deletedId = String(s.logId);
+    try {
+      setStateStars(gameId, 0); // optimistic (inside try: render throw must not strand busy)
+      const res = await fetch(`/delete-rating/${deletedId}`, {
+        method: 'DELETE',
+        headers: { 'X-CSRF-Token': csrf(), 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'same-origin',
+        signal: bound.signal,
+      });
+      console.log(LOG, 'DELETE /delete-rating/' + deletedId, '->', res.status);
+      // v1.3.19 (race N2): a 200/404 response PROVES the server no longer has
+      // deletedId, regardless of whether local freshness later discards the rest.
+      // Record that fact before the freshness gate so a superseded clear cannot
+      // lose the proof (deadLogIds only ever blocks re-adoption).
+      const wasDead = !!(deadLogIds.get(gameId) && deadLogIds.get(gameId).has(deletedId));
+      const serverGone = res.status === 404 || res.ok;
+      if (serverGone) markLogIdDead(gameId, deletedId);
+      // F1 freshness gate (same semantics as submitRating): a newer action for this
+      // game landed while the DELETE was in flight — that action owns state now.
+      // (The server-side delete already happened; we cannot unsend it, but local
+      // state must not clobber the newer value.)
+      // Race NEW-1: also drop work that crossed a Turbo navigation (epoch bump).
+      if (op !== s.opSeq || epoch !== interactionEpoch) {
+        const supersededByOp = op !== s.opSeq; // a newer per-game action owns state
+        console.log(LOG, 'clear for', gameId, 'superseded mid-flight; keeping newer state');
+        // v1.3.21 (surface NF-2): the server proved this id gone; leaving it as
+        // the in-memory id would let a later clear re-DELETE a dead id and treat
+        // the 404 as a successful clear of the newer rating.
+        if (serverGone && String(s.logId) === deletedId) {
+          s.logId = null;
+          // v1.3.24 (surface NEW-2): data-qs-log is the MAIN bridge's only source;
+          // re-render after dropping the id (guarded: a render throw must not
+          // escape the superseded branch).
+          try { renderAll(gameId); } catch (_) {}
+        }
+        // v1.3.22 (race #1): the dead PERSISTED id must go too, or a reload
+        // restores it and the next 404 wipes a live local rating. Read-compare-
+        // remove: a newer op may have persisted a DIFFERENT id (the compare
+        // microtask cannot interleave with a scan's synchronous adoption).
+        if (serverGone) {
+          removeLogKeyIfMatches(gameId, deletedId);
+        }
+        // v1.3.23 (surface NEW-1): epoch-only supersession (no newer per-game op)
+        // is NOT "newer state owns everything". Reconcile what this clear left:
+        if (!supersededByOp) {
+          if (serverGone && wasDead && prevStars > 0) {
+            // v1.3.25 (race NEW-1): a 200/404 for an id ALREADY known dead proves
+            // nothing about the live local rating. Mirror the fresh keep-guard:
+            // restore display and rows, drop only the dead log id (removed above).
+            // v1.3.26 (surface NEW-1c): only while the display is still this
+            // clear's optimistic zero or the old value — a concurrent initGame
+            // restore must not be overwritten.
+            // v1.3.26 (race NEW-1): contain the render.
+            if (Number(s.stars) === 0 || Number(s.stars) === prevStars) {
+              try {
+                staticRowStars.set(gameId, prevStars);
+                setStateStars(gameId, prevStars);
+                paintStaticRowsFor(gameId, prevStars);
+              } catch (err2) { console.error(LOG, 'epoch keep-path render failed:', err2); }
+            }
+          } else if (serverGone) {
+            // The server rating is gone and nobody newer owns the local copy:
+            // drop the persisted stars too, or a reload restores a rating the
+            // server no longer has. Read-compare against prevStars so a newer
+            // writer's value is never removed.
+            storageGet(starsKey(gameId)).then(r2 => {
+              // v1.3.24 (race NEW-B): only while this op still owns the game.
+              if (((state.get(gameId) || {}).opSeq || 0) !== op) return;
+              if (r2.ok && Number(r2.value) === prevStars) storageRemove(starsKey(gameId));
+              // v1.3.24 (race NEW-A): storage/rows are cleared, but memory can hold
+              // a phantom rating (initGame on the new page restores from storage
+              // before this response lands). Reconcile only while nothing newer
+              // owns the value.
+              const cur = state.get(gameId);
+              if (cur && Number(cur.stars) === prevStars) {
+                cur.stars = 0;
+                // v1.3.25 (race NEW-2): contain the render.
+                try { renderAll(gameId); } catch (err2) { console.error(LOG, 'epoch reconcile render failed:', err2); }
+              }
+              // v1.3.26 (race NEW-2 follow-up): rows must follow the SERVER fact even
+              // when initGame provisionally zeroed memory first (then cur.stars===0,
+              // not prevStars). Only while this op still owns the game.
+              if (cur && (Number(cur.stars) === 0 || Number(cur.stars) === prevStars)) {
+                staticRowStars.set(gameId, null);
+                zeroStaticRowsFor(gameId);
+                zeroProfileCardsFor(gameId);
+              }
+            });
+          } else {
+            // The DELETE failed and no newer op owns state: roll back the
+            // optimistic zero instead of leaving a wrong committed display.
+            // v1.3.25 (surface NEW-1): only while the display is still our
+            // optimistic zero — a concurrent initGame (which does not bump opSeq)
+            // may have restored a different value that must not be overwritten.
+            if (Number(s.stars) === 0) setStateStars(gameId, prevStars);
+            // v1.3.24 (race NEW-C): no error flash here — after navigation it
+            // would report a previous page's action on the current page.
+          }
+        }
+        return;
+      }
+      // Server fact established: a later render/local error must not revert stars.
+      if (serverGone) committed = true;
+      // v1.3.20 (race NEW-1): a 200/404 for an id we ALREADY knew was dead proves
+      // nothing about the rating currently held in memory (a superseded clear can
+      // leave a newer positive rating pinned to that dead id). Wiping here would
+      // destroy the live local copy while an unadopted server log survives ->
+      // resurrection. Drop the dead in-memory id so adoption/next clear re-target
+      // the real log, undo the optimistic zero, and keep storage untouched.
+      if (serverGone && wasDead && prevStars > 0) {
+        // v1.3.28 (surface N2): require serverGone. A 500/other error proves
+        // nothing about the id, and the old check let wasDead short-circuit the
+        // !res.ok throw (state manipulated, no error flash).
+        console.log(LOG, 'response for an already-dead log id; keeping live local rating for', gameId);
+        if (String(s.logId) === deletedId) s.logId = null;
+        // v1.3.21 (race NEW-1): drop the dead PERSISTED id too, or the next clear's
+        // recovery branch re-reads it and the 404-keep cycle repeats forever this
+        // session. The stars copy stays: it is the live rating we are protecting.
+        // v1.3.27 (race NEW-1): read-compare only deletedId; a concurrently
+        // persisted live id must survive.
+        removeLogKeyIfMatches(gameId, deletedId);
+        // v1.3.22 (race NIT #4): repaint listing/profile too, not just the widget.
+        // v1.3.26 (surface NEW-1c): only while the display still holds this clear's
+        // optimistic zero or the old value; a concurrent initGame restore wins.
+        if (Number(s.stars) === 0 || Number(s.stars) === prevStars) {
+          staticRowStars.set(gameId, prevStars);
+          setStateStars(gameId, prevStars);
+          paintStaticRowsFor(gameId, prevStars);
+        } else {
+          // v1.3.27 (race NEW-4): the dead in-memory id was dropped above; refresh
+          // data-qs-log even when the star restore is skipped.
+          try { renderAll(gameId); } catch (_) {}
+        }
+        return;
+      }
+      if (res.status === 404) {
+        // log already gone server-side (deleted outside our path): the clear is
+        // effectively done — reconcile locally instead of flashing an error.
+        console.log(LOG, 'log already deleted server-side; clearing local state');
+        // v1.3.27 (race NEW-1/NEW-2): the response only proves deletedId is gone.
+        // Never clobber a concurrently restored id/value.
+        if (String(s.logId) === deletedId) s.logId = null;
+        removeLogKeyIfMatches(gameId, deletedId);
+        if (Number(s.stars) === 0 || Number(s.stars) === prevStars) {
+          staticRowStars.set(gameId, null);
+          zeroStaticRowsFor(gameId);
+          zeroProfileCardsFor(gameId);
+          setStateStars(gameId, 0);
+        }
+        // v1.3.28 (race NEW-2): persisted stars by read-compare, not under the
+        // memory guard — a guard bail must not leave the server-deleted value.
+        storageGet(starsKey(gameId)).then(r2 => {
+          if (r2.ok && Number(r2.value) === prevStars) storageRemove(starsKey(gameId));
+        });
+        renderAll(gameId);
+        return;
+      }
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      // v1.3.27 (race NEW-1/NEW-2): same ownership rules on the success path.
+      if (String(s.logId) === deletedId) s.logId = null;
+      removeLogKeyIfMatches(gameId, deletedId);
+      if (Number(s.stars) === 0 || Number(s.stars) === prevStars) {
+        staticRowStars.set(gameId, null);
+        zeroStaticRowsFor(gameId); // site renders width 0 for unrated rows
+        zeroProfileCardsFor(gameId);
+      }
+      storageGet(starsKey(gameId)).then(r2 => {
+        if (r2.ok && Number(r2.value) === prevStars) storageRemove(starsKey(gameId));
+      });
+      renderAll(gameId);
+    } catch (err) {
+      console.error(LOG, 'clear failed:', err);
+      if (!committed && op === s.opSeq && epoch === interactionEpoch) {
+        // revert only while this op still owns the game (F1), no navigation
+        // invalidated it (Race NEW-1), and the server did not already commit.
+        // v1.3.26 (surface NEW-1a): only while the display still holds this op's
+        // optimistic zero — a concurrent initGame restore must win.
+        try {
+          if (Number(s.stars) === 0) {
+            setStateStars(gameId, prevStars);
+            flash(gameId, 'Could not clear rating — see console', true);
+          }
+        } catch (err2) {
+          console.error(LOG, 'clear revert render failed:', err2);
+        }
+      } else if (!committed && op === s.opSeq && epoch !== interactionEpoch) {
+        // v1.3.24 (surface NEW-1 / race NEW-C): epoch-only supersession with a
+        // REJECTED request (no response: server outcome unknown). v1.3.23 only
+        // reconciled resolved responses; here the optimistic zero would stick.
+        // Roll the display back, but skip the error flash: it belongs to an
+        // action started on a previous page.
+        // v1.3.25 (surface NEW-1): only while the display is still our optimistic
+        // zero. A concurrent initGame (which never bumps opSeq) may have restored
+        // a different value that must not be overwritten by stale prevStars.
+        if (Number(s.stars) === 0) {
+          try { setStateStars(gameId, prevStars); }
+          catch (err2) { console.error(LOG, 'clear rollback render failed:', err2); }
+        }
+      }
+    } finally {
+      s.busy = false; // Race#9: release the lock regardless of render errors
+      bound.done(); // NEW-F1: release the abort timer after settlement
+    }
+  }
+
+  function flash(gameId, text, isError) {
+    fieldsFor(gameId).forEach(w => w.querySelectorAll('.qs-msg').forEach(el => {
+      el.textContent = text || '';
+      el.hidden = !text;
+      el.style.color = isError ? '#e05c5c' : '';
+      if (text) {
+        clearTimeout(el._t);
+        el._t = setTimeout(() => { el.hidden = true; el.textContent = ''; }, 5000);
+      }
+    }));
+  }
+
+  /* ---------------- log modal (quarter stars) ---------------- */
+  // The site's log modal collects its rating at save time with
+  // $('#modal-rating input[name="rating_modal"]:checked').val() -> log_data.rating;
+  // the radios themselves have no click->submit handler. So: hide the native
+  // radios/labels, inject our quarter-precision clone, and keep exactly one
+  // hidden mirror radio (value = stars*2, e.g. 6.5 for 3.25 stars) checked
+  // inside #modal-rating. The site's own collector then submits the exact
+  // decimal — no new submit path, no extra request.
+  function modalGameId() {
+    const meta = document.querySelector('#game-page-meta[data-game-id]');
+    return (meta && meta.dataset.gameId) || 'modal';
+  }
+
+  function syncMirrorRadio(gameId, stars) {
+    const field = document.getElementById('modal-rating');
+    if (!field) return;
+    const mirror = field.querySelector('input[data-qs-mirror]');
+    if (!mirror) return;
+    mirror.value = String(stars * 2);
+    // exactly one checked radio in the group: only the mirror
+    field.querySelectorAll('input[name="rating_modal"]').forEach(r => { r.checked = (r === mirror); });
+  }
+
+  function upgradeModal() {
+    const field = document.getElementById('modal-rating');
+    if (!field) return;
+    if (field.dataset.qsUpgraded === '1' && field.querySelector('input[data-qs-mirror]')) return;
+    field.dataset.qsUpgraded = '1';
+    field.dataset.qsNative = 'modal'; // scan() re-hides it if site JS re-shows it
+    // idempotent: drop any mirror left over from a previous upgrade of this element
+    field.querySelectorAll('input[data-qs-mirror]').forEach(el => el.remove());
+
+    const m = mirrorMetrics(field); // read metrics while natives are still visible
+    const gameId = modalGameId();
+
+    // hide the whole native field (radios + labels + any native cancel button),
+    // exactly like the game-page path. The hidden mirror radio inside it stays
+    // collectible by the site's own JS (:checked works on display:none inputs).
+    field.style.display = 'none';
+
+    // hidden mirror radio the site's own collector reads at log-save time
+    const mirror = document.createElement('input');
+    mirror.type = 'radio';
+    mirror.name = 'rating_modal';
+    mirror.value = '0';
+    mirror.dataset.qsMirror = '1';
+    mirror.style.display = 'none';
+    field.appendChild(mirror);
+
+    const widget = buildWidget(gameId, m, { modal: true, nativeClasses: field.className });
+    const parent = field.parentNode;
+    if (parent) parent.insertBefore(widget, field.nextSibling);
+    else document.body.appendChild(widget);
+
+    const checked = field.querySelector('input[name="rating_modal"]:checked:not([data-qs-mirror])');
+    const nativeStars = checked ? (parseFloat(checked.value) || 0) / 2 : 0;
+    // noZero: the modal's visible rating is our mirror radio once upgraded, so a
+    // zero native reading here proves nothing and must never wipe live state.
+    initGame(gameId, nativeStars, { noZero: true });
+    console.log(LOG, 'upgraded log modal rating widget (game', gameId + ', native stars:', nativeStars + ')');
+  }
+
+  // Keep at most one modal clone, directly after the live #modal-rating; drop
+  // any orphan (site re-created or moved the modal) and upgrade fresh ones.
+  function scanModal() {
+    const modalField = document.getElementById('modal-rating');
+    const clones = [...document.querySelectorAll('.qs-field[data-qs-modal="1"]')];
+    if (!modalField) {
+      clones.forEach(w => w.remove());
+      return;
+    }
+    let kept = null;
+    for (const w of clones) {
+      if (kept) { w.remove(); continue; } // duplicate: drop extras
+      if (w.parentNode === modalField.parentNode && w.previousElementSibling === modalField) { kept = w; continue; }
+      if (w.parentNode === modalField.parentNode) {
+        // F3: right parent, wrong slot — the site inserted a sibling between the
+        // field and our clone. MOVE it back instead of removing it (the old code
+        // removed displaced clones and then refused to recreate them because
+        // `qsUpgraded` stayed '1': natives hidden + no widget at all).
+        modalField.parentNode.insertBefore(w, modalField.nextSibling);
+        kept = w;
+        continue;
+      }
+      w.remove(); // orphan from a re-created/moved modal: drop
+    }
+    if (kept && !modalField.querySelector('input[data-qs-mirror]')) { kept.remove(); kept = null; }
+    if (!kept) {
+      // F3 recovery: no clone survived (removed, or never built), or the mirror
+      // radio was stripped. Clear the flag so upgradeModal() does not early-return,
+      // then rebuild from scratch.
+      delete modalField.dataset.qsUpgraded;
+      upgradeModal();
+    }
+  }
+
+  /* ---------------- scanning / lifecycle ---------------- */
+  async function initGame(gameId, nativeStars, opts) {
+    opts = opts || {};
+    // v1.3.26 (surface NEW-2): nativeStars comes from the site render OR the
+    // public debug bridge. Never let an invalid value reach state or rendering:
+    // the native widget is half-star granular on a 0-5 scale, so anything that is
+    // not a finite half-aligned number in range is treated as unrated.
+    nativeStars = typeof nativeStars === 'number' && Number.isFinite(nativeStars) &&
+      nativeStars >= 0 && nativeStars <= 5 && Number.isInteger(nativeStars * 2)
+      ? nativeStars : 0;
+    const epoch = interactionEpoch;
+    seedState(gameId, nativeStars);
+    const s = state.get(gameId);
+    const logRes = await storageGet(logKey(gameId));
+    // A user interaction while the storage read was in flight makes this init
+    // stale: its whole purpose (restore/zero from storage) would overwrite the
+    // fresher in-memory state produced by the click.
+    if (epoch !== interactionEpoch) return;
+    // only numeric log ids are usable for the DELETE path; garbage (e.g. a stray
+    // "undefined") must never reach /delete-rating/<x>. Race#15: also REPAIR an
+    // invalid in-memory id from a valid stored one — the old `!s.logId` gate let
+    // garbage block restoration forever.
+    if (logRes.ok && logRes.value != null && /^\d+$/.test(String(logRes.value)) &&
+        (!s.logId || !/^\d+$/.test(String(s.logId))) &&
+        // v1.3.21 (race NEW-2): a stored id this session PROVED dead must never be
+        // restored into memory (it would re-arm the dead-id 404 loop).
+        !(deadLogIds.get(gameId) && deadLogIds.get(gameId).has(String(logRes.value)))) {
+      s.logId = String(logRes.value);
+    }
+    const starsRes = await storageGet(starsKey(gameId));
+    if (epoch !== interactionEpoch) return;
+    // Race#7: a FAILED read is not an absent key. On transient errors preserve
+    // memory + logId and skip reconciliation entirely — inferring "no rating"
+    // from a failed read is exactly the v1.3.9 over-wipe class of bug.
+    if (!starsRes.ok) {
+      console.warn(LOG, 'initGame: storage read failed for game', gameId, '- preserving state');
+      renderAll(gameId); // v1.3.17 (race N3): a log id restored above must reach data-qs-log
+      return;
+    }
+    // Race#4 + Race NEW-5: normalize non-positive / NaN / garbage to "absent" with a
+    // STRICT parser (no Number coercion of booleans/arrays/strings) and a (0,5] range.
+    const storedStars = validStoredStars(starsRes.value);
+    const stored = storedStars;
+    // Restore exact quarter display when the server render lost our fraction.
+    // The site floors 0-10 ratings at render time AND search-page radios are
+    // integers only, so a stored x.75 (e.g. 3.75 stars = 7.5) renders as radio 7
+    // -> nativeStars 3.5 < stored: precision was lost, restore the exact value.
+    if (storedStars == null) {
+      // Nothing stored for this game: if the server shows no rating either, any
+      // in-memory leftovers (Turbo-cached page, earlier route) must not
+      // resurrect a rating that no longer exists anywhere. noZero callers
+      // (modal upgrades) can't see the real rating state and never zero.
+      if (nativeStars === 0 && !opts.noZero) s.stars = 0;
+    } else if (Number.isFinite(stored) && stored > 0) {
+      if (nativeStars > 0 && nativeStars < stored) {
+        // Race#5: never LOWER a higher live in-memory value to the stored one —
+        // seedState's preservation promise must survive reconciliation too.
+        s.stars = Math.max(s.stars, stored);
+      } else if (nativeStars === 0 && !opts.noZero) {
+        // Server shows NO rating while we hold one: either the log was deleted
+        // outside our clear path (stale storage — user-reported resurrection bug)
+        // or the page simply hasn't hydrated this widget yet. Show nothing for now
+        // and revalidate against the DOM; only WIPE when both signals agree the
+        // rating is really gone: we hold a log id AND the page demonstrably
+        // finished hydrating (v1.3.9 first cut wiped a live 4.25★ on a
+        // Turbo-cached load — too aggressive).
+        s.stars = 0;
+        scheduleStaleRevalidation(gameId);
+      }
+    }
+    // F2 follow-through: a HIGHER native reading means the server genuinely holds
+    // a newer/higher rating than memory or storage (re-rated on another device
+    // while this page was open) — take it. A LOWER native reading is just the
+    // floored render of our exact value and must never clobber it (audit F2).
+    if (nativeStars > s.stars) s.stars = nativeStars;
+    renderAll(gameId);
+  }
+
+  // Stale-storage reconciliation companion to initGame's nativeStars===0 branch:
+  // re-check the DOM shortly (hydration race), then trust the server and wipe.
+  // Timers are per game and cancelled on Turbo navigation: a timer armed on one
+  // page must never fire against the next page's DOM/state.
+  const staleTimers = new Map(); // gameId -> timeout id
+  function scheduleStaleRevalidation(gameId, attempt) {
+    if (staleTimers.has(gameId)) return;
+    const timer = setTimeout(() => {
+      staleTimers.delete(gameId);
+      const epoch = interactionEpoch;
+      const s = state.get(gameId);
+      if (!s || s.stars !== 0) return; // user acted or a widget hydrated meanwhile
+      const checked = [...document.querySelectorAll('input.star-radio')]
+        .find(r => r.name === 'rating_' + String(gameId) && r.checked);
+      if (checked) {
+        storageGet(starsKey(gameId)).then(r => {
+          // Race#7: a failed read is not an absent key — keep the zeroed state.
+          if (epoch !== interactionEpoch || !r.ok) return;
+          const st = validStoredStars(r.value);
+          if (st != null) {
+            s.stars = st; renderAll(gameId);
+            // Race#16: the widget is not the only surface — listing rows and
+            // profile cards must follow the restored value too.
+            staticRowStars.set(gameId, st);
+            paintStaticRowsFor(gameId, st);
+          }
+        });
+        return;
+      }
+      if ((attempt || 0) < 2) { scheduleStaleRevalidation(gameId, (attempt || 0) + 1); return; }
+      // Final attempt: wipe ONLY when the rating is provably gone server-side.
+      // Without a stored log id we cannot verify deletion, and on Turbo-cached /
+      // lazily-hydrated pages the checked radio may simply not exist yet — wiping
+      // then destroys live ratings (user-reported 2026-12-06: a 4.25★ was wiped).
+      const hasLogId = s.logId != null && /^\d+$/.test(String(s.logId));
+      const pageHydrated = pageHydratedFor(gameId);
+      if (!hasLogId || !pageHydrated) {
+        // Race#6: inconclusive — the local copy may still be real. Restore any
+        // stored value into memory so the widget doesn't sit at zero while
+        // storage holds a rating (the old code logged "keeping local copy" but
+        // left s.stars = 0 rendered).
+        console.log(LOG, 'no checked radio for game', gameId, 'but cannot prove the log is gone' +
+          (hasLogId ? '' : ' (no stored log id)') + (pageHydrated ? '' : ' (page not hydrated)') +
+          '; keeping local copy');
+        storageGet(starsKey(gameId)).then(r => {
+          if (epoch !== interactionEpoch || !r.ok) return;
+          const st = validStoredStars(r.value);
+          if (st != null && s.stars === 0) {
+            s.stars = st; renderAll(gameId);
+            staticRowStars.set(gameId, st);
+            paintStaticRowsFor(gameId, st);
+          }
+        });
+        return;
+      }
+      // F5: full reconciliation — the old code removed the keys but left s.logId,
+      // painted rows and rendered state stale (a later clear could then DELETE a
+      // dead log id, and listing fills kept showing an already-wiped rating).
+      console.log(LOG, 'stale storage for game', gameId, '- server has no rating; clearing local copy');
+      interactionEpoch++; // authoritative change: invalidate pending async reads (F6)
+      // Race#1: the wipe is a mutation like any other — claim an op number so an
+      // in-flight submit/clear that fails afterwards cannot revert onto state we
+      // just wiped (its failure branch checks `op === s.opSeq`).
+      nextOp(gameId);
+      s.logId = null;
+      storageRemove(logKey(gameId));
+      storageRemove(starsKey(gameId));
+      staticRowStars.set(gameId, null);
+      zeroStaticRowsFor(gameId);
+      zeroProfileCardsFor(gameId);
+      renderAll(gameId);
+    }, 1500);
+    staleTimers.set(gameId, timer);
+  }
+  function cancelStaleRevalidations() {
+    staleTimers.forEach(t => clearTimeout(t));
+    staleTimers.clear();
+  }
+
+  // Non-circular hydration signal for the wipe decision above. Counting our own
+  // upgraded widgets was circular (we create them, so the page always "looked
+  // hydrated" once the extension had run). The site itself sets
+  // loaded_game_log="true" on a quick-access bar after /api/user/games/logs
+  // responded (bundle @249809 E()), which is genuine server hydration.
+  function pageHydratedFor(gameId) {
+    const bar = [...document.querySelectorAll('.quick-access-bar')]
+      .find(b => b.getAttribute('game_id') === String(gameId));
+    if (bar) return bar.getAttribute('loaded_game_log') === 'true';
+    return document.readyState === 'complete';
+  }
+
+  // Zero the listing rows' clip layer for a game (clear path / stale wipe).
+  // Gated like fixStaticRows: we only ever paint rows on own surfaces, so there
+  // is nothing of ours to zero anywhere else.
+  function zeroStaticRowsFor(gameId) {
+    if (!isOwnProfileSurface()) return;
+    document.querySelectorAll('.star-ratings-static').forEach(r => {
+      if (rowGameId(r) === gameId) bgdFixStaticRow(r, 0);
+    });
+  }
+
+  // F4: positive counterpart of zeroStaticRowsFor — paint every static row for a
+  // game with a freshly committed value so submitRating updates listing surfaces
+  // immediately instead of waiting for an unrelated scan() to happen.
+  function paintStaticRowsFor(gameId, stars) {
+    if (!isOwnProfileSurface()) return;
+    document.querySelectorAll('.star-ratings-static').forEach(r => {
+      if (rowGameId(r) !== gameId) return;
+      if (bgdFixStaticRow(r, stars)) recentlyFixedRows.add(r);
+    });
+    patchProfileCardsFor(gameId, stars);
+  }
+
+  // F4: re-patch the .user-rating cards' data-rating attribute (the tooltip's
+  // source of truth — tippy onShow computes width from it) for one game.
+  // v1.3.19 (race N1): filter by attribute instead of id interpolation.
+  function profileCardsFor(gameId) {
+    const id = String(gameId);
+    return [...document.querySelectorAll('.user-rating[game_id]')]
+      .filter(card => card.getAttribute('game_id') === id);
+  }
+  function patchProfileCardsFor(gameId, stars) {
+    if (!isOwnProfileSurface()) return;
+    profileCardsFor(gameId).forEach(card => {
+      const exact = String(stars * 2); // our value on the site's 0-10 scale
+      if (card.getAttribute('data-rating') !== exact) card.setAttribute('data-rating', exact);
+      const row = card.querySelector('.star-ratings-static');
+      if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
+    });
+  }
+
+  // F4/F5: after a clear/wipe the tooltip must not keep offering the deleted
+  // rating — zero the cards' data-rating so tippy renders empty like the site.
+  function zeroProfileCardsFor(gameId) {
+    if (!isOwnProfileSurface()) return;
+    profileCardsFor(gameId).forEach(card => {
+      if (card.getAttribute('data-rating') !== '0') card.setAttribute('data-rating', '0');
+      const row = card.querySelector('.star-ratings-static');
+      if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, 0);
+    });
+  }
+
+  function upgradeField(field) {
+    if (field.dataset.qsUpgraded) return;
+    const radios = field.querySelectorAll('input.star-radio');
+    if (!radios.length) return;
+    const gameId = gameIdOf(field);
+    if (!gameId) return;
+
+    field.dataset.qsUpgraded = '1';
+    field.dataset.qsNative = gameId;
+
+    const m = mirrorMetrics(field);
+    const widget = buildWidget(gameId, m, { nativeClasses: field.className });
+
+    field.style.display = 'none';
+    const parent = field.parentNode;
+    if (parent) parent.insertBefore(widget, field.nextSibling);
+    else document.body.appendChild(widget);
+
+    const nativeStars = readNativeStars(field);
+    initGame(gameId, nativeStars);
+
+    console.log(LOG, 'upgraded rating widget for game', gameId, '(native stars:', nativeStars + ')');
+  }
+
+  // Profile-games page (/u/<user>/games/): hovering a cover opens a tippy
+  // tooltip whose fill width the SITE computes as width:(10 * data-rating)%
+  // (see bundle: onShow -> content.replace("width:0%","width:"+10*e+"%")).
+  // The server renders data-rating floored, so overwrite the attribute with the
+  // exact decimal from our storage layer and the site's own code paints the
+  // quarter precision. Only reader of data-rating is that onShow, so decimals
+  // are safe here.
+  function upgradeProfileCards() {
+    // .user-rating cards are own-profile-only by design (live probe: 0 on other
+    // users' profiles); the surface gate is defense-in-depth for the same reason
+    // as fixStaticRows — never patch another user's rating display.
+    if (!isOwnProfileSurface()) return;
+    const cards = [...document.querySelectorAll('.user-rating[game_id]')];
+    if (!cards.length) return;
+    const apply = () => cards.forEach(card => {
+      if (!card.isConnected) return; // F6: Turbo replaced this card mid-read
+      const gameId = card.getAttribute('game_id');
+      const stars = staticRowStars.get(gameId);
+      if (stars == null) return; // no stored value: server truth stands
+      const exact = String(stars * 2); // our value on the site's 0-10 scale
+      if (card.getAttribute('data-rating') !== exact) card.setAttribute('data-rating', exact);
+      // The site re-renders cards from its own data (Turbo cache / quick-access
+      // bar load) and overwrites data-rating back to the floored value — and on
+      // some listing surfaces there is no .star-ratings-static row for fixStaticRows
+      // to catch. Paint whatever static row DOES exist under this card directly,
+      // pixel-exact, so the fill is right regardless of what the site wrote.
+      const row = card.querySelector('.star-ratings-static');
+      if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
+    });
+    const missing = [...new Set(cards.map(c => c.getAttribute('game_id')))]
+      .filter(id => !staticRowStars.has(id));
+    if (!missing.length) { apply(); return; }
+    // One batched read for every card not resolved yet. Re-runs on later scans
+    // pick up ratings made elsewhere in this tab session — the old one-shot
+    // qsRatingPatched guard went stale across Turbo navigations (user-reported:
+    // sorted view / tooltip kept showing the floored value after re-rating).
+    // F6: same freshness guards as fixStaticRows — per-game op sequence + epoch;
+    // a submit/clear landing mid-read owns newer state and must not be clobbered.
+    const ops = new Map(missing.map(id => [id, (state.get(id) || {}).opSeq || 0]));
+    const epoch = interactionEpoch;
+    try {
+      chrome.storage.local.get(missing.map(g => starsKey(g)), items => {
+        if (epoch !== interactionEpoch) { setTimeout(scan, 0); return; }
+        // Race#7: a failed batch read must not cache nulls (would mark games as
+        // "no stored value" and suppress repaint). Leave them unknown; retry next scan.
+        if (chrome.runtime && chrome.runtime.lastError) {
+          console.warn(LOG, 'upgradeProfileCards batch read failed:', chrome.runtime.lastError.message);
+          return;
+        }
+        missing.forEach(id => {
+          if (((state.get(id) || {}).opSeq || 0) !== ops.get(id)) return; // newer op owns this game
+          staticRowStars.set(id, validStoredStars(items ? items[starsKey(id)] : null));
+        });
+        apply();
+      });
+    } catch (_) { /* storage unavailable: server truth stands */ }
+  }
+
+  // Static rating rows on listing/sorted views (.star-ratings-static): the server
+  // writes a FLOORED percentage into .stars-top's inline width (3.75 stars -> 70%),
+  // so quarter precision is lost there and the fill can render thin even when the
+  // value is right. Rewrite the clip width pixel-exact from our storage layer via
+  // bgdFixStaticRow below. Rows inside tippy poppers are skipped here — the
+  // tipMo observer further down owns those (same helper, same world).
+  // Pixel-exact clip rewrite for the site's STATIC star rows (.star-ratings-static):
+  // a gray base row (.stars-bottom) plus an absolutely-positioned pink clip layer
+  // (.stars-top) whose inline width is a percentage — server-floored on listing pages
+  // (3.75 stars -> "width:70%"), or set by tippy's onShow from data-rating as raw
+  // "10*e" percent. Even with a correct value two failure modes render the fill thin/
+  // misaligned: (1) the % resolves against a box wider than the glyph row, (2) .stars-top
+  // is flex and its spans shrink when the width is set. This helper pins each pink span
+  // to its gray twin's box and sets the clip width in PIXELS at the exact quarter
+  // boundary — same math as paintWidget, so 0.25 stars looks like a quarter everywhere.
+  // Idempotent: unchanged geometry performs no writes (no mutation churn).
+  function bgdFixStaticRow(rowEl, stars) {
+    const v = Number(stars);
+    // 0 is valid (clearing a rating zeroes the clip layer like the site does).
+    if (!rowEl || !Number.isFinite(v) || v < 0) return false;
+    const bottom = rowEl.querySelector('.stars-bottom');
+    if (!bottom) return false;
+    const baseSpans = [...bottom.querySelectorAll('.star')];
+    if (baseSpans.length < 5) return false;
+    const top = rowEl.querySelector('.stars-top');
+    if (!top) return false;
+    // Force border-box so the width we compute below maps 1:1 onto the clip box
+    // regardless of the page's default sizing (the site resets to border-box, but
+    // tippy clones / other contexts may not).
+    top.style.boxSizing = 'border-box';
+    const topSpans = [...top.querySelectorAll('.star')];
+    for (let i = 0; i < topSpans.length && i < baseSpans.length; i++) {
+      const bw = baseSpans[i].getBoundingClientRect().width;
+      if (bw > 0) {
+        // border-box so the pinned width equals the gray twin's FULL box: with
+        // content-box the padding would make the pink glyph sit ~padding narrower
+        // than its twin, misaligning the clip boundary in flex layouts.
+        topSpans[i].style.boxSizing = 'border-box';
+        topSpans[i].style.width = bw + 'px';
+        topSpans[i].style.flexShrink = '0';
+      }
+    }
+    // Measure the pink row AFTER pinning so the clip boundary follows where the
+    // glyphs actually render (origin offsets and prior compression included).
+    const rects = topSpans.map(s => s.getBoundingClientRect());
+    if (!rects.length || rects.some(r => r.width <= 0)) return false;
+    const k = Math.min(4, Math.floor(v));
+    const frac = Math.max(0, Math.min(1, v - k));
+    // CLIP ORIGIN: .stars-top clips at its padding box (overflow), and with the
+    // border-box width set above the visible right edge sits at topRect.left + W
+    // minus any right border. The boundary MUST be measured from .stars-top's own
+    // left edge — NOT from the first span's left: listing rows give every .star a
+    // margin (site CSS `margin: 0 var(--star-padding)` ≈ 2px), so measuring from
+    // rects[0] loses that inset and swallows whole quarter slices. That was the
+    // user-reported 2026-12-07 bug: on a 10.4px star a 25% fill (2.6px) rendered
+    // as ~0.6px (~6%), 50% as ~31%, 75% as ~56%.
+    const tr = top.getBoundingClientRect();
+    const borderR = parseFloat(getComputedStyle(top).borderRightWidth) || 0;
+    const x = v <= 0 ? 0 : rects[k].left + frac * rects[k].width - tr.left + borderR;
+    const px = Math.max(0, x).toFixed(2) + 'px';
+    if (top.style.width === px) return true; // already exact: no write, no mutation record
+    top.style.width = px;
+    return true;
+  }
+
+  // Tippy rating tooltips: popper clones live in the shared page DOM, so this
+  // isolated-world script fixes them too (no MAIN-world hook needed). The site's
+  // onShow sets .stars-top width from data-rating as a raw percentage; re-paint
+  // pixel-exact once per show and again whenever the site rewrites the style
+  // (setContent can land after our first pass). Reference lookup: tippy sets
+  // aria-describedby on the reference pointing at the popper id; we invert that.
+  function tipStarsOf(box) {
+    const id = box.id;
+    if (!id) return null;
+    const ref = [...document.querySelectorAll('[aria-describedby]')]
+      .find(el => el.getAttribute('aria-describedby') === String(id));
+    if (!ref) return null;
+    const rating = parseFloat(ref.getAttribute('data-rating'));
+    return Number.isFinite(rating) && rating > 0 ? rating / 2 : null;
+  }
+  function fixTipPopper(box) {
+    // Race#18 / Surface#5: tooltips are rating displays like any other — never
+    // repaint them outside own-profile surfaces (defense-in-depth; the gate is
+    // cheap and poppers can in principle appear anywhere).
+    if (!isOwnProfileSurface()) return false;
+    const stars = tipStarsOf(box);
+    if (stars == null) return false; // unrated card: keep stock rendering
+    return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
+  }
+  function watchTipBox(box) {
+    if (box.dataset.qsWatched) return;
+    box.dataset.qsWatched = '1';
+    new MutationObserver(() => fixTipPopper(box)).observe(box, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ['style'],
+    });
+  }
+  const tipMo = new MutationObserver(records => {
+    records.forEach(rec => {
+      for (const node of rec.addedNodes) {
+        if (node.nodeType !== 1 || !node.querySelectorAll) continue;
+        const boxes = [];
+        if (node.classList && (node.classList.contains('tippy-box') || node.hasAttribute('data-tippy-root'))) boxes.push(node);
+        boxes.push(...node.querySelectorAll('.tippy-box'));
+        boxes.forEach(b => { fixTipPopper(b); watchTipBox(b); });
+      }
+    });
+  });
+  tipMo.observe(document.documentElement, { childList: true, subtree: true });
+
+  const staticRowStars = new Map(); // gameId -> stars|null, resolved once per page
+  const recentlyFixedRows = new Set(); // rows painted in the last few seconds (self-heal)
+
+  // Whose profile are we on? The nav's "My Profile" link (present on every page
+  // when logged in, absent otherwise) identifies the signed-in user; compare it
+  // against the URL's /u/<name> segment. Cached per page load, reset on Turbo.
+  let selfUsernameCache;
+  function selfUsername() {
+    if (selfUsernameCache !== undefined) return selfUsernameCache;
+    const a = [...document.querySelectorAll('a')].find(x => (x.textContent || '').trim() === 'My Profile');
+    const m = a && /^\/u\/([^/?#]+)/.exec(a.getAttribute('href') || '');
+    // Surface#3: a malformed percent-encoding in the href must not throw out of
+    // the gate into every scan batch — fall back to the raw segment.
+    let name = null;
+    if (m) { try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; } }
+    selfUsernameCache = name;
+    return selfUsernameCache;
+  }
+
+  // Own-profile-surface gate (audit scope note, CONFIRMED live on /u/TestUser/
+  // 2026-12-07: his profile renders 8 .star-ratings-static rows that resolve via
+  // the single-card scope walk to game ids — had the logged-in user also rated
+  // any of those games, fixStaticRows would repaint HIS rating display with OUR
+  // stored value). Product rule: community/other-user displays stay untouched.
+  // Only /u/<self>/... pages are guaranteed own-rating surfaces; everything else
+  // (other profiles, game pages, feeds) keeps server truth for static rows.
+  // The non-backloggd escape hatch exists solely for the local test harness —
+  // the manifest restricts production injection to backloggd.com anyway.
+  function isOwnProfileSurface() {
+    if (location.hostname !== 'backloggd.com') return true; // test harness
+    const self = selfUsername();
+    if (!self) return false;
+    const m = /^\/u\/([^/?#]+)/.exec(location.pathname);
+    if (!m) return false;
+    // Surface#3: malformed percent-encoding in the URL must not throw out of the
+    // gate — compare against the raw segment instead.
+    let name;
+    try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; }
+    return name === self;
+  }
+
+  // Which game owns a .star-ratings-static row? On game pages the row lives
+  // inside a [game_id] element, but on listing/sorted views there is NO
+  // game_id on any ancestor: the row is a sibling of the cover card inside a
+  // per-game column (.col-cus-user-games). Walk up a bounded number of levels
+  // and accept a scope that contains exactly one game card; ambiguous or
+  // game-less scopes are left untouched (server truth). The hidden
+  // #tippy-ratings-display template and tippy poppers are never real rows.
+  function rowGameId(row) {
+    if (!row || row.closest('.tippy-box, [data-tippy-root], #tippy-ratings-display')) return null;
+    const direct = row.closest('[game_id]');
+    if (direct) {
+      const id = direct.getAttribute('game_id');
+      if (id) return id;
+    }
+    let node = row.parentElement;
+    for (let depth = 0; node && depth < 7; depth++, node = node.parentElement) {
+      const ids = new Set();
+      node.querySelectorAll('.game-cover[game_id], .quick-access-bar[game_id], .card[game_id], .user-rating[game_id]')
+        .forEach(el => {
+          const v = el.getAttribute('game_id');
+          if (v) ids.add(v);
+        });
+      if (ids.size === 1) return [...ids][0];
+      if (ids.size > 1) return null;
+    }
+    return null;
+  }
+
+  function fixStaticRows() {
+    if (!isOwnProfileSurface()) return; // never repaint other users' / community rows
+    const rows = [...document.querySelectorAll('.star-ratings-static')];
+    if (!rows.length) return;
+    const pending = [];
+    rows.forEach(row => {
+      const gameId = rowGameId(row);
+      if (!gameId) return;
+      if (staticRowStars.has(gameId)) {
+        const v = staticRowStars.get(gameId);
+        // null = no stored value: leave the site's own render untouched (server
+        // truth). Clearing a rating zeroes rows explicitly in clearRating().
+        if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.add(row);
+        else if (v != null && !row.dataset.qsWarned) {
+          row.dataset.qsWarned = '1';
+          console.warn(LOG, 'static row for game', gameId, 'has a stored value but could not be fixed (markup?)');
+        }
+        return;
+      }
+      pending.push([row, gameId]);
+    });
+    if (!pending.length) return;
+    // one storage read for every unknown row on the page (sorted views have many)
+    const keys = [...new Set(pending.map(([, g]) => starsKey(g)))];
+    // F6: capture per-game op sequence + global epoch BEFORE the async read. A
+    // submit/clear/wipe landing mid-read owns newer state; writing these stale
+    // results over it would resurrect old values (audit F6 interleavings 1-2).
+    const ops = new Map(pending.map(([, gameId]) => [gameId, (state.get(gameId) || {}).opSeq || 0]));
+    const epoch = interactionEpoch;
+    try {
+      chrome.storage.local.get(keys, items => {
+        if (epoch !== interactionEpoch) { setTimeout(scan, 0); return; } // state changed mid-read; retry via scan
+        // Race#7: a failed batch read must NOT cache nulls — that would mark the
+        // games as "no stored value" and suppress repaint until an unrelated
+        // mutation. Leave them unknown so the next scan retries.
+        if (chrome.runtime && chrome.runtime.lastError) {
+          console.warn(LOG, 'fixStaticRows batch read failed:', chrome.runtime.lastError.message);
+          return;
+        }
+        pending.forEach(([row, gameId]) => {
+          if (!row.isConnected || rowGameId(row) !== gameId) return; // DOM moved under us
+          if (((state.get(gameId) || {}).opSeq || 0) !== ops.get(gameId)) return; // newer op owns this game
+          const raw = items ? items[starsKey(gameId)] : null;
+          const stars = validStoredStars(raw);
+          staticRowStars.set(gameId, stars);
+          if (stars != null && bgdFixStaticRow(row, stars)) recentlyFixedRows.add(row);
+        });
+      });
+    } catch (_) { /* storage unavailable: leave server truth */ }
+  }
+
+  // Self-heal: px clip widths are measured against live layout — a row painted
+  // before fonts settle or after a Turbo re-render can be stale. Re-measure rows
+  // we touched in the last few seconds on every scan (bounded, idempotent: no
+  // writes when geometry is unchanged).
+  function healRecentRows() {
+    if (!recentlyFixedRows.size) return;
+    // Race v1.3.15 (Surface NEW-2): same own-surface rule as every other row painter
+    // (defense-in-depth; entries only enter the set via gated callers).
+    if (!isOwnProfileSurface()) return;
+    for (const row of recentlyFixedRows) {
+      if (!row.isConnected) { recentlyFixedRows.delete(row); continue; }
+      const gameId = rowGameId(row);
+      const v = gameId != null ? staticRowStars.get(gameId) : null;
+      if (v != null) bgdFixStaticRow(row, v);
+    }
+  }
+
+  const reportedGroups = new Set(); // gameIds the fallback scanner decided to skip (diagnostics)
+
+  // Surface NEW-1 (v1.3.15): the site owns the POST for modal/log-editor submissions,
+  // so we never see the created game_log_id in a response. Once the log is hydrated the
+  // site renders <button id="delete_rating_<gid>" game_log_id="<id>">; adopt that id for
+  // any game whose rating is checked server-side but whose id we never captured.
+  // Without it, clear falls back to local-only reconciliation and the rating
+  // resurrects after reload. Only fills a missing/invalid id, never replaces a valid one.
+  // v1.3.17 (surface NEW-1): ids this session proved DEAD (deleted or 404). After a
+  // clear the site's delete button can linger with the superseded id; re-adopting it
+  // would make a later clear DELETE a dead id and leave the live log (surface NEW-2).
+  const deadLogIds = new Map(); // gameId -> Set<id>
+  function markLogIdDead(gameId, id) {
+    if (id == null) return;
+    let set = deadLogIds.get(gameId);
+    if (!set) { set = new Set(); deadLogIds.set(gameId, set); }
+    set.add(String(id));
+  }
+  function adoptSiteLogId(gameId) {
+    // v1.3.20 (surface N-1): adoption writes per-game state, and state outlives
+    // Turbo navigations. On another user's profile the site renders THEIR delete
+    // buttons for the same game ids, so an ungated adopt could overwrite the
+    // viewer's log id with a foreign one (cross-user contamination feeding the
+    // clear/resurrect chain).
+    // v1.3.21 (surface NF-1): the clone-presence escape hatch was context-blind
+    // (a foreign user's game page also hosts an upgraded clone). Never adopt on
+    // a /u/ page that is not ours; elsewhere (game pages, search) the rendered
+    // delete control belongs to the viewer's own rating context.
+    if (!isOwnProfileSurface() && /^\/u\//.test(location.pathname)) return false;
+    const btn = document.getElementById('delete_rating_' + gameId);
+    const id = btn && btn.getAttribute('game_log_id');
+    if (!id || !/^\d+$/.test(String(id))) return false;
+    const s = state.get(gameId);
+    if (!s) return false;
+    // Surface v1.3.16 (H1): only adopt for a game that currently HOLDS a rating.
+    // After a clear the server-side residue (checked radio, delete button) can
+    // linger until reload; re-adopting then would resurrect a stale id that later
+    // blocks adoption of a genuinely new log or DELETEs a superseded one.
+    if (!(s.stars > 0)) return false;
+    // v1.3.17 (surface NEW-2): never re-adopt an id we already proved dead.
+    const dead = deadLogIds.get(gameId);
+    if (dead && dead.has(String(id))) return false;
+    if (s.logId != null && /^\d+$/.test(String(s.logId))) {
+      // v1.3.18 (surface NEW-M1): a DIFFERENT rendered id means the site now
+      // exposes a newer log for this game (modal re-rate). Keeping the old id
+      // makes a later clear DELETE a superseded id (404 -> treated as cleared)
+      // while the live log survives -> the rating resurrects after reload.
+      // Never replace while a mutation is in flight (it may be about to persist
+      // its own captured id); same id needs no work.
+      if (String(id) === String(s.logId) || s.busy) return false;
+      console.log(LOG, 'replacing superseded log id for game', gameId, ':', s.logId, '->', id);
+    }
+    s.logId = String(id);
+    storageSet(logKey(gameId), s.logId);
+    // v1.3.17 (race N3): data-qs-log is the MAIN-world bridge's only source for
+    // this id — a silently changed s.logId would leave .state.get() stale.
+    // v1.3.24 (surface NEW-3/NEW-4): rendering is best-effort here. The id is
+    // already committed to memory + storage; a render throw must not turn a
+    // successful adoption into a caller exception with partial state.
+    try { renderAll(gameId); } catch (err) { console.error(LOG, 'adopt render failed:', err); }
+    console.log(LOG, 'adopted site log id for game', gameId, '->', s.logId);
+    return true;
+  }
+  // v1.3.17 (surface NEW-1): scan the site's RENDERED delete controls, not the
+  // checked radios. The modal's own radios (name rating_modal, no star-radio
+  // class) can never match `input.star-radio:checked`, so a first-ever rating
+  // made through the log modal had no post-save adoption trigger at all.
+  function adoptRenderedLogIds() {
+    document.querySelectorAll('.cancel-rating[id^="delete_rating_"]').forEach(btn => {
+      const gid = btn.id.slice('delete_rating_'.length);
+      if (!/^\d+$/.test(gid)) return;
+      // v1.3.24 (surface NEW-4): one bad target must not abort the rest of the scan.
+      try { adoptSiteLogId(gid); } catch (err) { console.error(LOG, 'adoption failed for game', gid, err); }
+    });
+  }
+
+  let scanQueued = false;
+  function scan() {
+    if (scanQueued) return;
+    scanQueued = true;
+    requestAnimationFrame(() => {
+      scanQueued = false;
+      // upgrade any new native widgets (Turbo navigation, modal opening, re-renders)
+      document.querySelectorAll('.star-rating-field').forEach(f => {
+        if (!f.dataset.qsUpgraded) upgradeField(f);
+      });
+      // fallback: rating radio groups whose wrapper isn't .star-rating-field
+      // (search results, listing cards reuse the same widget partial but the
+      // wrapper may differ). Only auto-upgrade pure-widget containers; anything
+      // else is logged for diagnosis instead of being guessed at.
+      scanRadioGroups();
+      scanModal();
+      upgradeProfileCards();
+      fixStaticRows();
+      healRecentRows();
+      adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
+      // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
+      // response can still run bridgeRespond after any age-based forget, and ids
+      // are monotonic so remembering them costs a tiny entry per call and is the
+      // only thing that keeps late restamps suppressed. Memory is negligible.
+      diagModal();
+      diagListing();
+      diagSearch();
+      // keep natives we already replaced hidden (site JS may re-show them)
+      document.querySelectorAll('[data-qs-native]').forEach(f => {
+        if (f.style.display !== 'none') f.style.display = 'none';
+      });
+    });
+  }
+
+  // Group un-upgraded star-radio inputs by their rating_<gameId> name and upgrade
+  // them even when the container isn't .star-rating-field.
+  function scanRadioGroups() {
+    const groups = new Map();
+    document.querySelectorAll('input.star-radio').forEach(r => {
+      const m = /^rating_(\d+)$/.exec(r.name || '');
+      if (!m) return;
+      if (r.closest('[data-qs-upgraded]')) return;
+      const arr = groups.get(m[1]);
+      if (arr) arr.push(r); else groups.set(m[1], [r]);
+    });
+    groups.forEach((radios, gameId) => {
+      if (reportedGroups.has(gameId)) return;
+      const container = tightestContainer(radios);
+      if (!container) {
+        reportedGroups.add(gameId);
+        console.warn(LOG, 'rating group', gameId, ': no common container found');
+        return;
+      }
+      if (container.matches('.star-rating-field') || isSafeWidgetContainer(container)) {
+        upgradeField(container);
+        return;
+      }
+      reportedGroups.add(gameId);
+      console.warn(LOG, 'skipped rating group', gameId, '— container is not a pure widget:', container);
+    });
+  }
+
+  // Smallest ancestor containing exactly this group's radios and no others.
+  function tightestContainer(radios) {
+    let node = radios[0].parentElement;
+    while (node && node !== document.documentElement) {
+      const mine = node.querySelectorAll('input.star-radio');
+      if (mine.length === radios.length && radios.every(r => node.contains(r))) return node;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  // A container safe to hide wholesale: only widget-ish content, no links/media.
+  function isSafeWidgetContainer(el) {
+    return !el.querySelector('a, img, video, iframe, svg, canvas, input:not(.star-radio)');
+  }
+
+  // One-time diagnostics: capture structures we can't see from here so the
+  // per-surface handlers can be written against real DOM.
+  let modalDiag = false;
+  function diagModal() {
+    if (modalDiag) return;
+    const m = document.getElementById('modal-rating');
+    if (!m) return;
+    modalDiag = true;
+    const radios = [...m.querySelectorAll('input[type=radio]')]
+      .map(r => ({ name: r.name, id: r.id, value: r.value, checked: r.checked }));
+    console.log(LOG, 'modal-rating present; radios:', JSON.stringify(radios).slice(0, 600));
+    console.log(LOG, 'modal-rating HTML:', m.outerHTML.slice(0, 1200));
+  }
+
+  let listingDiag = false;
+  function diagListing() {
+    if (listingDiag) return;
+    const cards = document.querySelectorAll('.user-rating');
+    if (!cards.length) return;
+    listingDiag = true;
+    console.log(LOG, `listing surface: ${cards.length} .user-rating card(s); first card HTML:`, cards[0].outerHTML.slice(0, 800));
+    // v1.3.9 follow-up: the user's sorted-view + profile pages still render wrong
+    // fills. Capture what rating markup these cards ACTUALLY contain (the earlier
+    // paste truncated before any star row) so the paint path can be written against
+    // real DOM instead of guessed structure.
+    const rated = [...cards].filter(c => parseFloat(c.getAttribute('data-rating')) > 0);
+    console.log(LOG, `listing diag: ${rated.length} card(s) with data-rating>0`);
+    rated.slice(0, 3).forEach(c => {
+      const rows = c.querySelectorAll('.star-ratings-static');
+      console.log(LOG, 'card', c.getAttribute('game_id'), 'data-rating=' + c.getAttribute('data-rating'),
+        '| .star-ratings-static:', rows.length,
+        '| star-ish nodes:', c.querySelectorAll('[class*="star"]').length,
+        '| HTML tail:', c.outerHTML.slice(-900));
+    });
+  }
+
+  // Search-results page (/games/search/...): the widget partial there uses a
+  // .star-rating-search container (radio ids rating_<value>_<gameId>) plus an
+  // adjacent #delete_rating_<gameId> button carrying game_log_id. The server-
+  // rendered markup (radio names, wrapper structure) is not in the JS bundle and
+  // the site is behind an anti-bot wall, so capture it here on first sight —
+  // console + chrome.storage.local (key bgd_qs_diag_search) — to write the
+  // per-surface handler against real DOM.
+  let searchDiag = false;
+  function diagSearch() {
+    if (searchDiag) return;
+    const groups = document.querySelectorAll('.star-rating-search');
+    if (!groups.length) return;
+    searchDiag = true;
+    const first = groups[0];
+    const radios = [...first.querySelectorAll('input[type=radio]')]
+      .map(r => ({ name: r.name, id: r.id, value: r.value, checked: r.checked }));
+    console.log(LOG, `search surface: ${groups.length} .star-rating-search group(s); first group radios:`, JSON.stringify(radios).slice(0, 900));
+    console.log(LOG, 'search container HTML:', first.outerHTML.slice(0, 1500));
+    const del = document.querySelector('[id^="delete_rating_"]');
+    if (del) {
+      console.log(LOG, 'delete button sample:', del.outerHTML.slice(0, 300),
+        JSON.stringify({ id: del.id, gameLogId: del.getAttribute('game_log_id'), cls: del.className }));
+    }
+    try {
+      chrome.storage.local.set({
+        bgd_qs_diag_search: JSON.stringify({ at: Date.now(), url: location.href, radios, html: first.outerHTML.slice(0, 3000) }),
+      }, () => {});
+    } catch (_) {}
+  }
+
+  const mo = new MutationObserver(scan);
+  mo.observe(document.documentElement, { childList: true, subtree: true });
+  // F8 (audit): Turbo swaps replace the DOM wholesale — drop caches keyed to
+  // the old document (hover previews, fallback-scanner skip list) so freshly
+  // injected content is reconsidered instead of masked by stale negatives.
+  function resetTurboCaches() {
+    cancelStaleRevalidations(); previews.clear(); reportedGroups.clear();
+    // Race#3 / Surface#4: identity detection can fail once before the nav is
+    // hydrated (cached null would poison the gate for the whole document) and
+    // pending async work must not cross a navigation boundary — bump the epoch
+    // so in-flight storage reads/renders from the old page are dropped.
+    selfUsernameCache = undefined;
+    interactionEpoch++;
+  }
+  document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
+  document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
+  // pixel clip widths go stale on resize / font swap — re-measure via scan()
+  window.addEventListener('resize', () => scan());
+  // F7 (audit): cheap layout-stability triggers. Webfont swap and Bootstrap
+  // modal show both change measured geometry after our first paint; without a
+  // re-scan the pixel clip widths stay computed against the old metrics.
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => scan()).catch(() => {});
+  }
+  document.addEventListener('shown.bs.modal', () => scan());
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
+  scan();
+
+  // debug hooks for the empirical test phase (isolated world). NOTE: distinct name
+  // from the MAIN-world bridge object (window.__bgdQS) — page-context eval reaches
+  // the main world, so this hook must not collide with it.
+  window.__bgdQSDebug = {
+    state, previews, scan, submitRating, clearRating, logKey, starsKey, initGame,
+    // v1.3.13: surface helpers exposed for live probing (preview-browser tests
+    // drive these directly — e.g. F2 seedState preservation, F3 modal recovery).
+    fixStaticRows, upgradeProfileCards, isOwnProfileSurface, selfUsername,
+    paintStaticRowsFor, zeroStaticRowsFor, patchProfileCardsFor, zeroProfileCardsFor,
+    scanModal, rowGameId,
+    // v1.3.15: reviewer-fix helpers exposed for live probing.
+    // v1.3.17: adoption internals for dead-id / rendered-button tests.
+    validStoredStars, adoptSiteLogId, adoptRenderedLogIds, markLogIdDead, deadLogIds,
+  };
+
+  /* Debug bridge to the main world: the main-world half lives in
+   * content/bridge-main.js, declared as a "world": "MAIN" content script in
+   * the manifest (page CSP cannot block Chrome-injected content scripts,
+   * unlike inline <script> injection from this isolated-world script).
+   *
+   * Response channels (the bridge races both):
+   *  1. postMessage — classic channel, but cross-world MessageEvent delivery
+   *     proved unreliable in headless testing: requests arrive and execute,
+   *     yet responses never surfaced in the main world.
+   *  2. DOM stamp on <html> (data-qs-resp-<reqId>) — attributes are shared
+   *     across worlds by definition (the data-qs-* state bridge relies on this),
+   *     so this is the reliable channel; the bridge polls its own reqId's
+   *     attribute and removes it when it finishes.
+   *
+   * submit/clear respond immediately with 'accepted' and run in the background:
+   * an await inside the responder must never be able to stall the response.
+   * Callers verify completion by polling state / the network log. */
+  // Race#10: reqIds the caller cancelled (timeout). bridgeRespond refuses to
+  // stamp them, so a late response cannot recreate a removed data-qs-resp-* attr.
+  // Map id -> cancelled-at kept for diagnostics; entries are intentionally never
+  // dropped (v1.3.17 N5: forgetting an id reopens the late-restamp window, and
+  // monotonic ids make the memory cost trivial).
+  const cancelledReqIds = new Map();
+
+  function bridgeRespond(reqId, op, result) {
+    // Race#10: never stamp a response for a cancelled (timed-out) request — the
+    // caller has already removed its per-reqId attribute and stopped polling;
+    // re-creating it here would leak data-qs-resp-* attributes on <html>.
+    if (cancelledReqIds.has(String(reqId))) return;
+    try { window.postMessage({ __bgdQSResp: true, reqId, op, result }, '*'); } catch (_) {}
+    const payload = JSON.stringify({ reqId, op, result });
+    // F9 (audit): per-reqId attribute stamp. The legacy single slot was removed in
+    // v1.3.15 (Surface NEW-3): nothing read it, and it retained the last payload.
+    try { document.documentElement.setAttribute('data-qs-resp-' + reqId, payload); } catch (_) {}
+  }
+
+  window.addEventListener('message', e => {
+    const d = e.data;
+    if (!d || d.__bgdQSReq !== true) return;
+    // No e.source check: cross-world source identity is unreliable. Gating on
+    // the __bgdQSReq flag + op whitelist adds no attack surface (a page script
+    // could already issue these same requests via fetch with the in-DOM CSRF).
+    const { op, gameId } = d;
+    if (op === 'submit') {
+      bridgeRespond(d.reqId, op, 'accepted');
+      Promise.resolve(submitRating(String(gameId), d.stars))
+        .catch(err => console.error(LOG, 'bridge submit failed:', err));
+    } else if (op === 'clear') {
+      bridgeRespond(d.reqId, op, 'accepted');
+      Promise.resolve(clearRating(String(gameId)))
+        .catch(err => console.error(LOG, 'bridge clear failed:', err));
+    } else if (op === 'storageGet' || op === 'storageSet' || op === 'storageRemove') {
+      // test/debug hook: chrome.storage lives in THIS world only; the main-world
+      // bridge proxies through here so page-context tooling can seed/inspect it.
+      Promise.resolve((async () => {
+        if (op === 'storageGet') return await storageGet(String(d.key));
+        if (op === 'storageSet') { await storageSet(String(d.key), d.value); return 'ok'; }
+        await storageRemove(String(d.key));
+        return 'ok';
+      })()).then(r => bridgeRespond(d.reqId, op, r))
+        .catch(err => bridgeRespond(d.reqId, op, 'error: ' + (err && err.message)));
+    } else if (op === 'cancel') {
+      // Race#10: the caller gave up (timeout) — mark the reqId cancelled so a
+      // LATE response for it is not stamped onto <html> and left to accumulate.
+      // Race v1.3.15 (NEW-3): also remove any attribute already stamped for this
+      // reqId. The caller's finish() removes it too, but a response that lands
+      // between finish()'s removeAttribute and this message's processing could
+      // restamp it after the caller stopped polling; removing here closes that
+      // window. The cancelled-reqId 'cancelled' response is itself suppressed
+      // by bridgeRespond (reqId is already in the set).
+      const cancelId = String(d.reqId);
+      cancelledReqIds.set(cancelId, Date.now());
+      try { document.documentElement.removeAttribute('data-qs-resp-' + cancelId); } catch (_) {}
+      bridgeRespond(cancelId, op, 'cancelled');
+    } else {
+      let result = null;
+      try {
+        if (op === 'state') result = state.has(gameId) ? { ...state.get(gameId) } : null;
+        else if (op === 'all') result = [...state.entries()].map(([k, v]) => [k, { ...v }]);
+        else if (op === 'preview') result = previews.has(gameId) ? previews.get(gameId) : null;
+        else if (op === 'scan') { scan(); result = 'ok'; }
+        // test/debug hook: re-run a game's init decision path (storage restore +
+        // stale revalidation) without a page reload — used by the CDP suite to
+        // exercise the conservative-wipe guard deterministically. `logId` optionally
+        // overrides the in-memory log id (the main-world state proxy is write-only,
+        // so tests cannot reset it directly).
+        else if (op === 'initGame') {
+          const s = state.get(String(gameId));
+          if (s && d.logId !== undefined) s.logId = d.logId;
+          // v1.3.27 (surface NEW-2): pass the RAW value. Number(...) coercion here
+          // would turn true -> 1 or '4.5' -> 4.5 before initGame's type check ran.
+          initGame(String(gameId), d.nativeStars);
+          result = 'ok';
+        }
+        else result = 'unknown op: ' + op;
+      } catch (err) { result = 'error: ' + (err && err.message); }
+      bridgeRespond(d.reqId, op, result);
+    }
+  });
+
+  console.log(LOG, 'quarter-star content script v' + EXT_VERSION + ' loaded on', location.pathname);
+})();

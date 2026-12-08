@@ -1,0 +1,129 @@
+/* Backloggd Quarter Stars — clone widget styles.
+ *
+ * The clone mirrors the native widget's font, size, glyph and colors at
+ * runtime (see content/quarter-stars.js mirrorMetrics), exposed here as
+ * CSS custom properties with safe fallbacks:
+ *   --qs-font        FontAwesome (mirrored from native label ::before)
+ *   --qs-size         font-size (mirrored)
+ *   --qs-base-color   unchecked star color (= var(--back-interact) mirrored)
+ *   --qs-fill-color   checked/hover star color (= var(--back-pink-dk) mirrored)
+ *
+ * Quarter fill technique: each star is a base glyph + an absolutely-positioned
+ * duplicate glyph layer clipped to an exact pixel width (the site's own
+ * .stars-top overflow-clip pattern, made pixel-exact via JS measurement).
+ */
+
+.qs-field {
+  position: relative; /* anchor for the out-of-flow aux area (no reflow) */
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: var(--qs-font, FontAwesome);
+  font-size: var(--qs-size, 1.7rem);
+  line-height: normal;
+  color: var(--qs-base-color, inherit);
+  cursor: default;
+}
+
+.qs-stars {
+  display: inline-flex;
+  align-items: baseline;
+  cursor: pointer;
+  /* match native label spacing: padding 0 .2rem per star */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.qs-star {
+  position: relative;
+  display: inline-block;
+  padding: 0 0.2rem; /* mirrors native .star-rating-field>label:before padding */
+}
+
+.qs-base {
+  color: var(--qs-base-color, inherit);
+  display: inline-block;
+}
+
+/* Clipped duplicate glyph layer — geometry (left/top/height/width) is set
+ * pixel-exactly by JS on every paint. */
+.qs-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--qs-fill-color, #e05c5c);
+  pointer-events: none;
+  visibility: hidden;
+  width: 0;
+  display: inline-block;
+}
+
+/* Aux area (transient messages) stays out of the visual footprint until hovered,
+ * so the widget looks identical to the native one. It is positioned ABSOLUTELY
+ * below the star row: appearing/disappearing must never reflow the centered
+ * stars (user-reported centering shift when a flash message showed). */
+.qs-aux {
+  display: none;
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  margin-top: 0.2rem;
+  align-items: center;
+  gap: 0.4rem;
+  font-family: inherit;
+  font-size: 0.75rem;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 5;
+}
+
+.qs-field:hover .qs-aux {
+  display: inline-flex;
+}
+
+/* × clear button. Deliberately .qs-cancel, NOT the site's .cancel-rating: the
+ * site binds an unguarded click handler to `.star-rating-field.rating-log
+ * .cancel-rating` that reads game_log_id and DELETEs /delete-rating/<id> (it
+ * would send /delete-rating/undefined if bound to our clone). These rules are
+ * a port of the site's own .cancel-rating styles so the clone looks identical:
+ *   .cancel-rating { ... } .cancel-rating:hover { ... }
+ *   .star-rating:hover .cancel-rating { opacity: 1 !important; }
+ */
+.qs-cancel {
+  background-color: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  bottom: 0;
+  color: var(--back-link, inherit);
+  font-size: 0.7rem;
+  left: 0;
+  line-height: 0;
+  margin: auto 0;
+  opacity: 0;
+  padding: 0;
+  position: absolute;
+  text-align: center;
+  top: 0;
+}
+
+.qs-cancel:hover {
+  color: #fff;
+  cursor: pointer;
+  opacity: 1;
+}
+
+/* mirrors .star-rating:hover .cancel-rating (our field is inside .star-rating
+ * on game pages, but not on every surface) */
+.qs-field:hover .qs-cancel {
+  opacity: 1 !important;
+}
+
+.qs-msg {
+  font-size: 0.75rem;
+  color: var(--qs-base-color, inherit);
+  opacity: 0.85;
+  white-space: nowrap;
+}
