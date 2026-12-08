@@ -246,6 +246,9 @@
   /* ---------------- widget ---------------- */
   function buildWidget(gameId, m, opts) {
     opts = opts || {};
+    // v1.6.6: a rebuilt widget must not inherit a hover preview from an element
+    // that no longer exists (its mouseleave can never fire).
+    previews.delete(gameId);
     const widget = document.createElement('div');
     // Inherit the native field's layout classes (col-auto mx-auto star-rating-field
     // rating-log ...) so the clone sits in the site's own centered layout instead
@@ -326,6 +329,11 @@
     stars.addEventListener('click', e => {
       const pos = zoneAt(stars, e.clientX);
       if (!pos) return;
+      // v1.6.6 (user-reported "bar stuck at 5 stars"): a hover preview paints in
+      // preference to the committed value, so a click must end it. Without this,
+      // clicking a lower quarter right after hovering the last star kept the bar
+      // at the old preview until the next mousemove/mouseleave.
+      previews.delete(gameId);
       interactionEpoch++;
       if (opts.modal) {
         // Log-modal path: no immediate POST. The site collects the checked
