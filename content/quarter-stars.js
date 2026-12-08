@@ -1,6 +1,6 @@
 /* Backloggd Quarter Stars — content script
  *
- * Replaces Backloggd's native half-star rating widget with a quarter-star (0.25)
+ * Replaces Backloggd's native half-star rating widget with a quarter-star (0.5-5.0)
  * version that looks identical: same FontAwesome glyph, font, size and colors are
  * mirrored at runtime from the native widget's computed styles, so the clone is
  * visually indistinguishable from the site's own widget in every context
@@ -25,7 +25,7 @@
 
   // gameId -> { stars:number, logId:string|null, busy:boolean }
   const state = new Map();
-  // gameId -> number|null (hover preview in stars, 0.25 steps)
+  // gameId -> number|null (hover preview in stars, quarter steps, 0.5-5.0)
   const previews = new Map();
   // Bumped on every user interaction (click/submit/clear). Async work that
   // captured an older epoch (storage reads in initGame, revalidation timers)
@@ -84,7 +84,11 @@
   // the original unscoped keys).
   let accountScope; // undefined = not computed; string afterwards
   function accountKey() {
-    if (accountScope === undefined) accountScope = (selfUsername() || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    // v1.7.6: encodeURIComponent is injective over distinct usernames
+    // ('ExampleName' -> 'J%C3%BCrgen' vs 'ExampleName'), unlike character replacement,
+    // which mapped distinct accounts onto one storage scope. Plain names are
+    // unchanged ('TestUser'), so existing scopes need no migration.
+    if (accountScope === undefined) accountScope = selfUsername() ? encodeURIComponent(selfUsername()) : '';
     return accountScope;
   }
   const logKey = gameId => `bgd_qs_log_${accountKey() ? accountKey() + '_' : ''}${gameId}`;
@@ -216,7 +220,7 @@
     const n = typeof v === 'number' ? v : NaN;
     // v1.3.25 (surface NEW-3): quarter alignment is part of the contract every
     // writer follows; a non-quarter finite value is corrupt/foreign data.
-    return Number.isFinite(n) && n > 0 && n <= 5 && Number.isInteger(n * 4) ? n : null;
+    return Number.isFinite(n) && n >= 0.5 && n <= 5 && Number.isInteger(n * 4) ? n : null;
   }
 
   function seedState(gameId, nativeStars) {
@@ -437,14 +441,15 @@
         // epsilon keeps a pointer exactly on a quarter boundary (e.g. 50% of a
         // star) in the upper quarter instead of dropping to the lower one
         const q = Math.max(0, Math.min(3, Math.floor(frac * 4 + 1e-9)));
-        return { pos: i + 1, stars: i + (q + 1) / 4 };
+        // v1.8.0: the supported range starts at 0.5 - the lowest quarter snaps up.
+        return { pos: i + 1, stars: Math.max(0.5, i + (q + 1) / 4) };
       }
       const dist = Math.abs(clientX - (r.left + r.width / 2));
       if (!nearest || dist < nearest.dist) nearest = { dist, left: r.left, i };
     }
     if (nearest) {
       const q = clientX < nearest.left ? 0 : 3;
-      return { pos: nearest.i + 1, stars: nearest.i + (q + 1) / 4 };
+      return { pos: nearest.i + 1, stars: Math.max(0.5, nearest.i + (q + 1) / 4) };
     }
     return null;
   }
@@ -538,7 +543,8 @@
     const s = seedState(gameId, 0);
     // v1.3.27 (surface NEW-2): strict TYPE + quarter invariants. The old
     // Number(stars) coercion let true / '4.5' / ['4.5'] through as valid quarters.
-    if (typeof stars !== 'number' || !Number.isFinite(stars) || stars <= 0 || stars > 5 || !Number.isInteger(stars * 4)) {
+    // v1.8.0: the supported range is 0.5-5.0 (0.25 is no longer a rating).
+    if (typeof stars !== 'number' || !Number.isFinite(stars) || stars < 0.5 || stars > 5 || !Number.isInteger(stars * 4)) {
       console.warn(LOG, 'submitRating: rejecting invalid stars', stars);
       return;
     }
@@ -917,7 +923,9 @@
         }
         // v1.3.28 (race NEW-2): persisted stars by read-compare, not under the
         // memory guard — a guard bail must not leave the server-deleted value.
+        // v1.7.6: re-check op ownership like the other continuation.
         storageGet(starsKey(gameId)).then(r2 => {
+          if (((state.get(gameId) || {}).opSeq || 0) !== op) return;
           if (r2.ok && Number(r2.value) === prevStars) storageRemove(starsKey(gameId));
         });
         renderAll(gameId);
@@ -933,6 +941,7 @@
         zeroProfileCardsFor(gameId);
       }
       storageGet(starsKey(gameId)).then(r2 => {
+        if (((state.get(gameId) || {}).opSeq || 0) !== op) return; // v1.7.6
         if (r2.ok && Number(r2.value) === prevStars) storageRemove(starsKey(gameId));
       });
       renderAll(gameId);
@@ -1251,6 +1260,22 @@
       // F5: full reconciliation — the old code removed the keys but left s.logId,
       // painted rows and rendered state stale (a later clear could then DELETE a
       // dead log id, and listing fills kept showing an already-wiped rating).
+      // v1.7.6: a LIVE log still renders its delete control. A 0.5★ server rating
+      // renders as native 0 (no checked radio), so without this proof the smallest
+      // quarter values would be wiped as if deleted. Keep + restore instead.
+      if (document.getElementById('delete_rating_' + gameId)) {
+        console.log(LOG, 'stale candidate for', gameId, 'still has a rendered log; keeping local copy');
+        storageGet(starsKey(gameId)).then(r => {
+          if (epoch !== interactionEpoch || !r.ok) return;
+          const st = validStoredStars(r.value);
+          if (st != null && s.stars === 0) {
+            s.stars = st; renderAll(gameId);
+            staticRowStars.set(gameId, st);
+            paintStaticRowsFor(gameId, st);
+          }
+        }).catch(err => console.error(LOG, 'stale keep restore failed:', err));
+        return;
+      }
       console.log(LOG, 'stale storage for game', gameId, '- server has no rating; clearing local copy');
       interactionEpoch++; // authoritative change: invalidate pending async reads (F6)
       // Race#1: the wipe is a mutation like any other — claim an op number so an
@@ -1855,22 +1880,27 @@
   // "Game Ratings" aggregate on the homepage is never modified.
   let personalRatingsDone = false;
 
-  function refinePersonalRatings() {
-    if (personalRatingsDone) return;
+  // Any of OUR OWN collection rating views (profile uses /played/, the home
+  // widget uses /added/); the global aggregate has no such links. Re-queried
+  // inside the async callback (v1.7.6: the captured list could go stale).
+  function personalColumns() {
     const self = selfUsername();
-    if (!self) return;
-    // Any of OUR OWN collection rating views (profile uses /played/, the home
-    // widget uses /added/); the global aggregate has no such links.
+    if (!self) return [];
     const ownPrefix = '/u/' + self + '/games/';
-    const own = [...document.querySelectorAll('.top-tooltip')].filter(col => {
+    return [...document.querySelectorAll('.top-tooltip')].filter(col => {
       const a = col.querySelector('a[href]');
       const href = (a && a.getAttribute('href')) || '';
       return href.startsWith(ownPrefix) && /rating:\d+/.test(href);
     });
-    if (!own.length) return;
+  }
+
+  function refinePersonalRatings() {
+    if (personalRatingsDone) return;
+    if (!personalColumns().length) return;
     chrome.storage.local.get(null, items => {
       if (chrome.runtime && chrome.runtime.lastError) return; // retry later
       personalRatingsDone = true;
+      const own = personalColumns(); // v1.7.6: fresh list, not the captured one
       const exact = Object.keys(items || {})
         .filter(k => k.startsWith('bgd_qs_stars_'))
         .map(k => validStoredStars(items[k]))
@@ -1926,11 +1956,26 @@
             const rect = a.getBoundingClientRect();
             if (rect.width <= 0) return;
             const qi = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
-            const box = [...document.querySelectorAll('.tippy-box')].find(b => {
-              const root = b.parentElement;
-              return root && /visibility: visible/.test(root.getAttribute('style') || '');
-            });
-            const content = box && box.querySelector('.tippy-content');
+            // v1.7.6: resolve the popper robustly: the reference's own
+            // aria-describedby link first (per tippy's wiring), then any
+            // actually-visible tippy box (computed style, not an inline regex).
+            const findContent = () => {
+              for (const ref of [a, col]) {
+                const pid = ref.getAttribute('aria-describedby');
+                const popper = pid && document.getElementById(pid);
+                const c = popper && popper.querySelector('.tippy-content');
+                if (c) return c;
+              }
+              const box = [...document.querySelectorAll('.tippy-box')].find(b => {
+                const cs = getComputedStyle(b);
+                const root = b.parentElement;
+                const rcs = root ? getComputedStyle(root) : null;
+                return cs.visibility !== 'hidden' && cs.display !== 'none' &&
+                  (!rcs || (rcs.visibility !== 'hidden' && rcs.display !== 'none'));
+              });
+              return box ? box.querySelector('.tippy-content') : null;
+            };
+            const content = findContent();
             if (!content) return;
             const cnt = qc[qi] || 0;
             const total = qc.reduce((x, y) => x + y, 0) || 1;
@@ -2283,7 +2328,9 @@
           if (s && d.logId !== undefined) s.logId = d.logId;
           // v1.3.27 (surface NEW-2): pass the RAW value. Number(...) coercion here
           // would turn true -> 1 or '4.5' -> 4.5 before initGame's type check ran.
-          initGame(String(gameId), d.nativeStars);
+          // v1.7.6: initGame is async; never leave its rejection unhandled.
+          Promise.resolve(initGame(String(gameId), d.nativeStars))
+            .catch(err => console.error(LOG, 'bridge initGame failed:', err));
           result = 'ok';
         }
         else result = 'unknown op: ' + op;
