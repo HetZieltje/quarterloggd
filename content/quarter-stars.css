@@ -128,3 +128,18 @@
 .top-tooltip a[data-qs-quarters] > .bar-h:nth-child(2) {
   right: 0;
 }
+
+/* v1.7.2: the site's `#ratings-bars-height .col:hover .bar-h` highlighted BOTH
+ * quarter bars. Restore per-bar hover using the site's own colors (no new
+ * visual style): only the bar under the pointer gets the hover color. */
+#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h:not(:hover) {
+  background-color: var(--back-pink);
+}
+
+#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h.empty:not(:hover) {
+  background-color: rgba(150, 150, 150, 0.21);
+}
+
+#ratings-bars-height .col > a[data-qs-quarters] > .bar-h:hover {
+  background-color: var(--back-pink-dk);
+}
