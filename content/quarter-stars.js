@@ -1162,9 +1162,17 @@
       if (nativeStars === 0 && !opts.noZero) s.stars = 0;
     } else if (Number.isFinite(stored) && stored > 0) {
       if (nativeStars > 0 && nativeStars < stored) {
-        // Race#5: never LOWER a higher live in-memory value to the stored one —
-        // seedState's preservation promise must survive reconciliation too.
-        s.stars = Math.max(s.stars, stored);
+        // v1.7.4 (account safety): restore ONLY when the server render is exactly
+        // the floor of our stored value (the true "flooring loss" case). Any other
+        // lower native value means the server rating genuinely differs (changed
+        // elsewhere, or a DIFFERENT account's rating for the same game in this
+        // browser) and must win. Usernames are the only account identity the site
+        // exposes, so this consistency gate is what keeps a renamed/squatted
+        // account from inheriting another account's exact value.
+        if (nativeStars === Math.floor(stored * 2) / 2) {
+          // Race#5: never LOWER a higher live in-memory value to the stored one.
+          s.stars = Math.max(s.stars, stored);
+        }
       } else if (nativeStars === 0 && !opts.noZero) {
         // Server shows NO rating while we hold one: either the log was deleted
         // outside our clear path (stale storage — user-reported resurrection bug)
