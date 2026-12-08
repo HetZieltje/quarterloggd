@@ -82,13 +82,16 @@
   // ids between accounts in the same browser. The scope is the signed-in
   // username when known (document-stable), empty otherwise (test harness keeps
   // the original unscoped keys).
-  let accountScope; // undefined = not computed; string afterwards
+  let accountScope = ''; // cached once the signed-in username is known
   function accountKey() {
     // v1.7.6: encodeURIComponent is injective over distinct usernames
     // ('ExampleName' -> 'J%C3%BCrgen' vs 'ExampleName'), unlike character replacement,
     // which mapped distinct accounts onto one storage scope. Plain names are
     // unchanged ('TestUser'), so existing scopes need no migration.
-    if (accountScope === undefined) accountScope = selfUsername() ? encodeURIComponent(selfUsername()) : '';
+    // v1.8.1: retry until the nav provides the username (never cache a miss).
+    if (accountScope) return accountScope;
+    const u = selfUsername();
+    if (u) accountScope = encodeURIComponent(u);
     return accountScope;
   }
   const logKey = gameId => `bgd_qs_log_${accountKey() ? accountKey() + '_' : ''}${gameId}`;
@@ -1181,6 +1184,14 @@
         if (nativeStars === Math.floor(stored * 2) / 2) {
           // Race#5: never LOWER a higher live in-memory value to the stored one.
           s.stars = Math.max(s.stars, stored);
+        } else {
+          // v1.8.1: the rendered server value is NOT the floor of our stored one,
+          // so it is a genuinely different rating (changed elsewhere). The server
+          // is authoritative: adopt it everywhere and drop the stale exact copy,
+          // or widget/static/sort surfaces would keep showing the old value.
+          s.stars = nativeStars;
+          staticRowStars.set(gameId, nativeStars);
+          storageRemove(starsKey(gameId));
         }
       } else if (nativeStars === 0 && !opts.noZero) {
         // Server shows NO rating while we hold one: either the log was deleted
@@ -1260,10 +1271,11 @@
       // F5: full reconciliation — the old code removed the keys but left s.logId,
       // painted rows and rendered state stale (a later clear could then DELETE a
       // dead log id, and listing fills kept showing an already-wiped rating).
-      // v1.7.6: a LIVE log still renders its delete control. A 0.5★ server rating
-      // renders as native 0 (no checked radio), so without this proof the smallest
-      // quarter values would be wiped as if deleted. Keep + restore instead.
-      if (document.getElementById('delete_rating_' + gameId)) {
+      // v1.8.1: require a LIVE control (numeric log id, not hidden), not merely
+      // an element with that id - a stale/hidden control must not resurrect.
+      const delBtn = document.getElementById('delete_rating_' + gameId);
+      const delLogId = delBtn && delBtn.getAttribute('game_log_id');
+      if (delBtn && /^\d+$/.test(String(delLogId)) && !delBtn.classList.contains('d-none')) {
         console.log(LOG, 'stale candidate for', gameId, 'still has a rendered log; keeping local copy');
         storageGet(starsKey(gameId)).then(r => {
           if (epoch !== interactionEpoch || !r.ok) return;
@@ -1569,8 +1581,10 @@
     // the gate into every scan batch — fall back to the raw segment.
     let name = null;
     if (m) { try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; } }
-    selfUsernameCache = name;
-    return selfUsernameCache;
+    // v1.8.1: never cache a MISS - the nav can hydrate after the first scan, and a
+    // cached null would disable every own-surface feature for the whole page.
+    if (name) selfUsernameCache = name;
+    return name;
   }
 
   // Own-profile-surface gate (audit scope note, CONFIRMED live on /u/TestUser/
@@ -1897,12 +1911,19 @@
   function refinePersonalRatings() {
     if (personalRatingsDone) return;
     if (!personalColumns().length) return;
+    const epoch = interactionEpoch; // v1.8.1: a Turbo navigation invalidates this read
     chrome.storage.local.get(null, items => {
+      if (epoch !== interactionEpoch) return; // navigated away
       if (chrome.runtime && chrome.runtime.lastError) return; // retry later
       personalRatingsDone = true;
       const own = personalColumns(); // v1.7.6: fresh list, not the captured one
+      // v1.8.1: only THIS account's keys (v1.7.3 scoped them; reading every
+      // bgd_qs_stars_* key mixed other accounts' values into this histogram).
+      const scope = accountKey();
+      const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
       const exact = Object.keys(items || {})
-        .filter(k => k.startsWith('bgd_qs_stars_'))
+        .filter(k => k.startsWith(prefix))
+        .filter(k => scope || /^bgd_qs_stars_\d+$/.test(k)) // harness: legacy numeric only
         .map(k => validStoredStars(items[k]))
         .filter(v => v != null);
       // Quarter counts (index 1..20 = 0.25★..5★). Server counts are exact
@@ -1955,7 +1976,9 @@
           a.addEventListener('mousemove', ev => {
             const rect = a.getBoundingClientRect();
             if (rect.width <= 0) return;
-            const qi = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
+            const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
+            // v1.8.1: 0.25 is no longer a rating - the lowest slot reads 0.5.
+            const qi = Math.max(2, qiRaw);
             // v1.7.6: resolve the popper robustly: the reference's own
             // aria-describedby link first (per tippy's wiring), then any
             // actually-visible tippy box (computed style, not an inline regex).
