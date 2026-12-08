@@ -77,8 +77,43 @@
       });
     } catch (err) { console.warn(LOG, 'storageRemove sync failed:', err); res(); }
   });
-  const logKey = gameId => `bgd_qs_log_${gameId}`;
-  const starsKey = gameId => `bgd_qs_stars_${gameId}`;
+  // v1.7.3: account-scoped storage. chrome.storage.local is per BROWSER profile,
+  // not per Backloggd account, so unscoped keys would leak exact values and log
+  // ids between accounts in the same browser. The scope is the signed-in
+  // username when known (document-stable), empty otherwise (test harness keeps
+  // the original unscoped keys).
+  let accountScope; // undefined = not computed; string afterwards
+  function accountKey() {
+    if (accountScope === undefined) accountScope = (selfUsername() || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    return accountScope;
+  }
+  const logKey = gameId => `bgd_qs_log_${accountKey() ? accountKey() + '_' : ''}${gameId}`;
+  const starsKey = gameId => `bgd_qs_stars_${accountKey() ? accountKey() + '_' : ''}${gameId}`;
+
+  // One-time migration of pre-v1.7.3 unscoped keys into the current account's
+  // scope (only when an account is known; a no-op in the harness).
+  function migrateUnscopedStorage(done) {
+    const acct = accountKey();
+    if (!acct) { done(); return; }
+    chrome.storage.local.get(null, items => {
+      if (chrome.runtime && chrome.runtime.lastError) { done(); return; }
+      const moves = {};
+      Object.keys(items || {}).forEach(k => {
+        const m = /^bgd_qs_(stars|log)_(\d+)$/.exec(k);
+        if (!m) return;
+        const scoped = 'bgd_qs_' + m[1] + '_' + acct + '_' + m[2];
+        if (!(scoped in items)) moves[scoped] = items[k];
+      });
+      if (!Object.keys(moves).length) { done(); return; }
+      chrome.storage.local.set(moves, () => {
+        if (chrome.runtime && chrome.runtime.lastError) { done(); return; }
+        chrome.storage.local.remove(
+          Object.keys(items).filter(k => /^bgd_qs_(stars|log)_\d+$/.test(k)),
+          () => { done(); }
+        );
+      });
+    });
+  }
 
   /* ---------------- page helpers ---------------- */
   const csrf = () => {
@@ -2130,8 +2165,8 @@
     }
     scan();
   });
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
-  scan();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => migrateUnscopedStorage(scan));
+  else migrateUnscopedStorage(scan);
 
   // debug hooks for the empirical test phase (isolated world). NOTE: distinct name
   // from the MAIN-world bridge object (window.__bgdQS) — page-context eval reaches
