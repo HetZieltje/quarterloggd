@@ -925,15 +925,20 @@
   }
 
   function flash(gameId, text, isError) {
-    fieldsFor(gameId).forEach(w => w.querySelectorAll('.qs-msg').forEach(el => {
-      el.textContent = text || '';
-      el.hidden = !text;
-      el.style.color = isError ? '#e05c5c' : '';
-      if (text) {
-        clearTimeout(el._t);
-        el._t = setTimeout(() => { el.hidden = true; el.textContent = ''; }, 5000);
-      }
-    }));
+    fieldsFor(gameId).forEach(w => {
+      // v1.5.3 (parity BUG-5): .qs-aux is display:none until hover; a status
+      // message must be visible (and announced) without hovering.
+      w.classList.toggle('qs-has-msg', !!text);
+      w.querySelectorAll('.qs-msg').forEach(el => {
+        el.textContent = text || '';
+        el.hidden = !text;
+        el.style.color = isError ? '#e05c5c' : '';
+        if (text) {
+          clearTimeout(el._t);
+          el._t = setTimeout(() => { el.hidden = true; el.textContent = ''; w.classList.remove('qs-has-msg'); }, 5000);
+        }
+      });
+    });
   }
 
   /* ---------------- log modal (quarter stars) ---------------- */
@@ -1717,7 +1722,11 @@
         let newIds = 0;
         seenIds.forEach(id => { if (!seen.has(id)) { seen.add(id); newIds++; } });
         ratings.forEach((v, k) => { if (!all.has(k)) all.set(k, v); });
-        if (!newIds) break; // genuinely no new games -> stop (also caps at 50 pages)
+        // v1.5.3 (parity BUG-1): a duplicate-only page with a next link is NOT the
+        // end (the site explicitly points onward); only stop when nothing is new
+        // AND no next page is advertised, or the page yielded no games at all.
+        if (seenIds.size === 0 && !nextSrc) break;
+        if (!newIds && !nextSrc) break;
         // v1.5.1 (audit Finding 9): only follow a same-origin frame src.
         let next = null;
         if (nextSrc) {
@@ -1727,6 +1736,9 @@
           } catch (_) { /* fall back below */ }
         }
         url = next || (root + '?page=' + (page + 2));
+        // v1.5.3 (parity BUG-2): reaching the cap with more to read is truncation,
+        // not completion — abandon so a partial graph is never cached as complete.
+        if (page === 49 && url) return null;
       }
     }
     return all;
@@ -1841,7 +1853,13 @@
   function maybeRenderGraph() {
     if (graphHidden) return;
     const target = graphTarget();
-    if (!target) return;
+    if (!target) {
+      // v1.5.3 (parity BUG-4): don't leave the collection-only panel behind on a
+      // retained-DOM navigation away from the collection pages.
+      const stray = document.querySelector('[data-qs-graph]');
+      if (stray) stray.remove();
+      return;
+    }
     if (document.querySelector('[data-qs-graph]')) return; // already rendered
     if (graphPending) return; // scrape or panel render in flight
     const epoch = graphEpoch;
@@ -1964,7 +1982,10 @@
     // v1.5.1 (audit Finding 5): the snapshot includes the rendered server value,
     // so a Turbo swap that keeps the same ids but changes ratings is re-resolved.
     const key = cards.map(c => c.getAttribute('game_id') + ':' + (c.getAttribute('data-rating') || '')).join(',');
-    if (key === filterIdsKey) { applyFilter(); return; }
+    // v1.5.3 (parity BUG-3): also invalidate any older in-flight read. A rendered
+    // key can revert A->B->A; without this bump, B's read would still pass the
+    // monotonic guard and overwrite A's correct data.
+    if (key === filterIdsKey) { filterReqSeq++; applyFilter(); return; }
     // v1.5.2 (parity audit F3): a KEY check cannot order two reads of the SAME
     // snapshot; a monotonic id can. Only the newest issued read may apply.
     const req = ++filterReqSeq;
@@ -1994,6 +2015,9 @@
       // v1.5.2 (parity audit F5): leaving the filtered surface must not leave
       // hidden cards behind on retained DOM.
       document.querySelectorAll('.qs-filter-hidden').forEach(el => el.classList.remove('qs-filter-hidden'));
+      // v1.5.3 (parity BUG-4): and the injected control itself must not linger.
+      const stray = document.querySelector('[data-qs-filter]');
+      if (stray) stray.remove();
       return;
     }
     ensureFilterControl(target);

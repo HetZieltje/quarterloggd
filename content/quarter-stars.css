@@ -276,3 +276,8 @@
   outline: 2px solid var(--back-interact, currentColor);
   outline-offset: 1px;
 }
+
+/* v1.5.3 (parity BUG-5): a pending status message is visible without hover. */
+.qs-field.qs-has-msg .qs-aux {
+  display: inline-flex;
+}
