@@ -2282,9 +2282,16 @@
   document.addEventListener('hidden.bs.modal', () => {
     if (!modalOptimistic.size) return;
     if (modalTimer) clearTimeout(modalTimer);
-    modalTimer = setTimeout(() => {
+    const reconcile = () => {
+      // v1.5.8: while another modal is open, simply wait again (the map is kept
+      // deliberately so entries reconcile after the LAST modal closes) instead
+      // of dropping them on a bail/navigation. This also keeps the rollback
+      // from fighting a newly opened modal's prefill.
+      if (document.querySelector('.modal.show')) {
+        modalTimer = setTimeout(reconcile, 400);
+        return;
+      }
       modalTimer = null;
-      if (document.querySelector('.modal.show')) return; // another modal: reconcile on its close
       modalOptimistic.forEach((mo, gid) => {
         const s = state.get(gid);
         if (mo.nativeAtClick == null) {
@@ -2295,8 +2302,11 @@
         }
         const nativeRadio = [...document.querySelectorAll('input.star-radio')]
           .find(r => r.name === 'rating_' + String(gid) && r.checked && !r.closest('#modal-rating'));
-        const nativeNow = nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : 0;
-        if (nativeNow !== mo.nativeAtClick && s && s.stars > 0) {
+        // v1.5.8: a MISSING close-time radio is unverifiable, exactly like at
+        // click time — never coerce it to 0 (that read as "value changed" and
+        // persisted a phantom).
+        const nativeNow = nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : null;
+        if (nativeNow != null && nativeNow !== mo.nativeAtClick && s && s.stars > 0) {
           storageSet(starsKey(gid), s.stars);
           staticRowStars.set(gid, s.stars);
           paintStaticRowsFor(gid, s.stars);
@@ -2305,7 +2315,8 @@
         }
       });
       modalOptimistic.clear();
-    }, 400);
+    };
+    modalTimer = setTimeout(reconcile, 400);
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
   scan();
