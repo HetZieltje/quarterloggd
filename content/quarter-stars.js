@@ -1805,6 +1805,20 @@
     return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
   }
 
+  // v1.8.2: on bare sorted views there is no [data-rating]; derive the server
+  // half-star from the row's own rendered width (%), else its rating link.
+  // Shared by the sort and rating-page refinements.
+  function serverStarsOf(col) {
+    const rated = col.querySelector('[data-rating]');
+    if (rated) return (parseFloat(rated.getAttribute('data-rating')) || 0) / 2;
+    const top = col.querySelector('.star-ratings-static .stars-top');
+    const width = top && top.style.width;
+    if (width && /%$/.test(width)) return parseFloat(width) / 20; // width% = stars/5*100
+    const link = col.querySelector('a[href*="rating:"]');
+    const lm = link && /rating:(\d+)/.exec(link.getAttribute('href'));
+    return lm ? parseInt(lm[1], 10) / 2 : 0;
+  }
+
   function refineNativeSort() {
     if (!collectionScope()) {
       // v1.6.2: clear any order we left behind (retained-DOM navigation), so it
@@ -1840,18 +1854,6 @@
       if (card) return card.getAttribute('game_id');
       const row = col.querySelector('.star-ratings-static');
       return row ? rowGameId(row) : null;
-    };
-    // v1.8.2: on bare sorted views there is no [data-rating]; derive the server
-    // half-star from the row's own rendered width (%), else its rating link.
-    const serverStarsOf = col => {
-      const rated = col.querySelector('[data-rating]');
-      if (rated) return (parseFloat(rated.getAttribute('data-rating')) || 0) / 2;
-      const top = col.querySelector('.star-ratings-static .stars-top');
-      const width = top && top.style.width;
-      if (width && /%$/.test(width)) return parseFloat(width) / 20; // width% = stars/5*100
-      const link = col.querySelector('a[href*="rating:"]');
-      const lm = link && /rating:(\d+)/.exec(link.getAttribute('href'));
-      return lm ? parseInt(lm[1], 10) / 2 : 0;
     };
     const ids = cols.map(gidOfCol).filter(Boolean);
     const key = cols.map(c => {
@@ -1889,6 +1891,76 @@
         const lv = validStoredStars(items ? items[starsKey(gid)] : null);
         const sv = serverStarsOf(col);
         exactStars.set(gid, lv != null ? lv : (sv > 0 ? sv : null));
+      });
+      apply();
+    });
+  }
+
+  /* ---------------- native rating-page refinement (v1.9.0) ---------------- */
+  // The site's rating filter is server-side and exact on the FLOORED value, and
+  // its range token is ignored by the server (both verified live). Without added
+  // UI, the only quarter-capable request is an existing quarter bar click plus
+  // local exact values: the click records the intended exact value, and on the
+  // resulting /rating:N/ page cards that are not exactly that value are hidden.
+  // A plain /rating:N/ navigation means the half-star N/2. Hide-only: the server
+  // page can omit a quarter match whose floor is outside N, which cannot be
+  // recovered client-side.
+  const FILTER_INTENT_KEY = 'bgd_qs_filter_intent';
+  let filterExactKey = '';
+  let filterReqSeq = 0;
+  const filterExactStars = new Map();
+
+  function setFilterIntent(v) {
+    try { sessionStorage.setItem(FILTER_INTENT_KEY, JSON.stringify({ value: v, bin: Math.floor(v * 2), at: Date.now() })); } catch (_) {}
+  }
+  function readFilterIntent() {
+    try {
+      const j = JSON.parse(sessionStorage.getItem(FILTER_INTENT_KEY) || 'null');
+      return j && Date.now() - (j.at || 0) < 10 * 60 * 1000 ? j : null;
+    } catch (_) { return null; }
+  }
+  function clearFilterIntent() { try { sessionStorage.removeItem(FILTER_INTENT_KEY); } catch (_) {} }
+
+  function refineNativeRatingPage() {
+    const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
+    const restore = () => cols.forEach(c => {
+      if (c.dataset.qsRatingHidden) { c.style.display = ''; delete c.dataset.qsRatingHidden; }
+    });
+    const m = collectionScope() ? /\/rating:(\d+)(?::[a-z]+)?(\/|$)/.exec(location.pathname) : null;
+    if (!m || !cols.length) { restore(); return; }
+    const N = parseInt(m[1], 10);
+    const intent = readFilterIntent();
+    if (intent && intent.bin !== N) clearFilterIntent();
+    const intended = intent && intent.bin === N ? intent.value : N / 2;
+    const gidOfCol = col => {
+      const card = col.querySelector('.user-rating[game_id]');
+      if (card) return card.getAttribute('game_id');
+      const row = col.querySelector('.star-ratings-static');
+      return row ? rowGameId(row) : null;
+    };
+    const ids = cols.map(gidOfCol).filter(Boolean);
+    const key = cols.map(c => gidOfCol(c) + ':' + serverStarsOf(c)).join(',');
+    const apply = () => cols.forEach(col => {
+      const gid = gidOfCol(col);
+      const v = gid != null ? filterExactStars.get(gid) : null;
+      // unrated or inexact -> not part of an exact filter view
+      const hide = v == null || Math.abs(v - intended) > 1e-9;
+      if (hide) { col.style.display = 'none'; col.dataset.qsRatingHidden = '1'; }
+      else if (col.dataset.qsRatingHidden) { col.style.display = ''; delete col.dataset.qsRatingHidden; }
+    });
+    if (key === filterExactKey) { apply(); return; }
+    const req = ++filterReqSeq;
+    chrome.storage.local.get(ids.map(starsKey), items => {
+      if (req !== filterReqSeq || !collectionScope()) return;
+      if (chrome.runtime && chrome.runtime.lastError) return;
+      filterExactKey = key;
+      filterExactStars.clear();
+      cols.forEach(col => {
+        const gid = gidOfCol(col);
+        if (gid == null) return;
+        const lv = validStoredStars(items ? items[starsKey(gid)] : null);
+        const sv = serverStarsOf(col);
+        filterExactStars.set(gid, lv != null ? lv : (sv > 0 ? sv : null));
       });
       apply();
     });
@@ -2023,6 +2095,15 @@
             const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
             content.textContent = cnt + ' | ' + shown + ' \u2605 Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
           });
+          // v1.9.0: a click on a quarter bar is the quarter-capable filter request.
+          // The anchor still navigates to the native /rating:N/ page; we record the
+          // intended exact value (synchronously) so that page can refine by it.
+          a.addEventListener('click', ev => {
+            const rect = a.getBoundingClientRect();
+            if (rect.width <= 0) return;
+            const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
+            setFilterIntent(Math.max(2, qiClick) / 4);
+          });
         }
       });
     });
@@ -2049,6 +2130,7 @@
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
       refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
+      refineNativeRatingPage(); // v1.9.0: exact refinement of the site's own rating page
       refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
