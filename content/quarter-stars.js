@@ -1798,6 +1798,8 @@
         personalRatingsDone = false; // re-apply the histogram tooltips too
         filterExactKey = ''; // v1.9.1: the rating-page filter cache is stale too
         filterExactStars.clear();
+        sortReqSeq++; // v1.9.3: invalidate in-flight reads, not just the caches
+        filterReqSeq++;
         scan(); // v1.6.2: invalidation alone left the visual order stale
       }
     });
@@ -1919,7 +1921,9 @@
   function readFilterIntent() {
     try {
       const j = JSON.parse(sessionStorage.getItem(FILTER_INTENT_KEY) || 'null');
-      return j && Date.now() - (j.at || 0) < 10 * 60 * 1000 ? j : null;
+      if (!j) return null;
+      if (!(Date.now() - (j.at || 0) < 10 * 60 * 1000)) { clearFilterIntent(); return null; } // expired: drop it
+      return j;
     } catch (_) { return null; }
   }
   function clearFilterIntent() { try { sessionStorage.removeItem(FILTER_INTENT_KEY); } catch (_) {} }
@@ -1934,14 +1938,15 @@
       delete c.dataset.qsPrevDisplay;
     });
     const m = collectionScope() ? /\/rating:(\d+)(?::[a-z]+)?(\/|$)/.exec(location.pathname) : null;
-    if (!m || !cols.length) { restore(); return; }
+    if (!m || !cols.length) { restore(); filterIntended = null; return; }
     const N = parseInt(m[1], 10);
-    // Resolve ONCE per N and consume the stored intent: a later plain visit to
-    // the same bin must not be silently re-filtered (v1.9.1), and a SPA change
-    // of N must re-resolve (v1.9.2).
-    if (!filterIntended || filterIntended.N !== N) {
-      const intent = readFilterIntent();
-      const iv = intent ? validStoredStars(intent.value) : null; // v1.9.2: never trust raw storage
+    // Resolve once per N, but a FRESH pending intent always re-resolves (v1.9.3:
+    // a later click in the same bin must not be ignored), and leaving the rating
+    // page retires the resolved value so a later plain visit is not re-filtered.
+    const pending = readFilterIntent();
+    if (!filterIntended || filterIntended.N !== N || pending) {
+      const intent = pending;
+      const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
       if (intent && iv != null && intent.bin === N && !(intent.at > Date.now())) value = iv;
       filterIntended = { N, value };
@@ -1959,9 +1964,9 @@
     const apply = () => cols.forEach(col => {
       const gid = gidOfCol(col);
       const v = gid != null ? filterExactStars.get(gid) : null;
-      // v1.9.2: never hide what cannot be proven mismatched (a markup change
-      // would otherwise blank the whole collection).
-      const hide = gid != null && (v == null || Math.abs(v - intended) > 1e-9);
+      // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
+      // markup, unrated) stays visible, so a markup change cannot blank the page.
+      const hide = v != null && Math.abs(v - intended) > 1e-9;
       if (hide) {
         if (!col.dataset.qsRatingHidden) col.dataset.qsPrevDisplay = col.style.display || '';
         col.style.display = 'none';
@@ -1976,7 +1981,7 @@
     const req = ++filterReqSeq;
     chrome.storage.local.get(ids.map(starsKey), items => {
       if (req !== filterReqSeq || !collectionScope()) return;
-      if (chrome.runtime && chrome.runtime.lastError) return;
+      if (chrome.runtime && chrome.runtime.lastError) { restore(); return; } // show, don't blank
       filterExactKey = key;
       filterExactStars.clear();
       cols.forEach(col => {
@@ -2084,8 +2089,11 @@
         // the native bars, not the painted bar height. The pointer's x position
         // picks the quarter (left half = lower, right half = upper), so hovering
         // anywhere in the column always matches a bar and stale text cannot stick.
-        if (!a.dataset.qsTipWired) {
-          a.dataset.qsTipWired = '1';
+        if (!a.__qsTipWired) {
+          // v1.9.3: a node PROPERTY, not a data attribute: Turbo's page cache
+          // restores attributes but not listeners, so an attribute guard would
+          // leave restored anchors permanently unwired.
+          a.__qsTipWired = true;
           a.addEventListener('mousemove', ev => {
             const rect = a.getBoundingClientRect();
             if (rect.width <= 0) return;
@@ -2138,7 +2146,15 @@
             // server bin so the intent can actually match on arrival.
             const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
             const href = a.getAttribute('href') || '';
-            if (/rating:\d+/.test(href)) a.setAttribute('href', href.replace(/rating:\d+/, 'rating:' + bin));
+            if (/rating:\d+/.test(href)) {
+              a.setAttribute('href', href.replace(/rating:\d+/, 'rating:' + bin));
+              // v1.9.3: restore after the event has been dispatched (Turbo reads
+              // the href during its own listener), so the rewrite is not cached
+              // into Turbo's snapshot nor followed by a later modified click.
+              setTimeout(() => {
+                if (a.isConnected) a.setAttribute('href', href);
+              }, 0);
+            }
             setFilterIntent(v);
           });
         }
@@ -2162,12 +2178,15 @@
       // else is logged for diagnosis instead of being guessed at.
       scanRadioGroups();
       scanModal();
+      // v1.9.3: run BEFORE upgradeProfileCards/fixStaticRows, which overwrite
+      // [data-rating] with our local value (that made the filter's account gate
+      // circular).
+      refineNativeRatingPage();
       upgradeProfileCards();
       fixStaticRows();
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
       refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
-      refineNativeRatingPage(); // v1.9.0: exact refinement of the site's own rating page
       refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
@@ -2327,7 +2346,16 @@
     personalRatingsDone = false; // v1.6.7: new page, re-apply on next scan
   }
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
-  document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
+  document.addEventListener('turbo:click', () => {
+    // v1.9.3: a navigation STARTS here. Retire the previous page's resolved
+    // intent now (the click that produced the current intent runs its handler
+    // before this document-level listener, so its own navigation keeps it in
+    // sessionStorage and resolves it on arrival). turbo:load must NOT clear it:
+    // it fires after the first scans of the new page.
+    filterIntended = null;
+    resetTurboCaches();
+    setTimeout(scan, 0);
+  });
   // pixel clip widths go stale on resize / font swap — re-measure via scan()
   window.addEventListener('resize', () => scan());
   // F7 (audit): cheap layout-stability triggers. Webfont swap and Bootstrap
