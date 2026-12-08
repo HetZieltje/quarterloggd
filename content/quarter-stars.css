@@ -14,7 +14,7 @@
  */
 
 .qs-field {
-  position: relative; /* anchor for the out-of-flow aux area (no reflow) */
+  position: relative; /* anchor for absolutely positioned .qs-cancel */
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;

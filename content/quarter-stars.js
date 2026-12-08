@@ -308,9 +308,8 @@
         // v1.5.2 (parity audit F9): contain any rejection the event caller can't see.
         Promise.resolve(clearRating(gameId)).catch(err => console.error(LOG, 'clear failed:', err));
       });
-      // appendChild (not insertBefore): `stars` is only attached to the widget
-      // further below via widget.append(stars, aux), so at this point the widget
-      // is still empty and appending keeps × left of the star row (stock layout).
+      // appendChild (not insertBefore): `stars` is attached to the widget below,
+      // so appending the clear button first keeps it left of the star row.
       widget.appendChild(clr);
     }
 
@@ -1017,6 +1016,18 @@
       return;
     }
     let kept = null;
+    // v1.6.4 (vision re-check D1): a retained #modal-rating that was upgraded
+    // under a numeric id must be torn down when the id is no longer resolvable,
+    // so the native modal (including its cancel) is restored instead of staying
+    // hidden behind a clone. Creates nothing.
+    if (modalField && !/^\d+$/.test(String(modalGameId()))) {
+      clones.forEach(w => w.remove());
+      modalField.style.display = '';
+      delete modalField.dataset.qsUpgraded;
+      delete modalField.dataset.qsNative;
+      modalField.querySelectorAll('input[data-qs-mirror]').forEach(el => { delete el.dataset.qsMirror; });
+      return;
+    }
     for (const w of clones) {
       if (kept) { w.remove(); continue; } // duplicate: drop extras
       if (w.parentNode === modalField.parentNode && w.previousElementSibling === modalField) { kept = w; continue; }
@@ -1266,7 +1277,9 @@
     const radios = field.querySelectorAll('input.star-radio');
     if (!radios.length) return;
     const gameId = gameIdOf(field);
-    if (!gameId) return;
+    // v1.6.4 (vision re-check D2): .qs-cancel is only created for numeric ids, so
+    // never hide a native field (and its cancel) for anything else.
+    if (!/^\d+$/.test(String(gameId))) return;
 
     field.dataset.qsUpgraded = '1';
     field.dataset.qsNative = gameId;
