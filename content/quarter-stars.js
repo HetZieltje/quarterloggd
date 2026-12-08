@@ -1648,6 +1648,178 @@
     });
   }
 
+  /* ---------------- ratings graph (Option A, v1.4.0) ---------------- */
+  // Own-collection distribution panel on /u/<self>/games/...: half-star bins from
+  // the server-rendered cards + an exact-quarter overlay from chrome.storage.local.
+  // The injected panel is its own surface (the zero-new-UI rule applies to widget
+  // surfaces only). Data stays client-side; nothing is written to the server.
+  const GRAPH_HIDDEN_KEY = 'bgd_qs_graph_hidden';
+  let graphEpoch = 0;
+  let graphPending = false;
+  let graphHidden = null; // cached dismissal state for this page
+  const graphCache = new Map(); // pathname -> Map<gameId, serverStars>
+
+  function graphTarget() {
+    if (!isOwnProfileSurface()) return null;
+    if (!/^\/u\/[^/]+\/games(\/|$)/.test(location.pathname)) return null;
+    return document.getElementById('user_games');
+  }
+
+  function parseCollection(html) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const ratings = new Map();
+    doc.querySelectorAll('.user-rating[game_id]').forEach(card => {
+      const id = card.getAttribute('game_id');
+      const dr = parseFloat(card.getAttribute('data-rating'));
+      if (!id || !Number.isFinite(dr) || dr <= 0) return; // unrated excluded
+      ratings.set(id, dr / 2); // site 0-10 scale -> stars
+    });
+    const frame = doc.getElementById('games_pagination');
+    const nextSrc = frame && frame.getAttribute('src');
+    return { ratings, nextSrc };
+  }
+
+  async function scrapeCollections(epoch) {
+    const user = selfUsername();
+    if (!user) return null;
+    const roots = ['played', 'playing', 'backlog']
+      .map(t => `/u/${encodeURIComponent(user)}/games/${t}/`);
+    const all = new Map();
+    for (const root of roots) {
+      let url = root;
+      for (let page = 0; page < 50 && url; page++) {
+        if (epoch !== graphEpoch) return null; // navigation/supersede: abandon
+        let html;
+        try {
+          const res = await fetch(url, { credentials: 'same-origin' });
+          if (!res.ok) break;
+          html = await res.text();
+        } catch (_) { break; }
+        if (epoch !== graphEpoch) return null;
+        const { ratings, nextSrc } = parseCollection(html);
+        let added = 0;
+        ratings.forEach((v, k) => { if (!all.has(k)) { all.set(k, v); added++; } });
+        if (!added) break; // no new ids -> stop (also caps at 50 pages)
+        url = nextSrc || (root + '?page=' + (page + 2));
+      }
+    }
+    return all;
+  }
+
+  function buildGraphPanel(target, serverStars) {
+    const ids = [...serverStars.keys()];
+    chrome.storage.local.get(ids.map(starsKey), items => {
+      if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
+      const bins = [];
+      for (let i = 0; i < 10; i++) bins.push({ total: 0, exact: 0, exactValues: new Map() });
+      serverStars.forEach((sv, gid) => {
+        // exact local value wins for binning; server truth is the fallback and the
+        // floor for games rated before the extension existed.
+        const lv = validStoredStars(items ? items[starsKey(gid)] : null);
+        const best = lv != null ? lv : sv;
+        const idx = Math.min(9, Math.max(0, Math.floor(best * 2)));
+        const b = bins[idx];
+        b.total++;
+        if (lv != null) {
+          b.exact++;
+          b.exactValues.set(lv, (b.exactValues.get(lv) || 0) + 1);
+        }
+      });
+      renderGraphPanel(target, bins, ids.length);
+    });
+  }
+
+  function renderGraphPanel(target, bins, gameCount) {
+    const existing = document.querySelector('[data-qs-graph]');
+    if (existing) existing.remove(); // Turbo re-render: never duplicate
+    const maxTotal = Math.max(1, ...bins.map(b => b.total));
+    const panel = document.createElement('div');
+    panel.className = 'qs-graph';
+    panel.dataset.qsGraph = '1';
+    const head = document.createElement('div');
+    head.className = 'qs-graph-head';
+    const title = document.createElement('span');
+    title.className = 'qs-graph-title';
+    title.textContent = 'Your ratings' + (gameCount ? ' \u00b7 ' + gameCount + (gameCount === 1 ? ' game' : ' games') : '');
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'qs-graph-close';
+    close.setAttribute('aria-label', 'Hide ratings graph');
+    close.textContent = '\u00d7';
+    close.addEventListener('click', () => {
+      chrome.storage.local.set({ [GRAPH_HIDDEN_KEY]: true }, () => {});
+      graphHidden = true;
+      panel.remove();
+    });
+    head.append(title, close);
+    panel.appendChild(head);
+    const bars = document.createElement('div');
+    bars.className = 'qs-graph-bars';
+    bins.forEach((b, i) => {
+      if (!b.total) return;
+      const lo = (i / 2).toFixed(1), hi = ((i + 1) / 2).toFixed(1);
+      const row = document.createElement('div');
+      row.className = 'qs-graph-row';
+      row.title = lo + '\u2013' + hi + '\u2605: ' + b.total + (b.total === 1 ? ' game' : ' games') +
+        (b.exact ? ' \u2014 ' + b.exact + ' with exact local precision (' +
+          [...b.exactValues.entries()].map(([v, n]) => v + '\u2605 \u00d7' + n).join(', ') + ')' : '');
+      const lab = document.createElement('span');
+      lab.className = 'qs-graph-label';
+      lab.textContent = lo;
+      const track = document.createElement('div');
+      track.className = 'qs-graph-track';
+      const total = document.createElement('div');
+      total.className = 'qs-graph-total';
+      total.style.width = (b.total / maxTotal * 100) + '%';
+      const exact = document.createElement('div');
+      exact.className = 'qs-graph-exact';
+      exact.style.width = b.total ? (b.exact / b.total * 100) + '%' : '0';
+      track.append(total, exact);
+      const cnt = document.createElement('span');
+      cnt.className = 'qs-graph-count';
+      cnt.textContent = String(b.total);
+      row.append(lab, track, cnt);
+      bars.appendChild(row);
+    });
+    if (!bars.children.length) {
+      const empty = document.createElement('div');
+      empty.className = 'qs-graph-empty';
+      empty.textContent = 'No rated games found.';
+      bars.appendChild(empty);
+    }
+    panel.appendChild(bars);
+    const legend = document.createElement('div');
+    legend.className = 'qs-graph-legend';
+    legend.textContent = 'Half-star bins from server ratings; the inner segment marks games with exact quarter precision saved locally.';
+    panel.appendChild(legend);
+    if (target.parentElement) target.parentElement.insertBefore(panel, target);
+  }
+
+  function maybeRenderGraph() {
+    if (graphHidden) return;
+    const target = graphTarget();
+    if (!target) return;
+    if (document.querySelector('[data-qs-graph]')) return; // already rendered
+    if (graphPending) return; // scrape in flight
+    if (graphCache.has(location.pathname)) {
+      buildGraphPanel(target, graphCache.get(location.pathname));
+      return;
+    }
+    const epoch = graphEpoch;
+    graphPending = true;
+    chrome.storage.local.get([GRAPH_HIDDEN_KEY], items => {
+      if (chrome.runtime && chrome.runtime.lastError) { graphPending = false; return; }
+      if (items && items[GRAPH_HIDDEN_KEY]) { graphHidden = true; graphPending = false; return; }
+      scrapeCollections(epoch).then(data => {
+        graphPending = false;
+        if (!data || epoch !== graphEpoch) return; // navigated away
+        graphCache.set(location.pathname, data);
+        const t = graphTarget();
+        if (t) buildGraphPanel(t, data);
+      }).catch(err => { graphPending = false; console.error(LOG, 'graph build failed:', err); });
+    });
+  }
+
   let scanQueued = false;
   function scan() {
     if (scanQueued) return;
@@ -1668,6 +1840,7 @@
       fixStaticRows();
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
+      maybeRenderGraph(); // Option A: owner-only ratings distribution panel
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
       // are monotonic so remembering them costs a tiny entry per call and is the
@@ -1805,6 +1978,10 @@
     // so in-flight storage reads/renders from the old page are dropped.
     selfUsernameCache = undefined;
     interactionEpoch++;
+    // Option A: cancel in-flight collection scrapes and drop the per-page cache.
+    graphEpoch++;
+    graphPending = false;
+    graphCache.clear();
   }
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
