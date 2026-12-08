@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Backloggd Quarter Stars",
-  "version": "1.5.8",
+  "version": "1.5.10",
   "description": "Adds quarter-star (0.25) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": ["storage"],
   "icons": {

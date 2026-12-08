@@ -350,16 +350,11 @@
         // real log). Persistence now happens only after the save is observed
         // (hidden.bs.modal handler below).
         if (!modalOptimistic.has(gameId)) {
-          // v1.5.7: read the PAGE widget's radio only. The modal's own
-          // rating_modal group is mutated by syncMirrorRadio, so comparing it
-          // made a cancel look like a save on 'modal'-fallback ids.
-          const nativeRadio = [...document.querySelectorAll('input.star-radio')]
-            .find(r => r.name === 'rating_' + String(gameId) && r.checked && !r.closest('#modal-rating'));
+          // v1.5.10: no save-detection snapshot is needed any more; the close
+          // reconcile rolls back unconditionally (guarded by the clicked value).
           modalOptimistic.set(gameId, {
             prevStars: s ? s.stars : 0,
             clicked: pos.stars,
-            // null = cannot verify the server outcome on this surface
-            nativeAtClick: nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : null,
           });
         }
         const mo = modalOptimistic.get(gameId);
@@ -2271,7 +2266,7 @@
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => scan()).catch(() => {});
   }
-  document.addEventListener('shown.bs.modal', () => scan());
+  // (shown.bs.modal is handled below together with the modal-snapshot settle)
   // v1.5.6 (parity MAJOR): the modal's optimistic quarter is display-only. When
   // the modal closes: if the site's saved state changed (page-widget checked
   // radio differs from the pre-click snapshot) persist the exact value; otherwise
@@ -2279,6 +2274,18 @@
   // rollback-only when unverifiable, rollback only while memory holds the click.
   // Floor-coincidence edge: an unconfirmed save loses exact precision, never
   // creates a phantom.
+  function reconcileModalOptimistic() {
+    modalOptimistic.forEach((mo, gid) => {
+      const s = state.get(gid);
+      // v1.5.10: the site owns the modal POST and local code cannot reliably
+      // observe whether it succeeded (three review rounds found the heuristic
+      // could misclassify cancel/save). Roll back ONLY: this can never create a
+      // phantom or overwrite the server's saved truth. Exact local precision for
+      // modal edits is surrendered by design (the server keeps the saved value).
+      if (s && Number(s.stars) === mo.clicked) setStateStars(gid, mo.prevStars);
+    });
+    modalOptimistic.clear();
+  }
   document.addEventListener('hidden.bs.modal', () => {
     if (!modalOptimistic.size) return;
     if (modalTimer) clearTimeout(modalTimer);
@@ -2292,31 +2299,19 @@
         return;
       }
       modalTimer = null;
-      modalOptimistic.forEach((mo, gid) => {
-        const s = state.get(gid);
-        if (mo.nativeAtClick == null) {
-          // No real game id / no page radio: cannot verify a server save, so
-          // never claim one; only undo our own optimistic display.
-          if (s && Number(s.stars) === mo.clicked) setStateStars(gid, mo.prevStars);
-          return;
-        }
-        const nativeRadio = [...document.querySelectorAll('input.star-radio')]
-          .find(r => r.name === 'rating_' + String(gid) && r.checked && !r.closest('#modal-rating'));
-        // v1.5.8: a MISSING close-time radio is unverifiable, exactly like at
-        // click time — never coerce it to 0 (that read as "value changed" and
-        // persisted a phantom).
-        const nativeNow = nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : null;
-        if (nativeNow != null && nativeNow !== mo.nativeAtClick && s && s.stars > 0) {
-          storageSet(starsKey(gid), s.stars);
-          staticRowStars.set(gid, s.stars);
-          paintStaticRowsFor(gid, s.stars);
-        } else if (s && Number(s.stars) === mo.clicked) {
-          setStateStars(gid, mo.prevStars); // cancelled or failed: no phantom
-        }
-      });
-      modalOptimistic.clear();
+      reconcileModalOptimistic();
     };
     modalTimer = setTimeout(reconcile, 400);
+  });
+  document.addEventListener('shown.bs.modal', () => {
+    // v1.5.9: a NEW modal session must not inherit a stale snapshot. Settle any
+    // pending entries first (their page-radio evidence is still readable), then
+    // let the new session snapshot fresh.
+    if (modalOptimistic.size) {
+      if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
+      reconcileModalOptimistic();
+    }
+    scan();
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
   scan();
