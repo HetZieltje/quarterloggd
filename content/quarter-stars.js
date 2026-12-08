@@ -1796,6 +1796,8 @@
       if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) {
         exactKey = '';
         personalRatingsDone = false; // re-apply the histogram tooltips too
+        filterExactKey = ''; // v1.9.1: the rating-page filter cache is stale too
+        filterExactStars.clear();
         scan(); // v1.6.2: invalidation alone left the visual order stale
       }
     });
@@ -1908,6 +1910,7 @@
   const FILTER_INTENT_KEY = 'bgd_qs_filter_intent';
   let filterExactKey = '';
   let filterReqSeq = 0;
+  let filterIntended = null; // resolved exact request for this page load (one-shot intent)
   const filterExactStars = new Map();
 
   function setFilterIntent(v) {
@@ -1929,9 +1932,15 @@
     const m = collectionScope() ? /\/rating:(\d+)(?::[a-z]+)?(\/|$)/.exec(location.pathname) : null;
     if (!m || !cols.length) { restore(); return; }
     const N = parseInt(m[1], 10);
-    const intent = readFilterIntent();
-    if (intent && intent.bin !== N) clearFilterIntent();
-    const intended = intent && intent.bin === N ? intent.value : N / 2;
+    // Resolve ONCE per page load and consume the stored intent: a later plain
+    // visit to the same bin must not be silently re-filtered (v1.9.1).
+    if (filterIntended == null) {
+      const intent = readFilterIntent();
+      if (intent && intent.bin === N) filterIntended = intent.value;
+      else filterIntended = N / 2;
+      if (intent) clearFilterIntent();
+    }
+    const intended = filterIntended;
     const gidOfCol = col => {
       const card = col.querySelector('.user-rating[game_id]');
       if (card) return card.getAttribute('game_id');
@@ -2099,6 +2108,9 @@
           // The anchor still navigates to the native /rating:N/ page; we record the
           // intended exact value (synchronously) so that page can refine by it.
           a.addEventListener('click', ev => {
+            // v1.9.1: only a plain primary click navigates this tab; modified
+            // clicks open elsewhere and must not poison this tab's intent.
+            if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             const rect = a.getBoundingClientRect();
             if (rect.width <= 0) return;
             const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
@@ -2278,14 +2290,19 @@
     exactKey = '';
     exactStars.clear();
     sortReqSeq++;
+    // v1.9.1: same for the rating-page filter cache/requests and the resolved
+    // per-page intent.
+    filterExactKey = '';
+    filterExactStars.clear();
+    filterReqSeq++;
+    filterIntended = null;
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
     personalRatingsDone = false; // v1.6.7: new page, re-apply on next scan
   }
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
-  document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
-  // pixel clip widths go stale on resize / font swap — re-measure via scan()
+  document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });  // pixel clip widths go stale on resize / font swap — re-measure via scan()
   window.addEventListener('resize', () => scan());
   // F7 (audit): cheap layout-stability triggers. Webfont swap and Bootstrap
   // modal show both change measured geometry after our first paint; without a
