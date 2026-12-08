@@ -1926,21 +1926,28 @@
 
   function refineNativeRatingPage() {
     const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
-    const restore = () => cols.forEach(c => {
-      if (c.dataset.qsRatingHidden) { c.style.display = ''; delete c.dataset.qsRatingHidden; }
+    // v1.9.2: restore DOCUMENT-wide (a retained/morphed node may have left
+    // #user_games) and preserve any inline display the site had set.
+    const restore = () => document.querySelectorAll('[data-qs-rating-hidden]').forEach(c => {
+      c.style.display = c.dataset.qsPrevDisplay || '';
+      delete c.dataset.qsRatingHidden;
+      delete c.dataset.qsPrevDisplay;
     });
     const m = collectionScope() ? /\/rating:(\d+)(?::[a-z]+)?(\/|$)/.exec(location.pathname) : null;
     if (!m || !cols.length) { restore(); return; }
     const N = parseInt(m[1], 10);
-    // Resolve ONCE per page load and consume the stored intent: a later plain
-    // visit to the same bin must not be silently re-filtered (v1.9.1).
-    if (filterIntended == null) {
+    // Resolve ONCE per N and consume the stored intent: a later plain visit to
+    // the same bin must not be silently re-filtered (v1.9.1), and a SPA change
+    // of N must re-resolve (v1.9.2).
+    if (!filterIntended || filterIntended.N !== N) {
       const intent = readFilterIntent();
-      if (intent && intent.bin === N) filterIntended = intent.value;
-      else filterIntended = N / 2;
+      const iv = intent ? validStoredStars(intent.value) : null; // v1.9.2: never trust raw storage
+      let value = N / 2;
+      if (intent && iv != null && intent.bin === N && !(intent.at > Date.now())) value = iv;
+      filterIntended = { N, value };
       if (intent) clearFilterIntent();
     }
-    const intended = filterIntended;
+    const intended = filterIntended.value;
     const gidOfCol = col => {
       const card = col.querySelector('.user-rating[game_id]');
       if (card) return card.getAttribute('game_id');
@@ -1952,10 +1959,18 @@
     const apply = () => cols.forEach(col => {
       const gid = gidOfCol(col);
       const v = gid != null ? filterExactStars.get(gid) : null;
-      // unrated or inexact -> not part of an exact filter view
-      const hide = v == null || Math.abs(v - intended) > 1e-9;
-      if (hide) { col.style.display = 'none'; col.dataset.qsRatingHidden = '1'; }
-      else if (col.dataset.qsRatingHidden) { col.style.display = ''; delete col.dataset.qsRatingHidden; }
+      // v1.9.2: never hide what cannot be proven mismatched (a markup change
+      // would otherwise blank the whole collection).
+      const hide = gid != null && (v == null || Math.abs(v - intended) > 1e-9);
+      if (hide) {
+        if (!col.dataset.qsRatingHidden) col.dataset.qsPrevDisplay = col.style.display || '';
+        col.style.display = 'none';
+        col.dataset.qsRatingHidden = '1';
+      } else if (col.dataset.qsRatingHidden) {
+        col.style.display = col.dataset.qsPrevDisplay || '';
+        delete col.dataset.qsRatingHidden;
+        delete col.dataset.qsPrevDisplay;
+      }
     });
     if (key === filterExactKey) { apply(); return; }
     const req = ++filterReqSeq;
@@ -1969,7 +1984,10 @@
         if (gid == null) return;
         const lv = validStoredStars(items ? items[starsKey(gid)] : null);
         const sv = serverStarsOf(col);
-        filterExactStars.set(gid, lv != null ? lv : (sv > 0 ? sv : null));
+        // v1.9.2: same account-consistency gate as initGame - a stale local
+        // value must not override a genuinely different server rating.
+        const usable = lv != null && (sv === 0 || Math.floor(lv * 2) === Math.floor(sv * 2)) ? lv : null;
+        filterExactStars.set(gid, usable != null ? usable : (sv > 0 ? sv : null));
       });
       apply();
     });
@@ -2108,13 +2126,20 @@
           // The anchor still navigates to the native /rating:N/ page; we record the
           // intended exact value (synchronously) so that page can refine by it.
           a.addEventListener('click', ev => {
-            // v1.9.1: only a plain primary click navigates this tab; modified
+            // v1.9.2: only a plain primary click navigates this tab; modified
             // clicks open elsewhere and must not poison this tab's intent.
             if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             const rect = a.getBoundingClientRect();
             if (rect.width <= 0) return;
             const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
-            setFilterIntent(Math.max(2, qiClick) / 4);
+            const v = Math.max(2, qiClick) / 4;
+            // The left quarter of column n has bin n-1, but the anchor targets
+            // rating:n. Point the (existing) link at the clicked quarter's own
+            // server bin so the intent can actually match on arrival.
+            const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
+            const href = a.getAttribute('href') || '';
+            if (/rating:\d+/.test(href)) a.setAttribute('href', href.replace(/rating:\d+/, 'rating:' + bin));
+            setFilterIntent(v);
           });
         }
       });
@@ -2290,19 +2315,20 @@
     exactKey = '';
     exactStars.clear();
     sortReqSeq++;
-    // v1.9.1: same for the rating-page filter cache/requests and the resolved
-    // per-page intent.
+    // v1.9.1: same for the rating-page filter cache/requests. The resolved
+    // per-page intent is NOT cleared here: turbo:load also fires right after the
+    // click that produced it (v1.9.2 fix); it is retired when N changes.
     filterExactKey = '';
     filterExactStars.clear();
     filterReqSeq++;
-    filterIntended = null;
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
     personalRatingsDone = false; // v1.6.7: new page, re-apply on next scan
   }
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
-  document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });  // pixel clip widths go stale on resize / font swap — re-measure via scan()
+  document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
+  // pixel clip widths go stale on resize / font swap — re-measure via scan()
   window.addEventListener('resize', () => scan());
   // F7 (audit): cheap layout-stability triggers. Webfont swap and Bootstrap
   // modal show both change measured geometry after our first paint; without a
