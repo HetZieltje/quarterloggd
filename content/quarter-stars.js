@@ -338,23 +338,33 @@
         // Log-modal path: no immediate POST. The site collects the checked
         // rating_modal radio at log-save time; our hidden mirror radio carries
         // the exact decimal (see upgradeModal / syncMirrorRadio).
+        // v1.5.6: snapshot for the cancel/save rollback (s is not in scope in
+        // this builder otherwise).
+        const s = state.get(gameId);
         // F1: take the next op number so an in-flight submit/clear for this game
         // drops its post-await writes instead of clobbering this newer click.
         nextOp(gameId);
+        // v1.5.6 (parity MAJOR): DISPLAY-ONLY optimistic update. The old branch
+        // persisted starsKey + repainted listing rows here, so closing the modal
+        // without saving left a phantom rating (and a later × could delete the
+        // real log). Persistence now happens only after the save is observed
+        // (hidden.bs.modal handler below).
+        if (!modalOptimistic) {
+          const nativeRadio = [...document.querySelectorAll('input.star-radio')]
+            .find(r => r.name === 'rating_' + String(gameId) && r.checked);
+          modalOptimistic = {
+            gameId,
+            prevStars: s ? s.stars : 0,
+            nativeAtClick: nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : 0,
+          };
+        }
         setStateStars(gameId, pos.stars);
-        storageSet(starsKey(gameId), pos.stars);
         // Surface NEW-1 (v1.3.15): the site owns the actual POST on this path, so we
         // never see the created game_log_id in a response. When the site already
         // renders a delete control for this log, adopt its id now; otherwise scan()
         // adopts it after the save (see adoptSiteLogId). Without it, a later clear
         // can only reconcile locally and the rating resurrects after reload.
         adoptSiteLogId(gameId);
-        // Surface#2: the log-modal submit path must refresh listing rows and
-        // profile cards too — otherwise a modal submit leaves painted surfaces
-        // stale until an unrelated mutation triggers scan() (the widget-submit
-        // branch does this via paintStaticRowsFor; mirror it here).
-        staticRowStars.set(gameId, pos.stars);
-        paintStaticRowsFor(gameId, pos.stars);
         // Parity with the site's own #modal-rating input click handler
         // (bundle @558331): clicking a star reveals the journal cancel button
         // and checks the play toggle (= marks the log played/completed). The
@@ -1680,7 +1690,9 @@
   // missing #user_games must not tear down a current panel; only leaving the
   // collection scope should.
   function graphInScope() {
-    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
+    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname) &&
+      // wishlist ratings are not a thing: keep both panels off that tab
+      !/^\/u\/[^/]+\/games\/wishlist(\/|$)/.test(location.pathname);
   }
   function graphTarget() {
     return graphInScope() ? document.getElementById('user_games') : null;
@@ -1947,7 +1959,8 @@
   }
 
   function filterInScope() {
-    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
+    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname) &&
+      !/^\/u\/[^/]+\/games\/wishlist(\/|$)/.test(location.pathname);
   }
   function filterTarget() {
     return filterInScope() ? document.getElementById('user_games') : null;
@@ -2147,6 +2160,8 @@
   // One-time diagnostics: capture structures we can't see from here so the
   // per-surface handlers can be written against real DOM.
   let modalDiag = false;
+  // v1.5.6: display-only optimistic value of the log modal (see hidden.bs.modal).
+  let modalOptimistic = null;
   function diagModal() {
     if (modalDiag) return;
     const m = document.getElementById('modal-rating');
@@ -2246,7 +2261,31 @@
     document.fonts.ready.then(() => scan()).catch(() => {});
   }
   document.addEventListener('shown.bs.modal', () => scan());
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
+  // v1.5.6 (parity MAJOR): the modal's optimistic quarter is display-only. When
+  // the modal closes: if the site's saved state changed (native checked radio
+  // differs from the pre-click snapshot) persist the exact value; otherwise roll
+  // the display back. Floor-coincidence edge: an unconfirmed save loses exact
+  // precision, never creates a phantom.
+  document.addEventListener('hidden.bs.modal', () => {
+    const mo = modalOptimistic;
+    if (!mo) return;
+    setTimeout(() => {
+      if (document.querySelector('.modal.show')) return; // next modal already open
+      modalOptimistic = null;
+      const s = state.get(mo.gameId);
+      if (!s) return;
+      const nativeRadio = [...document.querySelectorAll('input.star-radio')]
+        .find(r => r.name === 'rating_' + String(mo.gameId) && r.checked);
+      const nativeNow = nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : 0;
+      if (nativeNow !== mo.nativeAtClick && s.stars > 0) {
+        storageSet(starsKey(mo.gameId), s.stars);
+        staticRowStars.set(mo.gameId, s.stars);
+        paintStaticRowsFor(mo.gameId, s.stars);
+      } else if (s.stars !== mo.prevStars) {
+        setStateStars(mo.gameId, mo.prevStars); // cancelled or failed: no phantom
+      }
+    }, 400);
+  });  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
   scan();
 
   // debug hooks for the empirical test phase (isolated world). NOTE: distinct name
