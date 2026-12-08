@@ -1062,7 +1062,8 @@
     const nativeStars = checked ? (parseFloat(checked.value) || 0) / 2 : 0;
     // noZero: the modal's visible rating is our carrier radio once upgraded, so a
     // zero native reading here proves nothing and must never wipe live state.
-    initGame(gameId, nativeStars, { noZero: true });
+    Promise.resolve(initGame(gameId, nativeStars, { noZero: true }))
+      .catch(err => console.error(LOG, 'modal initGame failed:', err));
     console.log(LOG, 'upgraded log modal rating widget (game', gameId + ', native stars:', nativeStars + ')');
   }
 
@@ -1355,6 +1356,11 @@
     if (!isOwnProfileSurface()) return;
     profileCardsFor(gameId).forEach(card => {
       const exact = String(stars * 2); // our value on the site's 0-10 scale
+      // v1.9.4: keep the SERVER-rendered value before the first patch, so later
+      // scans (filter/sort/account gate) never compare local against itself.
+      if (card.getAttribute('data-qs-server-rating') == null) {
+        card.setAttribute('data-qs-server-rating', card.getAttribute('data-rating') || '0');
+      }
       if (card.getAttribute('data-rating') !== exact) card.setAttribute('data-rating', exact);
       const row = card.querySelector('.star-ratings-static');
       if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
@@ -1394,7 +1400,8 @@
     else document.body.appendChild(widget);
 
     const nativeStars = readNativeStars(field);
-    initGame(gameId, nativeStars);
+    Promise.resolve(initGame(gameId, nativeStars))
+      .catch(err => console.error(LOG, 'initGame failed:', err));
 
     console.log(LOG, 'upgraded rating widget for game', gameId, '(native stars:', nativeStars + ')');
   }
@@ -1419,6 +1426,10 @@
       const stars = staticRowStars.get(gameId);
       if (stars == null) return; // no stored value: server truth stands
       const exact = String(stars * 2); // our value on the site's 0-10 scale
+      // v1.9.4: preserve the server-rendered value before the first patch.
+      if (card.getAttribute('data-qs-server-rating') == null) {
+        card.setAttribute('data-qs-server-rating', card.getAttribute('data-rating') || '0');
+      }
       if (card.getAttribute('data-rating') !== exact) card.setAttribute('data-rating', exact);
       // The site re-renders cards from its own data (Turbo cache / quick-access
       // bar load) and overwrites data-rating back to the floored value — and on
@@ -1813,6 +1824,9 @@
   // half-star from the row's own rendered width (%), else its rating link.
   // Shared by the sort and rating-page refinements.
   function serverStarsOf(col) {
+    // v1.9.4: prefer the value preserved before our own patching touched it.
+    const preserved = col.querySelector('[data-qs-server-rating]');
+    if (preserved) return (parseFloat(preserved.getAttribute('data-qs-server-rating')) || 0) / 2;
     const rated = col.querySelector('[data-rating]');
     if (rated) return (parseFloat(rated.getAttribute('data-rating')) || 0) / 2;
     const top = col.querySelector('.star-ratings-static .stars-top');
@@ -2345,6 +2359,9 @@
     modalOptimistic.clear();
     personalRatingsDone = false; // v1.6.7: new page, re-apply on next scan
   }
+  // v1.9.4: back/forward navigation emits no turbo:click, so retire the resolved
+  // quarter intent here too (a later plain visit must not inherit it).
+  window.addEventListener('popstate', () => { filterIntended = null; });
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => {
     // v1.9.3: a navigation STARTS here. Retire the previous page's resolved
