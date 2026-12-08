@@ -269,3 +269,10 @@
 .qs-filter-hidden {
   display: none !important;
 }
+
+/* v1.5.2 (parity audit F10): keyboard focus must reveal the clear button. */
+.qs-cancel:focus-visible {
+  opacity: 1 !important;
+  outline: 2px solid var(--back-interact, currentColor);
+  outline-offset: 1px;
+}

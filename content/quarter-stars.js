@@ -67,7 +67,7 @@
         if (chrome.runtime && chrome.runtime.lastError) console.warn(LOG, 'storageSet failed:', chrome.runtime.lastError.message);
         res();
       });
-    } catch (_) { res(); }
+    } catch (err) { console.warn(LOG, 'storageSet sync failed:', err); res(); }
   });
   const storageRemove = key => new Promise(res => {
     try {
@@ -75,7 +75,7 @@
         if (chrome.runtime && chrome.runtime.lastError) console.warn(LOG, 'storageRemove failed:', chrome.runtime.lastError.message);
         res();
       });
-    } catch (_) { res(); }
+    } catch (err) { console.warn(LOG, 'storageRemove sync failed:', err); res(); }
   });
   const logKey = gameId => `bgd_qs_log_${gameId}`;
   const starsKey = gameId => `bgd_qs_stars_${gameId}`;
@@ -298,10 +298,16 @@
       const clr = document.createElement('button');
       clr.type = 'button';
       clr.className = 'qs-cancel d-none';
+      clr.setAttribute('aria-label', 'Clear rating'); // v1.5.2 (F10): the icon has no text
       const ic = document.createElement('i');
       ic.className = 'fa-solid fa-xmark';
+      ic.setAttribute('aria-hidden', 'true');
       clr.append(ic);
-      clr.addEventListener('click', e => { e.preventDefault(); clearRating(gameId); });
+      clr.addEventListener('click', e => {
+        e.preventDefault();
+        // v1.5.2 (parity audit F9): contain any rejection the event caller can't see.
+        Promise.resolve(clearRating(gameId)).catch(err => console.error(LOG, 'clear failed:', err));
+      });
       // appendChild (not insertBefore): `stars` is only attached to the widget
       // further below via widget.append(stars, aux), so at this point the widget
       // is still empty and appending keeps × left of the star row (stock layout).
@@ -312,6 +318,7 @@
     aux.className = 'qs-aux';
     const msg = document.createElement('span');
     msg.className = 'qs-msg';
+    msg.setAttribute('role', 'status'); // v1.5.2 (F10): transient feedback is announced
     msg.hidden = true;
     aux.append(msg);
 
@@ -357,7 +364,8 @@
         const cj = document.getElementById('cancel-journal-rating');
         if (cj) cj.classList.remove('d-none');
       } else {
-        submitRating(gameId, pos.stars);
+        // v1.5.2 (parity audit F9): contain any rejection the event caller can't see.
+        Promise.resolve(submitRating(gameId, pos.stars)).catch(err => console.error(LOG, 'submit failed:', err));
       }
     });
 
@@ -1128,7 +1136,7 @@
             staticRowStars.set(gameId, st);
             paintStaticRowsFor(gameId, st);
           }
-        });
+        }).catch(err => console.error(LOG, 'stale checked restore failed:', err));
         return;
       }
       if ((attempt || 0) < 2) { scheduleStaleRevalidation(gameId, (attempt || 0) + 1); return; }
@@ -1154,7 +1162,7 @@
             staticRowStars.set(gameId, st);
             paintStaticRowsFor(gameId, st);
           }
-        });
+        }).catch(err => console.error(LOG, 'stale inconclusive restore failed:', err));
         return;
       }
       // F5: full reconciliation — the old code removed the keys but left s.logId,
@@ -1668,15 +1676,18 @@
   function parseCollection(html) {
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const ratings = new Map();
+    const seenIds = new Set(); // ALL game ids on the page, rated or not
     doc.querySelectorAll('.user-rating[game_id]').forEach(card => {
       const id = card.getAttribute('game_id');
+      if (!id) return;
+      seenIds.add(id);
       const dr = parseFloat(card.getAttribute('data-rating'));
-      if (!id || !Number.isFinite(dr) || dr <= 0) return; // unrated excluded
+      if (!Number.isFinite(dr) || dr <= 0) return; // unrated excluded from BINS only
       ratings.set(id, dr / 2); // site 0-10 scale -> stars
     });
     const frame = doc.getElementById('games_pagination');
     const nextSrc = frame && frame.getAttribute('src');
-    return { ratings, nextSrc };
+    return { ratings, seenIds, nextSrc };
   }
 
   async function scrapeCollections(epoch) {
@@ -1685,6 +1696,7 @@
     const roots = ['played', 'playing', 'backlog']
       .map(t => `/u/${encodeURIComponent(user)}/games/${t}/`);
     const all = new Map();
+    const seen = new Set();
     for (const root of roots) {
       let url = root;
       for (let page = 0; page < 50 && url; page++) {
@@ -1692,14 +1704,20 @@
         let html;
         try {
           const res = await fetch(url, { credentials: 'same-origin' });
-          if (!res.ok) break;
+          // v1.5.2 (parity audit F1): a failed page must NOT be cached as a
+          // complete graph. Abandon the whole scrape; the next scan retries.
+          if (!res.ok) return null;
           html = await res.text();
-        } catch (_) { break; }
+        } catch (_) { return null; }
         if (epoch !== graphEpoch) return null;
-        const { ratings, nextSrc } = parseCollection(html);
-        let added = 0;
-        ratings.forEach((v, k) => { if (!all.has(k)) { all.set(k, v); added++; } });
-        if (!added) break; // no new ids -> stop (also caps at 50 pages)
+        const { ratings, seenIds, nextSrc } = parseCollection(html);
+        // v1.5.2 (parity audit F1): pagination must stop on "no new IDS AT ALL",
+        // not "no new rated ids" — an unrated-only or duplicate-only page does
+        // not prove the collection ends there.
+        let newIds = 0;
+        seenIds.forEach(id => { if (!seen.has(id)) { seen.add(id); newIds++; } });
+        ratings.forEach((v, k) => { if (!all.has(k)) all.set(k, v); });
+        if (!newIds) break; // genuinely no new games -> stop (also caps at 50 pages)
         // v1.5.1 (audit Finding 9): only follow a same-origin frame src.
         let next = null;
         if (nextSrc) {
@@ -1764,7 +1782,9 @@
     close.setAttribute('aria-label', 'Hide ratings graph');
     close.textContent = '\u00d7';
     close.addEventListener('click', () => {
-      chrome.storage.local.set({ [GRAPH_HIDDEN_KEY]: true }, () => {});
+      // v1.5.2 (parity audit F6): use the checked helper; a sync storage failure
+      // must not prevent the in-page dismissal.
+      try { storageSet(GRAPH_HIDDEN_KEY, true); } catch (_) {}
       graphHidden = true;
       panel.remove();
     });
@@ -1790,7 +1810,10 @@
       total.style.width = (b.total / maxTotal * 100) + '%';
       const exact = document.createElement('div');
       exact.className = 'qs-graph-exact';
-      exact.style.width = b.total ? (b.exact / b.total * 100) + '%' : '0';
+      // v1.5.2 (parity audit F2): the exact segment is a SIBLING of the total bar
+      // on the same track, so it must share the track's denominator (maxTotal) —
+      // b.exact/b.total overstated it whenever this bin wasn't the max.
+      exact.style.width = (b.exact / maxTotal * 100) + '%';
       track.append(total, exact);
       const cnt = document.createElement('span');
       cnt.className = 'qs-graph-count';
@@ -1861,7 +1884,7 @@
   // present, else the server-floored value.
   let filterMin = null; // lower bound in stars; null = all
   let filterIdsKey = ''; // DOM snapshot the card ratings were resolved for
-  let filterReqKey = ''; // latest requested snapshot (stale-callback guard)
+  let filterReqSeq = 0; // monotonic request id (v1.5.2 F3: same-key reads can race)
   const cardStars = new Map(); // gameId -> best-known stars
   // v1.5.1 (audit Finding 5b): a local rating change must invalidate the resolved
   // filter data, or the same-id view keeps filtering with old values.
@@ -1881,7 +1904,14 @@
   const FILTER_BINS = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5, 0];
 
   function ensureFilterControl(target) {
-    if (document.querySelector('[data-qs-filter]')) return;
+    const existing = document.querySelector('[data-qs-filter]');
+    if (existing) {
+      // v1.5.2 (parity audit F4): filterMin can be reset externally (Turbo); keep
+      // the retained control in sync instead of only syncing at creation.
+      const es = existing.querySelector('select');
+      if (es) es.value = filterMin == null ? '' : String(filterMin);
+      return;
+    }
     const row = document.createElement('div');
     row.className = 'qs-filter';
     row.dataset.qsFilter = '1';
@@ -1935,26 +1965,37 @@
     // so a Turbo swap that keeps the same ids but changes ratings is re-resolved.
     const key = cards.map(c => c.getAttribute('game_id') + ':' + (c.getAttribute('data-rating') || '')).join(',');
     if (key === filterIdsKey) { applyFilter(); return; }
-    filterReqKey = key;
+    // v1.5.2 (parity audit F3): a KEY check cannot order two reads of the SAME
+    // snapshot; a monotonic id can. Only the newest issued read may apply.
+    const req = ++filterReqSeq;
     const serverStars = new Map(cards.map(c => [c.getAttribute('game_id'), (parseFloat(c.getAttribute('data-rating')) || 0) / 2]));
-    chrome.storage.local.get(ids.map(starsKey), items => {
-      // v1.5.1 (audit Finding 6): a stale read must never overwrite newer state.
-      if (key !== filterReqKey) return;
-      if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
-      filterIdsKey = key;
-      cardStars.clear();
-      ids.forEach(id => {
-        const lv = validStoredStars(items ? items[starsKey(id)] : null);
-        const sv = serverStars.get(id) || 0;
-        cardStars.set(id, lv != null ? lv : (sv > 0 ? sv : null));
+    try {
+      chrome.storage.local.get(ids.map(starsKey), items => {
+        if (req !== filterReqSeq) return; // a newer read was issued (or a Turbo reset)
+        if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
+        filterIdsKey = key;
+        cardStars.clear();
+        ids.forEach(id => {
+          const lv = validStoredStars(items ? items[starsKey(id)] : null);
+          const sv = serverStars.get(id) || 0;
+          cardStars.set(id, lv != null ? lv : (sv > 0 ? sv : null));
+        });
+        applyFilter();
       });
-      applyFilter();
-    });
+    } catch (err) {
+      // v1.5.2 (parity audit F8): a synchronous storage throw must not abort scan().
+      console.error(LOG, 'filter storage read failed:', err);
+    }
   }
 
   function maybeRenderFilter() {
     const target = filterTarget();
-    if (!target) return;
+    if (!target) {
+      // v1.5.2 (parity audit F5): leaving the filtered surface must not leave
+      // hidden cards behind on retained DOM.
+      document.querySelectorAll('.qs-filter-hidden').forEach(el => el.classList.remove('qs-filter-hidden'));
+      return;
+    }
     ensureFilterControl(target);
     refreshFilterData();
   }
@@ -2126,7 +2167,7 @@
     graphCache.clear();
     graphHidden = null;
     filterIdsKey = '';
-    filterReqKey = '';
+    filterReqSeq++; // invalidate any outstanding filter read (v1.5.2 F3)
     cardStars.clear();
     filterMin = null;
   }
