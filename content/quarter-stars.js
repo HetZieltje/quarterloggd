@@ -1804,8 +1804,11 @@
 
   /* ---------------- personal ratings histogram refinement ---------------- */
   // The site's own "Personal Ratings" bars are half-star columns computed from
-  // floored server values. There is no element to add (binding vision), so the
-  // exact local values are appended to each EXISTING column's tooltip text.
+  // floored server values. No UI element may be added (binding vision), so the
+  // EXISTING bars are edited to look quarter-aware:
+  //  1. an inner sub-bar (pseudo-element, no DOM element) shows the share of
+  //     that column carrying exact quarter precision;
+  //  2. the exact values are appended to the column's existing tooltip text.
   // Only columns that link to OUR OWN rating views are touched; the global
   // "Game Ratings" aggregate on the homepage is never modified.
   let personalRatingsDone = false;
@@ -1847,6 +1850,20 @@
         const vals = (byBin.get(n) || []).sort((x, y) => x - y);
         if (vals.length) col.setAttribute('data-tippy-content', base + marker + vals.map(v => v + '\u2605').join(', '));
         else if (tip.includes(marker)) col.setAttribute('data-tippy-content', base);
+        // v1.6.8: edit the EXISTING bar so it looks quarter-aware. Each column's
+        // bar is split into its two quarter positions (lower/upper half of the
+        // half-star range) via pseudo-elements driven by these custom properties
+        // (no UI element is added; the global widget never gets them).
+        const bar = col.querySelector('.bar-h');
+        if (bar) {
+          const tot = parseInt((/^(\d+) \|/.exec(base) || [])[1] || '0', 10);
+          const lower = vals.filter(v => v < n / 2).length;
+          const upper = vals.filter(v => v >= n / 2).length;
+          if (tot > 0 && lower) bar.style.setProperty('--qs-low-h', (lower / tot * 100).toFixed(1) + '%');
+          else bar.style.removeProperty('--qs-low-h');
+          if (tot > 0 && upper) bar.style.setProperty('--qs-high-h', (upper / tot * 100).toFixed(1) + '%');
+          else bar.style.removeProperty('--qs-high-h');
+        }
       });
     });
   }

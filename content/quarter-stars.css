@@ -107,3 +107,32 @@
   outline: 2px solid var(--back-interact, currentColor);
   outline-offset: 1px;
 }
+
+/* v1.6.8: quarter sub-bars inside Backloggd's OWN rating bars. Pseudo-elements
+ * only (no UI element is added); only personal bars receive the custom
+ * properties, so the global aggregate widget never changes. */
+.top-tooltip .bar-h {
+  position: relative;
+}
+
+.top-tooltip .bar-h::before,
+.top-tooltip .bar-h::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  background: rgba(255, 255, 255, 0.45);
+}
+
+/* lower quarter of the half-star range */
+.top-tooltip .bar-h::before {
+  bottom: 0;
+  height: var(--qs-low-h, 0);
+}
+
+/* upper quarter of the half-star range */
+.top-tooltip .bar-h::after {
+  top: 0;
+  height: var(--qs-high-h, 0);
+}
