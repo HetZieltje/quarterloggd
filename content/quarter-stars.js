@@ -314,15 +314,9 @@
       widget.appendChild(clr);
     }
 
-    const aux = document.createElement('span');
-    aux.className = 'qs-aux';
-    const msg = document.createElement('span');
-    msg.className = 'qs-msg';
-    msg.setAttribute('role', 'status'); // v1.5.2 (F10): transient feedback is announced
-    msg.hidden = true;
-    aux.append(msg);
-
-    widget.append(stars, aux);
+    // v1.6.3 (vision audit Deviation 1): no added status elements. Feedback goes
+    // to the console only; the native widget has no such element either.
+    widget.append(stars);
 
     // interaction (delegated on the stars wrapper)
     stars.addEventListener('mousemove', e => {
@@ -935,75 +929,70 @@
     }
   }
 
+  // v1.6.3 (vision audit Deviation 1): no added status element. Log-only feedback;
+  // the native widget has no message element either.
   function flash(gameId, text, isError) {
-    fieldsFor(gameId).forEach(w => {
-      // v1.5.3 (parity BUG-5): .qs-aux is display:none until hover; a status
-      // message must be visible (and announced) without hovering.
-      w.classList.toggle('qs-has-msg', !!text);
-      w.querySelectorAll('.qs-msg').forEach(el => {
-        el.textContent = text || '';
-        el.hidden = !text;
-        el.style.color = isError ? '#e05c5c' : '';
-        if (text) {
-          clearTimeout(el._t);
-          el._t = setTimeout(() => { el.hidden = true; el.textContent = ''; w.classList.remove('qs-has-msg'); }, 5000);
-        } else {
-          // v1.5.4 (race verdict #4): don't leave a stale dismissal timer armed
-          clearTimeout(el._t);
-          el._t = null;
-        }
-      });
-    });
+    if (!text) return;
+    (isError ? console.error : console.log)(LOG, '[' + gameId + ']', text);
   }
 
   /* ---------------- log modal (quarter stars) ---------------- */
   // The site's log modal collects its rating at save time with
   // $('#modal-rating input[name="rating_modal"]:checked').val() -> log_data.rating;
   // the radios themselves have no click->submit handler. So: hide the native
-  // radios/labels, inject our quarter-precision clone, and keep exactly one
-  // hidden mirror radio (value = stars*2, e.g. 6.5 for 3.25 stars) checked
-  // inside #modal-rating. The site's own collector then submits the exact
-  // decimal — no new submit path, no extra request.
+  // radios/labels, inject our quarter-precision clone, and reuse ONE existing
+  // native rating_modal radio as the carrier (value = stars*2, e.g. 6.5 for 3.25
+  // stars) checked inside #modal-rating. The site's own collector then submits
+  // the exact decimal — no new submit path, no extra request.
+  // v1.6.3 (vision audit Deviation 2): the carrier is an EXISTING radio tagged
+  // with data-qs-mirror; we never create one.
   function modalGameId() {
     const meta = document.querySelector('#game-page-meta[data-game-id]');
     return (meta && meta.dataset.gameId) || 'modal';
   }
 
+  function mirrorCarrier(field) {
+    let m = field.querySelector('input[data-qs-mirror]');
+    if (!m) {
+      m = field.querySelector('input[name="rating_modal"]');
+      if (m) m.dataset.qsMirror = '1'; // tag in place, never append
+    }
+    return m || null;
+  }
+
   function syncMirrorRadio(gameId, stars) {
     const field = document.getElementById('modal-rating');
     if (!field) return;
-    const mirror = field.querySelector('input[data-qs-mirror]');
-    if (!mirror) return;
+    const mirror = mirrorCarrier(field);
+    if (!mirror) return; // no native radio to carry the value: add nothing
     mirror.value = String(stars * 2);
-    // exactly one checked radio in the group: only the mirror
+    // exactly one checked radio in the group: the carrier
     field.querySelectorAll('input[name="rating_modal"]').forEach(r => { r.checked = (r === mirror); });
   }
 
   function upgradeModal() {
     const field = document.getElementById('modal-rating');
     if (!field) return;
+    const gameId = modalGameId();
+    // v1.6.3 (vision audit Deviation 3): without a real per-game id we cannot
+    // replace the native cancel one-for-one, so leave the native modal untouched
+    // instead of hiding affordances we cannot restore.
+    if (!/^\d+$/.test(String(gameId))) return;
     if (field.dataset.qsUpgraded === '1' && field.querySelector('input[data-qs-mirror]')) return;
     field.dataset.qsUpgraded = '1';
     field.dataset.qsNative = 'modal'; // scan() re-hides it if site JS re-shows it
-    // idempotent: drop any mirror left over from a previous upgrade of this element
-    field.querySelectorAll('input[data-qs-mirror]').forEach(el => el.remove());
+    // idempotent: untag any carrier left over from a previous upgrade of this element
+    field.querySelectorAll('input[data-qs-mirror]').forEach(el => { delete el.dataset.qsMirror; });
 
     const m = mirrorMetrics(field); // read metrics while natives are still visible
-    const gameId = modalGameId();
 
     // hide the whole native field (radios + labels + any native cancel button),
-    // exactly like the game-page path. The hidden mirror radio inside it stays
+    // exactly like the game-page path. The hidden carrier radio inside it stays
     // collectible by the site's own JS (:checked works on display:none inputs).
     field.style.display = 'none';
 
-    // hidden mirror radio the site's own collector reads at log-save time
-    const mirror = document.createElement('input');
-    mirror.type = 'radio';
-    mirror.name = 'rating_modal';
-    mirror.value = '0';
-    mirror.dataset.qsMirror = '1';
-    mirror.style.display = 'none';
-    field.appendChild(mirror);
+    // reuse an existing native radio as the carrier (v1.6.3: create nothing)
+    mirrorCarrier(field);
 
     const widget = buildWidget(gameId, m, { modal: true, nativeClasses: field.className });
     const parent = field.parentNode;
@@ -1012,7 +1001,7 @@
 
     const checked = field.querySelector('input[name="rating_modal"]:checked:not([data-qs-mirror])');
     const nativeStars = checked ? (parseFloat(checked.value) || 0) / 2 : 0;
-    // noZero: the modal's visible rating is our mirror radio once upgraded, so a
+    // noZero: the modal's visible rating is our carrier radio once upgraded, so a
     // zero native reading here proves nothing and must never wipe live state.
     initGame(gameId, nativeStars, { noZero: true });
     console.log(LOG, 'upgraded log modal rating widget (game', gameId + ', native stars:', nativeStars + ')');

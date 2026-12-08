@@ -60,29 +60,8 @@
   display: inline-block;
 }
 
-/* Aux area (transient messages) stays out of the visual footprint until hovered,
- * so the widget looks identical to the native one. It is positioned ABSOLUTELY
- * below the star row: appearing/disappearing must never reflow the centered
- * stars (user-reported centering shift when a flash message showed). */
-.qs-aux {
-  display: none;
-  position: absolute;
-  left: 50%;
-  top: 100%;
-  transform: translateX(-50%);
-  margin-top: 0.2rem;
-  align-items: center;
-  gap: 0.4rem;
-  font-family: inherit;
-  font-size: 0.75rem;
-  pointer-events: none;
-  white-space: nowrap;
-  z-index: 5;
-}
-
-.qs-field:hover .qs-aux {
-  display: inline-flex;
-}
+/* v1.6.3 (vision audit Deviation 1): .qs-aux/.qs-msg removed — no added status
+ * elements. Feedback is console-only. */
 
 /* × clear button. Deliberately .qs-cancel, NOT the site's .cancel-rating: the
  * site binds an unguarded click handler to `.star-rating-field.rating-log
@@ -121,9 +100,10 @@
   opacity: 1 !important;
 }
 
-.qs-msg {
-  font-size: 0.75rem;
-  color: var(--qs-base-color, inherit);
-  opacity: 0.85;
-  white-space: nowrap;
+/* v1.6.3: keyboard focus must reveal the clear button too (restored after the
+ * panel-CSS removal dropped it). */
+.qs-cancel:focus-visible {
+  opacity: 1 !important;
+  outline: 2px solid var(--back-interact, currentColor);
+  outline-offset: 1px;
 }
