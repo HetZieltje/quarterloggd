@@ -1700,33 +1700,50 @@
         let added = 0;
         ratings.forEach((v, k) => { if (!all.has(k)) { all.set(k, v); added++; } });
         if (!added) break; // no new ids -> stop (also caps at 50 pages)
-        url = nextSrc || (root + '?page=' + (page + 2));
+        // v1.5.1 (audit Finding 9): only follow a same-origin frame src.
+        let next = null;
+        if (nextSrc) {
+          try {
+            const u = new URL(nextSrc, location.origin);
+            if (u.origin === location.origin) next = u.pathname + u.search;
+          } catch (_) { /* fall back below */ }
+        }
+        url = next || (root + '?page=' + (page + 2));
       }
     }
     return all;
   }
 
-  function buildGraphPanel(target, serverStars) {
+  function buildGraphPanel(target, serverStars, epoch) {
     const ids = [...serverStars.keys()];
-    chrome.storage.local.get(ids.map(starsKey), items => {
-      if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
-      const bins = [];
-      for (let i = 0; i < 10; i++) bins.push({ total: 0, exact: 0, exactValues: new Map() });
-      serverStars.forEach((sv, gid) => {
-        // exact local value wins for binning; server truth is the fallback and the
-        // floor for games rated before the extension existed.
-        const lv = validStoredStars(items ? items[starsKey(gid)] : null);
-        const best = lv != null ? lv : sv;
-        const idx = Math.min(9, Math.max(0, Math.floor(best * 2)));
-        const b = bins[idx];
-        b.total++;
-        if (lv != null) {
-          b.exact++;
-          b.exactValues.set(lv, (b.exactValues.get(lv) || 0) + 1);
-        }
+    try {
+      chrome.storage.local.get(ids.map(starsKey), items => {
+        if (epoch === graphEpoch) graphPending = false; // this render settles the guard
+        // v1.5.1 (audit Findings 3/4): this callback can run after a Turbo swap.
+        // Only the current epoch may render, and only onto a still-connected target.
+        if (epoch !== graphEpoch || !target.isConnected) return;
+        if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
+        const bins = [];
+        for (let i = 0; i < 10; i++) bins.push({ total: 0, exact: 0, exactValues: new Map() });
+        serverStars.forEach((sv, gid) => {
+          // exact local value wins for binning; server truth is the fallback and the
+          // floor for games rated before the extension existed.
+          const lv = validStoredStars(items ? items[starsKey(gid)] : null);
+          const best = lv != null ? lv : sv;
+          const idx = Math.min(9, Math.max(0, Math.floor(best * 2)));
+          const b = bins[idx];
+          b.total++;
+          if (lv != null) {
+            b.exact++;
+            b.exactValues.set(lv, (b.exactValues.get(lv) || 0) + 1);
+          }
+        });
+        renderGraphPanel(target, bins, ids.length);
       });
-      renderGraphPanel(target, bins, ids.length);
-    });
+    } catch (err) {
+      graphPending = false;
+      console.error(LOG, 'graph overlay read failed:', err);
+    }
   }
 
   function renderGraphPanel(target, bins, gameCount) {
@@ -1792,7 +1809,10 @@
     legend.className = 'qs-graph-legend';
     legend.textContent = 'Half-star bins from server ratings; the inner segment marks games with exact quarter precision saved locally.';
     panel.appendChild(legend);
-    if (target.parentElement) target.parentElement.insertBefore(panel, target);
+    if (target.parentElement) {
+      try { target.parentElement.insertBefore(panel, target); }
+      catch (err) { console.error(LOG, 'graph insert failed:', err); panel.remove(); }
+    }
   }
 
   function maybeRenderGraph() {
@@ -1800,24 +1820,38 @@
     const target = graphTarget();
     if (!target) return;
     if (document.querySelector('[data-qs-graph]')) return; // already rendered
-    if (graphPending) return; // scrape in flight
-    if (graphCache.has(location.pathname)) {
-      buildGraphPanel(target, graphCache.get(location.pathname));
-      return;
-    }
+    if (graphPending) return; // scrape or panel render in flight
     const epoch = graphEpoch;
     graphPending = true;
-    chrome.storage.local.get([GRAPH_HIDDEN_KEY], items => {
-      if (chrome.runtime && chrome.runtime.lastError) { graphPending = false; return; }
-      if (items && items[GRAPH_HIDDEN_KEY]) { graphHidden = true; graphPending = false; return; }
-      scrapeCollections(epoch).then(data => {
-        graphPending = false;
-        if (!data || epoch !== graphEpoch) return; // navigated away
-        graphCache.set(location.pathname, data);
-        const t = graphTarget();
-        if (t) buildGraphPanel(t, data);
-      }).catch(err => { graphPending = false; console.error(LOG, 'graph build failed:', err); });
-    });
+    // v1.5.1 (audit Findings 1/2): every completion is epoch-scoped, and a
+    // synchronous storage exception must not leave graphPending stuck forever.
+    try {
+      if (graphCache.has(location.pathname)) {
+        // buildGraphPanel clears graphPending in its own guarded callback, so a
+        // second scan cannot start a duplicate render (Finding 4).
+        buildGraphPanel(target, graphCache.get(location.pathname), epoch);
+        return;
+      }
+      chrome.storage.local.get([GRAPH_HIDDEN_KEY], items => {
+        if (epoch !== graphEpoch) return; // a newer navigation owns the flags
+        if (chrome.runtime && chrome.runtime.lastError) { graphPending = false; return; }
+        if (items && items[GRAPH_HIDDEN_KEY]) { graphHidden = true; graphPending = false; return; }
+        scrapeCollections(epoch).then(data => {
+          if (epoch !== graphEpoch) return; // stale completion: newer scrape owns pending
+          if (!data) { graphPending = false; return; }
+          graphCache.set(location.pathname, data);
+          const t = graphTarget();
+          if (!t) { graphPending = false; return; }
+          buildGraphPanel(t, data, epoch); // clears graphPending in its callback
+        }).catch(err => {
+          if (epoch === graphEpoch) graphPending = false;
+          console.error(LOG, 'graph build failed:', err);
+        });
+      });
+    } catch (err) {
+      graphPending = false;
+      console.error(LOG, 'graph scheduling failed:', err);
+    }
   }
 
   /* ---------------- rating filter (Option B, v1.5.0) ---------------- */
@@ -1826,8 +1860,17 @@
   // server pagination. Exact-quarter matching uses the local overlay when
   // present, else the server-floored value.
   let filterMin = null; // lower bound in stars; null = all
-  let filterIdsKey = ''; // ids snapshot the card ratings were resolved for
+  let filterIdsKey = ''; // DOM snapshot the card ratings were resolved for
+  let filterReqKey = ''; // latest requested snapshot (stale-callback guard)
   const cardStars = new Map(); // gameId -> best-known stars
+  // v1.5.1 (audit Finding 5b): a local rating change must invalidate the resolved
+  // filter data, or the same-id view keeps filtering with old values.
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) filterIdsKey = '';
+    });
+  }
 
   function filterTarget() {
     if (!isOwnProfileSurface()) return null;
@@ -1888,10 +1931,15 @@
   function refreshFilterData() {
     const cards = [...document.querySelectorAll('#user_games .user-rating[game_id]')];
     const ids = cards.map(c => c.getAttribute('game_id'));
-    const key = ids.join(',');
+    // v1.5.1 (audit Finding 5): the snapshot includes the rendered server value,
+    // so a Turbo swap that keeps the same ids but changes ratings is re-resolved.
+    const key = cards.map(c => c.getAttribute('game_id') + ':' + (c.getAttribute('data-rating') || '')).join(',');
     if (key === filterIdsKey) { applyFilter(); return; }
+    filterReqKey = key;
     const serverStars = new Map(cards.map(c => [c.getAttribute('game_id'), (parseFloat(c.getAttribute('data-rating')) || 0) / 2]));
     chrome.storage.local.get(ids.map(starsKey), items => {
+      // v1.5.1 (audit Finding 6): a stale read must never overwrite newer state.
+      if (key !== filterReqKey) return;
       if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
       filterIdsKey = key;
       cardStars.clear();
@@ -2070,10 +2118,17 @@
     // so in-flight storage reads/renders from the old page are dropped.
     selfUsernameCache = undefined;
     interactionEpoch++;
-    // Option A: cancel in-flight collection scrapes and drop the per-page cache.
+    // Option A/B: cancel in-flight collection scrapes, drop the per-page cache,
+    // reset the dismissal memo (storage stays the source of truth) and the
+    // resolved filter data (v1.5.1 audit Findings 5c/7).
     graphEpoch++;
     graphPending = false;
     graphCache.clear();
+    graphHidden = null;
+    filterIdsKey = '';
+    filterReqKey = '';
+    cardStars.clear();
+    filterMin = null;
   }
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
