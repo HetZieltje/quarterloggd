@@ -1683,11 +1683,15 @@
   // links keep working.
   const exactStars = new Map(); // gameId -> best-known stars for the loaded page
   let exactKey = '';
-  // A local rating change must re-resolve the exact values the order is based on.
+  let sortReqSeq = 0; // v1.6.2: monotonic request id for the async exact-value read
+  // A local rating change must re-resolve AND re-apply the order.
   if (chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
-      if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) exactKey = '';
+      if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) {
+        exactKey = '';
+        scan(); // v1.6.2: invalidation alone left the visual order stale
+      }
     });
   }
 
@@ -1696,7 +1700,12 @@
   }
 
   function refineNativeSort() {
-    if (!collectionScope()) return;
+    if (!collectionScope()) {
+      // v1.6.2: clear any order we left behind (retained-DOM navigation), so it
+      // can never reorder another user's or another page's collection.
+      document.querySelectorAll('.col-cus-user-games').forEach(c => { c.style.order = ''; });
+      return;
+    }
     const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
     // The site's sort lives in the path: /by/user-rating/ or /by/user-rating:asc/
     const m = /\/by\/user-rating(:([a-z]+))?(\/|$)/.exec(location.pathname);
@@ -1706,14 +1715,17 @@
       return;
     }
     let asc = !!(m && m[2] === 'asc');
-    if (!m[2]) {
-      // Direction not in the path: the button shows the CURRENT direction in
-      // data-tippy-content and links to the OPPOSITE one in its href.
+    if (!m[2] || (m[2] !== 'asc' && m[2] !== 'desc')) {
+      // Direction not (usably) in the path: the button shows the CURRENT
+      // direction in data-tippy-content and links to the OPPOSITE one in its href.
       const btn = document.getElementById('sort-direction-btn');
       if (btn) {
         const tip = (btn.getAttribute('data-tippy-content') || '').toLowerCase();
+        const href = (btn.getAttribute('href') || '').toLowerCase();
         if (tip.includes('asc')) asc = true;
         else if (tip.includes('desc')) asc = false;
+        else if (href.includes('user-rating:asc')) asc = false; // toggles to asc => now desc
+        else if (href.includes('user-rating:desc')) asc = true;
       }
     }
     // Sorted views render bare static rows inside the columns (no .user-rating).
@@ -1745,7 +1757,12 @@
       ranked.forEach((x, k) => { x.col.style.order = String(k); });
     };
     if (key === exactKey) { apply(); return; }
+    // v1.6.2: guard the async read (stale callbacks must not repopulate the cache
+    // for an old page; a newer request owns it).
+    const req = ++sortReqSeq;
     chrome.storage.local.get(ids.map(starsKey), items => {
+      if (req !== sortReqSeq) return; // a newer read was issued
+      if (!collectionScope()) return; // navigated away
       if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
       exactKey = key;
       exactStars.clear();
@@ -1923,6 +1940,10 @@
     // so in-flight storage reads/renders from the old page are dropped.
     selfUsernameCache = undefined;
     interactionEpoch++;
+    // v1.6.2: sort cache/requests must not cross a navigation either.
+    exactKey = '';
+    exactStars.clear();
+    sortReqSeq++;
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
@@ -2000,6 +2021,8 @@
     // v1.3.15: reviewer-fix helpers exposed for live probing.
     // v1.3.17: adoption internals for dead-id / rendered-button tests.
     validStoredStars, adoptSiteLogId, adoptRenderedLogIds, markLogIdDead, deadLogIds,
+    // v1.6.1: sort-refinement internals for live probing.
+    exactStars, refineNativeSort,
   };
 
   /* Debug bridge to the main world: the main-world half lives in
