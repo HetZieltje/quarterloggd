@@ -1916,17 +1916,16 @@
           bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
           bar.classList.toggle('empty', c === 0);
         });
-        // v1.7.1: hovering a QUARTER bar must describe THAT quarter, in the
-        // native tooltip format ("N | x.x ★ Ratings (p%)"). The site's tippy
-        // content is static once initialized, so the rendered content node (an
-        // existing element) is updated on mousemove, after tippy shows.
+        // v1.7.5 (user diagnosis): the hitbox is the FULL-HEIGHT anchor, like
+        // the native bars, not the painted bar height. The pointer's x position
+        // picks the quarter (left half = lower, right half = upper), so hovering
+        // anywhere in the column always matches a bar and stale text cannot stick.
         if (!a.dataset.qsTipWired) {
           a.dataset.qsTipWired = '1';
           a.addEventListener('mousemove', ev => {
-            const bar = ev.target.closest && ev.target.closest('.bar-h');
-            if (!bar) return;
-            const idx = [...a.querySelectorAll('.bar-h')].indexOf(bar);
-            const qi = idx === 0 ? 2 * n - 1 : 2 * n;
+            const rect = a.getBoundingClientRect();
+            if (rect.width <= 0) return;
+            const qi = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
             const box = [...document.querySelectorAll('.tippy-box')].find(b => {
               const root = b.parentElement;
               return root && /visibility: visible/.test(root.getAttribute('style') || '');
