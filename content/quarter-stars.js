@@ -1683,6 +1683,13 @@
   // links keep working.
   const exactStars = new Map(); // gameId -> best-known stars for the loaded page
   let exactKey = '';
+  // A local rating change must re-resolve the exact values the order is based on.
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) exactKey = '';
+    });
+  }
 
   function collectionScope() {
     return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
@@ -1691,22 +1698,23 @@
   function refineNativeSort() {
     if (!collectionScope()) return;
     const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
-    const sortingByRating = /\/by\/user-rating(\/|$)/.test(location.pathname);
+    // The site's sort lives in the path: /by/user-rating/ or /by/user-rating:asc/
+    const m = /\/by\/user-rating(:([a-z]+))?(\/|$)/.exec(location.pathname);
+    const sortingByRating = !!m;
     if (!sortingByRating || !cols.length) {
       cols.forEach(c => { c.style.order = ''; });
       return;
     }
-    // Direction: the button shows the CURRENT direction in data-tippy-content and
-    // links to the OPPOSITE one in its href.
-    const btn = document.getElementById('sort-direction-btn');
-    let asc = false;
-    if (btn) {
-      const tip = (btn.getAttribute('data-tippy-content') || '').toLowerCase();
-      const href = (btn.getAttribute('href') || '').toLowerCase();
-      if (tip.includes('asc')) asc = true;
-      else if (tip.includes('desc')) asc = false;
-      else if (href.includes('user-rating:asc')) asc = false; // toggles to asc => now desc
-      else if (href.includes('user-rating:desc')) asc = true;
+    let asc = !!(m && m[2] === 'asc');
+    if (!m[2]) {
+      // Direction not in the path: the button shows the CURRENT direction in
+      // data-tippy-content and links to the OPPOSITE one in its href.
+      const btn = document.getElementById('sort-direction-btn');
+      if (btn) {
+        const tip = (btn.getAttribute('data-tippy-content') || '').toLowerCase();
+        if (tip.includes('asc')) asc = true;
+        else if (tip.includes('desc')) asc = false;
+      }
     }
     // Sorted views render bare static rows inside the columns (no .user-rating).
     const gidOfCol = col => {
@@ -1722,12 +1730,19 @@
       return gid + ':' + (rated ? rated.getAttribute('data-rating') : '');
     }).join(',');
     const apply = () => {
-      const ranked = cols.map(col => {
+      const ranked = cols.map((col, i) => {
         const gid = gidOfCol(col);
         const v = gid != null ? exactStars.get(gid) : null;
-        return { col, v: v == null ? -1 : v };
-      }).sort((a, b) => asc ? a.v - b.v : b.v - a.v);
-      ranked.forEach((x, i) => { x.col.style.order = String(i); });
+        return { col, i, v: v == null ? null : v };
+      }).sort((a, b) => {
+        // Unrated games always sort last, in either direction.
+        if (a.v == null && b.v == null) return a.i - b.i;
+        if (a.v == null) return 1;
+        if (b.v == null) return -1;
+        const d = asc ? a.v - b.v : b.v - a.v;
+        return d !== 0 ? d : a.i - b.i; // stable ties keep the server order
+      });
+      ranked.forEach((x, k) => { x.col.style.order = String(k); });
     };
     if (key === exactKey) { apply(); return; }
     chrome.storage.local.get(ids.map(starsKey), items => {
