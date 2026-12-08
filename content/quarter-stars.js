@@ -1713,6 +1713,7 @@
       if (area !== 'local') return;
       if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) {
         exactKey = '';
+        personalRatingsDone = false; // re-apply the histogram tooltips too
         scan(); // v1.6.2: invalidation alone left the visual order stale
       }
     });
@@ -1801,6 +1802,55 @@
     });
   }
 
+  /* ---------------- personal ratings histogram refinement ---------------- */
+  // The site's own "Personal Ratings" bars are half-star columns computed from
+  // floored server values. There is no element to add (binding vision), so the
+  // exact local values are appended to each EXISTING column's tooltip text.
+  // Only columns that link to OUR OWN rating views are touched; the global
+  // "Game Ratings" aggregate on the homepage is never modified.
+  let personalRatingsDone = false;
+
+  function refinePersonalRatings() {
+    if (personalRatingsDone) return;
+    const self = selfUsername();
+    if (!self) return;
+    // Any of OUR OWN collection rating views (profile uses /played/, the home
+    // widget uses /added/); the global aggregate has no such links.
+    const ownPrefix = '/u/' + self + '/games/';
+    const own = [...document.querySelectorAll('.top-tooltip')].filter(col => {
+      const a = col.querySelector('a[href]');
+      const href = (a && a.getAttribute('href')) || '';
+      return href.startsWith(ownPrefix) && /rating:\d+/.test(href);
+    });
+    if (!own.length) return;
+    chrome.storage.local.get(null, items => {
+      if (chrome.runtime && chrome.runtime.lastError) return; // retry later
+      personalRatingsDone = true;
+      const exact = Object.keys(items || {})
+        .filter(k => k.startsWith('bgd_qs_stars_'))
+        .map(k => validStoredStars(items[k]))
+        .filter(v => v != null);
+      const byBin = new Map();
+      exact.forEach(v => {
+        const b = Math.floor(v * 2); // same half-star bin as the site column
+        if (!byBin.has(b)) byBin.set(b, []);
+        byBin.get(b).push(v);
+      });
+      const marker = ' \u00b7 exact: ';
+      own.forEach(col => {
+        const a = col.querySelector('a[href]');
+        const m = /rating:(\d+)/.exec(a.getAttribute('href'));
+        if (!m) return;
+        const n = parseInt(m[1], 10);
+        const tip = col.getAttribute('data-tippy-content') || '';
+        const base = tip.split(marker)[0];
+        const vals = (byBin.get(n) || []).sort((x, y) => x - y);
+        if (vals.length) col.setAttribute('data-tippy-content', base + marker + vals.map(v => v + '\u2605').join(', '));
+        else if (tip.includes(marker)) col.setAttribute('data-tippy-content', base);
+      });
+    });
+  }
+
   let scanQueued = false;
   function scan() {
     if (scanQueued) return;
@@ -1822,6 +1872,7 @@
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
       refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
+      refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
       // are monotonic so remembering them costs a tiny entry per call and is the
@@ -1970,6 +2021,7 @@
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
+    personalRatingsDone = false; // v1.6.7: new page, re-apply on next scan
   }
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
