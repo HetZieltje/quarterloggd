@@ -1820,6 +1820,97 @@
     });
   }
 
+  /* ---------------- rating filter (Option B, v1.5.0) ---------------- */
+  // Page-local filter over the LOADED collection cards. Complements the site's
+  // native rating slider: we only hide/show columns, never touch URLs, order or
+  // server pagination. Exact-quarter matching uses the local overlay when
+  // present, else the server-floored value.
+  let filterMin = null; // lower bound in stars; null = all
+  let filterIdsKey = ''; // ids snapshot the card ratings were resolved for
+  const cardStars = new Map(); // gameId -> best-known stars
+
+  function filterTarget() {
+    if (!isOwnProfileSurface()) return null;
+    if (!/^\/u\/[^/]+\/games(\/|$)/.test(location.pathname)) return null;
+    return document.getElementById('user_games');
+  }
+
+  const FILTER_BINS = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5, 0];
+
+  function ensureFilterControl(target) {
+    if (document.querySelector('[data-qs-filter]')) return;
+    const row = document.createElement('div');
+    row.className = 'qs-filter';
+    row.dataset.qsFilter = '1';
+    const label = document.createElement('label');
+    label.className = 'qs-filter-label';
+    label.textContent = 'Rating: ';
+    const sel = document.createElement('select');
+    sel.className = 'qs-filter-select';
+    const all = document.createElement('option');
+    all.value = '';
+    all.textContent = 'All';
+    sel.appendChild(all);
+    FILTER_BINS.forEach(lo => {
+      const o = document.createElement('option');
+      o.value = String(lo);
+      o.textContent = lo === 0 ? '< 0.5\u2605' : lo === 5 ? '5\u2605' : lo + '\u2013' + (lo + 0.5) + '\u2605';
+      sel.appendChild(o);
+    });
+    sel.value = filterMin == null ? '' : String(filterMin);
+    sel.addEventListener('change', () => {
+      filterMin = sel.value === '' ? null : Number(sel.value);
+      applyFilter();
+    });
+    label.appendChild(sel);
+    row.appendChild(label);
+    const note = document.createElement('span');
+    note.className = 'qs-filter-note';
+    note.textContent = 'loaded pages only';
+    row.appendChild(note);
+    if (target.parentElement) target.parentElement.insertBefore(row, target);
+  }
+
+  function applyFilter() {
+    document.querySelectorAll('#user_games .user-rating[game_id]').forEach(card => {
+      const gid = card.getAttribute('game_id');
+      const stars = cardStars.get(gid);
+      let hide = false;
+      if (filterMin != null) {
+        if (stars == null) hide = true; // unrated: never in a rating range
+        else if (filterMin === 5) hide = stars < 5;
+        else hide = !(stars >= filterMin && stars < filterMin + 0.5);
+      }
+      (card.closest('.col-cus-user-games') || card).classList.toggle('qs-filter-hidden', hide);
+    });
+  }
+
+  function refreshFilterData() {
+    const cards = [...document.querySelectorAll('#user_games .user-rating[game_id]')];
+    const ids = cards.map(c => c.getAttribute('game_id'));
+    const key = ids.join(',');
+    if (key === filterIdsKey) { applyFilter(); return; }
+    const serverStars = new Map(cards.map(c => [c.getAttribute('game_id'), (parseFloat(c.getAttribute('data-rating')) || 0) / 2]));
+    chrome.storage.local.get(ids.map(starsKey), items => {
+      if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
+      filterIdsKey = key;
+      cardStars.clear();
+      ids.forEach(id => {
+        const lv = validStoredStars(items ? items[starsKey(id)] : null);
+        const sv = serverStars.get(id) || 0;
+        cardStars.set(id, lv != null ? lv : (sv > 0 ? sv : null));
+      });
+      applyFilter();
+    });
+  }
+
+  function maybeRenderFilter() {
+    const target = filterTarget();
+    if (!target) return;
+    ensureFilterControl(target);
+    refreshFilterData();
+  }
+
   let scanQueued = false;
   function scan() {
     if (scanQueued) return;
@@ -1841,6 +1932,7 @@
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
       maybeRenderGraph(); // Option A: owner-only ratings distribution panel
+      maybeRenderFilter(); // Option B: page-local rating filter
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
       // are monotonic so remembering them costs a tiny entry per call and is the

@@ -226,3 +226,46 @@
   margin-top: 0.45rem;
   opacity: 0.65;
 }
+
+/* ---------------- rating filter (Option B, v1.5.0) ---------------- */
+/* Injected control row on collection pages; page-local filtering only. */
+.qs-filter {
+  align-items: center;
+  display: flex;
+  gap: 0.45rem;
+  justify-content: center;
+  margin: 0 auto 0.75rem;
+  max-width: 640px;
+  width: 100%;
+}
+
+.qs-filter-label {
+  align-items: center;
+  display: inline-flex;
+  font-size: 0.85rem;
+  gap: 0.4rem;
+  margin: 0;
+}
+
+.qs-filter-select {
+  background: transparent;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 5px;
+  color: inherit;
+  font-size: 0.8rem;
+  padding: 0.15rem 0.35rem;
+}
+
+.qs-filter-select option {
+  background: var(--back-bg, #fff);
+  color: inherit;
+}
+
+.qs-filter-note {
+  font-size: 0.7rem;
+  opacity: 0.55;
+}
+
+.qs-filter-hidden {
+  display: none !important;
+}
