@@ -1804,11 +1804,10 @@
 
   /* ---------------- personal ratings histogram refinement ---------------- */
   // The site's own "Personal Ratings" bars are half-star columns computed from
-  // floored server values. No UI element may be added (binding vision), so the
-  // EXISTING bars are edited to look quarter-aware:
-  //  1. an inner sub-bar (pseudo-element, no DOM element) shows the share of
-  //     that column carrying exact quarter precision;
-  //  2. the exact values are appended to the column's existing tooltip text.
+  // floored server values. The native way is ONE BAR PER RATING, so the quarter
+  // adaptation is one native-style bar per QUARTER: each existing column keeps
+  // its native .bar-h (left quarter) and gains a second native .bar-h (right
+  // quarter). Same style, same classes, more bars. Tooltips are left native.
   // Only columns that link to OUR OWN rating views are touched; the global
   // "Game Ratings" aggregate on the homepage is never modified.
   let personalRatingsDone = false;
@@ -1833,37 +1832,47 @@
         .filter(k => k.startsWith('bgd_qs_stars_'))
         .map(k => validStoredStars(items[k]))
         .filter(v => v != null);
-      const byBin = new Map();
-      exact.forEach(v => {
-        const b = Math.floor(v * 2); // same half-star bin as the site column
-        if (!byBin.has(b)) byBin.set(b, []);
-        byBin.get(b).push(v);
-      });
-      const marker = ' \u00b7 exact: ';
+      // Quarter counts (index 1..20 = 0.25★..5★). Server counts are exact
+      // half-stars, i.e. even quarter positions; exact local values move one
+      // count to their nearest quarter.
+      const qc = new Array(21).fill(0);
       own.forEach(col => {
         const a = col.querySelector('a[href]');
-        const m = /rating:(\d+)/.exec(a.getAttribute('href'));
-        if (!m) return;
-        const n = parseInt(m[1], 10);
-        const tip = col.getAttribute('data-tippy-content') || '';
-        const base = tip.split(marker)[0];
-        const vals = (byBin.get(n) || []).sort((x, y) => x - y);
-        if (vals.length) col.setAttribute('data-tippy-content', base + marker + vals.map(v => v + '\u2605').join(', '));
-        else if (tip.includes(marker)) col.setAttribute('data-tippy-content', base);
-        // v1.6.8: edit the EXISTING bar so it looks quarter-aware. Each column's
-        // bar is split into its two quarter positions (lower/upper half of the
-        // half-star range) via pseudo-elements driven by these custom properties
-        // (no UI element is added; the global widget never gets them).
-        const bar = col.querySelector('.bar-h');
-        if (bar) {
-          const tot = parseInt((/^(\d+) \|/.exec(base) || [])[1] || '0', 10);
-          const lower = vals.filter(v => v < n / 2).length;
-          const upper = vals.filter(v => v >= n / 2).length;
-          if (tot > 0 && lower) bar.style.setProperty('--qs-low-h', (lower / tot * 100).toFixed(1) + '%');
-          else bar.style.removeProperty('--qs-low-h');
-          if (tot > 0 && upper) bar.style.setProperty('--qs-high-h', (upper / tot * 100).toFixed(1) + '%');
-          else bar.style.removeProperty('--qs-high-h');
+        const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+        const n = m ? parseInt(m[1], 10) : 0;
+        const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
+        const c = cm ? parseInt(cm[1], 10) : 0;
+        if (n >= 1 && n <= 10) qc[2 * n] += c;
+      });
+      const max = Math.max(1, ...qc.slice(1)); // native scale (before quarter moves)
+      exact.forEach(v => {
+        const sq = 2 * Math.floor(v * 2); // where the server counted it
+        const tq = Math.round(v * 4); // nearest quarter
+        if (sq >= 1 && sq <= 20 && tq >= 1 && tq <= 20 && tq !== sq && qc[sq] > 0) {
+          qc[sq]--; qc[tq]++;
         }
+      });
+      own.forEach(col => {
+        const a = col.querySelector('a[href]');
+        const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+        const n = m ? parseInt(m[1], 10) : 0;
+        if (n < 1 || n > 10) return;
+        a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
+        let bars = [...a.querySelectorAll('.bar-h')];
+        if (bars.length < 2) {
+          // second bar in the SAME native style (same class, same look)
+          const b2 = document.createElement('div');
+          b2.className = 'bar-h empty';
+          a.appendChild(b2);
+          bars = [...a.querySelectorAll('.bar-h')];
+        }
+        [2 * n - 1, 2 * n].forEach((qi, idx) => {
+          const bar = bars[idx];
+          if (!bar) return;
+          const c = qc[qi] || 0;
+          bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
+          bar.classList.toggle('empty', c === 0);
+        });
       });
     });
   }

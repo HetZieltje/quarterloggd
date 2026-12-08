@@ -108,33 +108,23 @@
   outline-offset: 1px;
 }
 
-/* v1.6.8: quarter sub-bars inside Backloggd's OWN rating bars. Pseudo-elements
- * only (no UI element is added); only personal bars receive the custom
- * properties, so the global aggregate widget never changes.
- * v1.6.9: the two quarters are SEPARATE bars side by side (lower quarter on the
- * left, upper quarter on the right), each with its own height. */
-.top-tooltip .bar-h {
+/* v1.7.0: the Personal Ratings columns get TWO native .bar-h bars (one per
+ * quarter) inside the EXISTING anchor. These rules only lay them side by side;
+ * the bars themselves keep the site's own .bar-h styling (no new look). */
+.top-tooltip a[data-qs-quarters] {
   position: relative;
 }
 
-.top-tooltip .bar-h::before,
-.top-tooltip .bar-h::after {
-  content: '';
+.top-tooltip a[data-qs-quarters] > .bar-h {
   position: absolute;
   bottom: 0;
   width: 50%;
-  pointer-events: none;
-  background: rgba(255, 255, 255, 0.45);
 }
 
-/* lower quarter of the half-star range (left bar) */
-.top-tooltip .bar-h::before {
+.top-tooltip a[data-qs-quarters] > .bar-h:first-child {
   left: 0;
-  height: var(--qs-low-h, 0);
 }
 
-/* upper quarter of the half-star range (right bar) */
-.top-tooltip .bar-h::after {
+.top-tooltip a[data-qs-quarters] > .bar-h:nth-child(2) {
   right: 0;
-  height: var(--qs-high-h, 0);
 }
