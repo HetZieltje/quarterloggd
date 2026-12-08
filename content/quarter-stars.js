@@ -936,6 +936,10 @@
         if (text) {
           clearTimeout(el._t);
           el._t = setTimeout(() => { el.hidden = true; el.textContent = ''; w.classList.remove('qs-has-msg'); }, 5000);
+        } else {
+          // v1.5.4 (race verdict #4): don't leave a stale dismissal timer armed
+          clearTimeout(el._t);
+          el._t = null;
         }
       });
     });
@@ -1672,10 +1676,14 @@
   let graphHidden = null; // cached dismissal state for this page
   const graphCache = new Map(); // pathname -> Map<gameId, serverStars>
 
+  // v1.5.4: scope (surface + route) is separate from target presence. A transient
+  // missing #user_games must not tear down a current panel; only leaving the
+  // collection scope should.
+  function graphInScope() {
+    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
+  }
   function graphTarget() {
-    if (!isOwnProfileSurface()) return null;
-    if (!/^\/u\/[^/]+\/games(\/|$)/.test(location.pathname)) return null;
-    return document.getElementById('user_games');
+    return graphInScope() ? document.getElementById('user_games') : null;
   }
 
   function parseCollection(html) {
@@ -1704,16 +1712,24 @@
     const seen = new Set();
     for (const root of roots) {
       let url = root;
+      let probing = false; // true while following a generated ?page=N (no advertised next)
       for (let page = 0; page < 50 && url; page++) {
         if (epoch !== graphEpoch) return null; // navigation/supersede: abandon
         let html;
         try {
           const res = await fetch(url, { credentials: 'same-origin' });
           // v1.5.2 (parity audit F1): a failed page must NOT be cached as a
-          // complete graph. Abandon the whole scrape; the next scan retries.
-          if (!res.ok) return null;
+          // complete graph. v1.5.4 (parity BUG-V153-2): a failed PROBE only means
+          // the collection ended; a failed ADVERTISED page is truncation.
+          if (!res.ok) {
+            if (probing) break;
+            return null;
+          }
           html = await res.text();
-        } catch (_) { return null; }
+        } catch (_) {
+          if (probing) break;
+          return null;
+        }
         if (epoch !== graphEpoch) return null;
         const { ratings, seenIds, nextSrc } = parseCollection(html);
         // v1.5.2 (parity audit F1): pagination must stop on "no new IDS AT ALL",
@@ -1722,20 +1738,23 @@
         let newIds = 0;
         seenIds.forEach(id => { if (!seen.has(id)) { seen.add(id); newIds++; } });
         ratings.forEach((v, k) => { if (!all.has(k)) all.set(k, v); });
-        // v1.5.3 (parity BUG-1): a duplicate-only page with a next link is NOT the
-        // end (the site explicitly points onward); only stop when nothing is new
-        // AND no next page is advertised, or the page yielded no games at all.
-        if (seenIds.size === 0 && !nextSrc) break;
-        if (!newIds && !nextSrc) break;
-        // v1.5.1 (audit Finding 9): only follow a same-origin frame src.
+        // v1.5.4 (parity BUG-V153-2): resolve the advertised next against the
+        // CURRENT page (relative src), and decide on the resolved URL, not on
+        // nextSrc merely being truthy.
         let next = null;
         if (nextSrc) {
           try {
-            const u = new URL(nextSrc, location.origin);
+            const u = new URL(nextSrc, location.href);
             if (u.origin === location.origin) next = u.pathname + u.search;
-          } catch (_) { /* fall back below */ }
+          } catch (_) { /* advertised but unusable -> stop below */ }
+        }
+        if (!next) {
+          if (nextSrc) break; // advertised next unusable: never guess further
+          if (seenIds.size === 0) break; // empty page: collection ended
+          if (!newIds) break; // duplicate-only, nothing advertised: stop
         }
         url = next || (root + '?page=' + (page + 2));
+        probing = !next; // a generated probe's failure just ends this root
         // v1.5.3 (parity BUG-2): reaching the cap with more to read is truncation,
         // not completion — abandon so a partial graph is never cached as complete.
         if (page === 49 && url) return null;
@@ -1851,16 +1870,24 @@
   }
 
   function maybeRenderGraph() {
-    if (graphHidden) return;
-    const target = graphTarget();
-    if (!target) {
-      // v1.5.3 (parity BUG-4): don't leave the collection-only panel behind on a
-      // retained-DOM navigation away from the collection pages.
+    if (!graphInScope()) {
+      // Out of scope: don't leave the collection-only panel behind on retained
+      // DOM. (v1.5.4: this runs even when dismissed, and NOT on a transient
+      // missing target while still in scope.)
       const stray = document.querySelector('[data-qs-graph]');
       if (stray) stray.remove();
       return;
     }
-    if (document.querySelector('[data-qs-graph]')) return; // already rendered
+    if (graphHidden) return;
+    const target = graphTarget();
+    if (!target) return; // transient absence while in scope: keep the panel
+    const existing = document.querySelector('[data-qs-graph]');
+    if (existing) {
+      // v1.5.4 (race verdict #1): a retained panel from ANOTHER collection
+      // pathname is stale after the Turbo cache reset; rebuild for this one.
+      if (graphPending || graphCache.has(location.pathname)) return;
+      existing.remove();
+    }
     if (graphPending) return; // scrape or panel render in flight
     const epoch = graphEpoch;
     graphPending = true;
@@ -1913,10 +1940,11 @@
     });
   }
 
+  function filterInScope() {
+    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
+  }
   function filterTarget() {
-    if (!isOwnProfileSurface()) return null;
-    if (!/^\/u\/[^/]+\/games(\/|$)/.test(location.pathname)) return null;
-    return document.getElementById('user_games');
+    return filterInScope() ? document.getElementById('user_games') : null;
   }
 
   const FILTER_BINS = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5, 0];
@@ -1959,7 +1987,11 @@
     note.className = 'qs-filter-note';
     note.textContent = 'loaded pages only';
     row.appendChild(note);
-    if (target.parentElement) target.parentElement.insertBefore(row, target);
+    if (target.parentElement) {
+      // v1.5.4 (race verdict #3): same containment as the graph insert.
+      try { target.parentElement.insertBefore(row, target); }
+      catch (err) { console.error(LOG, 'filter insert failed:', err); row.remove(); }
+    }
   }
 
   function applyFilter() {
@@ -2010,16 +2042,16 @@
   }
 
   function maybeRenderFilter() {
-    const target = filterTarget();
-    if (!target) {
-      // v1.5.2 (parity audit F5): leaving the filtered surface must not leave
-      // hidden cards behind on retained DOM.
+    if (!filterInScope()) {
+      // Leaving the filtered surface: restore hidden cards and drop the control
+      // on retained DOM. (v1.5.4: not on a transient missing target in scope.)
       document.querySelectorAll('.qs-filter-hidden').forEach(el => el.classList.remove('qs-filter-hidden'));
-      // v1.5.3 (parity BUG-4): and the injected control itself must not linger.
       const stray = document.querySelector('[data-qs-filter]');
       if (stray) stray.remove();
       return;
     }
+    const target = filterTarget();
+    if (!target) return;
     ensureFilterControl(target);
     refreshFilterData();
   }
