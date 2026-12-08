@@ -954,7 +954,12 @@
     let m = field.querySelector('input[data-qs-mirror]');
     if (!m) {
       m = field.querySelector('input[name="rating_modal"]');
-      if (m) m.dataset.qsMirror = '1'; // tag in place, never append
+      if (m) {
+        // v1.6.5: remember the stock state so a teardown can restore it exactly.
+        m.dataset.qsMirrorOrigValue = m.value;
+        m.dataset.qsMirrorOrigChecked = String(m.checked);
+        m.dataset.qsMirror = '1'; // tag in place, never append
+      }
     }
     return m || null;
   }
@@ -1020,12 +1025,19 @@
     // under a numeric id must be torn down when the id is no longer resolvable,
     // so the native modal (including its cancel) is restored instead of staying
     // hidden behind a clone. Creates nothing.
-    if (modalField && !/^\d+$/.test(String(modalGameId()))) {
+    if (!/^\d+$/.test(String(modalGameId()))) {
       clones.forEach(w => w.remove());
       modalField.style.display = '';
       delete modalField.dataset.qsUpgraded;
       delete modalField.dataset.qsNative;
-      modalField.querySelectorAll('input[data-qs-mirror]').forEach(el => { delete el.dataset.qsMirror; });
+      modalField.querySelectorAll('input[data-qs-mirror]').forEach(el => {
+        // v1.6.5: restore the radio's stock checked/value, not just the tag.
+        if (el.dataset.qsMirrorOrigValue != null) el.value = el.dataset.qsMirrorOrigValue;
+        el.checked = el.dataset.qsMirrorOrigChecked === 'true';
+        delete el.dataset.qsMirrorOrigValue;
+        delete el.dataset.qsMirrorOrigChecked;
+        delete el.dataset.qsMirror;
+      });
       return;
     }
     for (const w of clones) {
@@ -1277,8 +1289,9 @@
     const radios = field.querySelectorAll('input.star-radio');
     if (!radios.length) return;
     const gameId = gameIdOf(field);
-    // v1.6.4 (vision re-check D2): .qs-cancel is only created for numeric ids, so
-    // never hide a native field (and its cancel) for anything else.
+    // v1.6.4 (vision re-check D2): numeric ids gate both the hide below and the
+    // .qs-cancel replacement created by buildWidget, so the native cancel is
+    // never hidden without a replacement.
     if (!/^\d+$/.test(String(gameId))) return;
 
     field.dataset.qsUpgraded = '1';
