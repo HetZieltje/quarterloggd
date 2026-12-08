@@ -349,15 +349,21 @@
         // without saving left a phantom rating (and a later × could delete the
         // real log). Persistence now happens only after the save is observed
         // (hidden.bs.modal handler below).
-        if (!modalOptimistic) {
+        if (!modalOptimistic.has(gameId)) {
+          // v1.5.7: read the PAGE widget's radio only. The modal's own
+          // rating_modal group is mutated by syncMirrorRadio, so comparing it
+          // made a cancel look like a save on 'modal'-fallback ids.
           const nativeRadio = [...document.querySelectorAll('input.star-radio')]
-            .find(r => r.name === 'rating_' + String(gameId) && r.checked);
-          modalOptimistic = {
-            gameId,
+            .find(r => r.name === 'rating_' + String(gameId) && r.checked && !r.closest('#modal-rating'));
+          modalOptimistic.set(gameId, {
             prevStars: s ? s.stars : 0,
-            nativeAtClick: nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : 0,
-          };
+            clicked: pos.stars,
+            // null = cannot verify the server outcome on this surface
+            nativeAtClick: nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : null,
+          });
         }
+        const mo = modalOptimistic.get(gameId);
+        mo.clicked = pos.stars; // rollback only while memory holds the latest click
         setStateStars(gameId, pos.stars);
         // Surface NEW-1 (v1.3.15): the site owns the actual POST on this path, so we
         // never see the created game_log_id in a response. When the site already
@@ -2160,8 +2166,10 @@
   // One-time diagnostics: capture structures we can't see from here so the
   // per-surface handlers can be written against real DOM.
   let modalDiag = false;
-  // v1.5.6: display-only optimistic value of the log modal (see hidden.bs.modal).
-  let modalOptimistic = null;
+  // v1.5.7 (race NO-GO): per-GAME snapshot map (was a single slot that leaked
+  // across modal switches). Reconciled on modal close; cleared on Turbo.
+  const modalOptimistic = new Map(); // gameId -> {prevStars, clicked, nativeAtClick}
+  let modalTimer = null;
   function diagModal() {
     if (modalDiag) return;
     const m = document.getElementById('modal-rating');
@@ -2249,6 +2257,9 @@
     filterReqSeq++; // invalidate any outstanding filter read (v1.5.2 F3)
     cardStars.clear();
     filterMin = null;
+    // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
+    if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
+    modalOptimistic.clear();
   }
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => { resetTurboCaches(); setTimeout(scan, 0); });
@@ -2262,30 +2273,41 @@
   }
   document.addEventListener('shown.bs.modal', () => scan());
   // v1.5.6 (parity MAJOR): the modal's optimistic quarter is display-only. When
-  // the modal closes: if the site's saved state changed (native checked radio
-  // differs from the pre-click snapshot) persist the exact value; otherwise roll
-  // the display back. Floor-coincidence edge: an unconfirmed save loses exact
-  // precision, never creates a phantom.
+  // the modal closes: if the site's saved state changed (page-widget checked
+  // radio differs from the pre-click snapshot) persist the exact value; otherwise
+  // roll the display back. v1.5.7: per-game snapshots, page radio only,
+  // rollback-only when unverifiable, rollback only while memory holds the click.
+  // Floor-coincidence edge: an unconfirmed save loses exact precision, never
+  // creates a phantom.
   document.addEventListener('hidden.bs.modal', () => {
-    const mo = modalOptimistic;
-    if (!mo) return;
-    setTimeout(() => {
-      if (document.querySelector('.modal.show')) return; // next modal already open
-      modalOptimistic = null;
-      const s = state.get(mo.gameId);
-      if (!s) return;
-      const nativeRadio = [...document.querySelectorAll('input.star-radio')]
-        .find(r => r.name === 'rating_' + String(mo.gameId) && r.checked);
-      const nativeNow = nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : 0;
-      if (nativeNow !== mo.nativeAtClick && s.stars > 0) {
-        storageSet(starsKey(mo.gameId), s.stars);
-        staticRowStars.set(mo.gameId, s.stars);
-        paintStaticRowsFor(mo.gameId, s.stars);
-      } else if (s.stars !== mo.prevStars) {
-        setStateStars(mo.gameId, mo.prevStars); // cancelled or failed: no phantom
-      }
+    if (!modalOptimistic.size) return;
+    if (modalTimer) clearTimeout(modalTimer);
+    modalTimer = setTimeout(() => {
+      modalTimer = null;
+      if (document.querySelector('.modal.show')) return; // another modal: reconcile on its close
+      modalOptimistic.forEach((mo, gid) => {
+        const s = state.get(gid);
+        if (mo.nativeAtClick == null) {
+          // No real game id / no page radio: cannot verify a server save, so
+          // never claim one; only undo our own optimistic display.
+          if (s && Number(s.stars) === mo.clicked) setStateStars(gid, mo.prevStars);
+          return;
+        }
+        const nativeRadio = [...document.querySelectorAll('input.star-radio')]
+          .find(r => r.name === 'rating_' + String(gid) && r.checked && !r.closest('#modal-rating'));
+        const nativeNow = nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : 0;
+        if (nativeNow !== mo.nativeAtClick && s && s.stars > 0) {
+          storageSet(starsKey(gid), s.stars);
+          staticRowStars.set(gid, s.stars);
+          paintStaticRowsFor(gid, s.stars);
+        } else if (s && Number(s.stars) === mo.clicked) {
+          setStateStars(gid, mo.prevStars); // cancelled or failed: no phantom
+        }
+      });
+      modalOptimistic.clear();
     }, 400);
-  });  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
+  });
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
   scan();
 
   // debug hooks for the empirical test phase (isolated world). NOTE: distinct name
