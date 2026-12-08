@@ -1676,406 +1676,74 @@
     });
   }
 
-  /* ---------------- ratings graph (Option A, v1.4.0) ---------------- */
-  // Own-collection distribution panel on /u/<self>/games/...: half-star bins from
-  // the server-rendered cards + an exact-quarter overlay from chrome.storage.local.
-  // The injected panel is its own surface (the zero-new-UI rule applies to widget
-  // surfaces only). Data stays client-side; nothing is written to the server.
-  const GRAPH_HIDDEN_KEY = 'bgd_qs_graph_hidden';
-  let graphEpoch = 0;
-  let graphPending = false;
-  let graphHidden = null; // cached dismissal state for this page
-  const graphCache = new Map(); // pathname -> Map<gameId, serverStars>
+  /* ---------------- native sort refinement (v1.6.0) ---------------- */
+  // The vision: no added UI anywhere. The site's own sort control stays the only
+  // control; when it sorts by user rating we make the LOADED order quarter-aware.
+  // CSS `order` only: the DOM is never reordered, so pagination and the site's
+  // links keep working.
+  const exactStars = new Map(); // gameId -> best-known stars for the loaded page
+  let exactKey = '';
 
-  // v1.5.4: scope (surface + route) is separate from target presence. A transient
-  // missing #user_games must not tear down a current panel; only leaving the
-  // collection scope should.
-  function graphInScope() {
-    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname) &&
-      // wishlist ratings are not a thing: keep both panels off that tab
-      !/^\/u\/[^/]+\/games\/wishlist(\/|$)/.test(location.pathname);
-  }
-  function graphTarget() {
-    return graphInScope() ? document.getElementById('user_games') : null;
+  function collectionScope() {
+    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
   }
 
-  function parseCollection(html) {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-    const ratings = new Map();
-    const seenIds = new Set(); // ALL game ids on the page, rated or not
-    doc.querySelectorAll('.user-rating[game_id]').forEach(card => {
-      const id = card.getAttribute('game_id');
-      if (!id) return;
-      seenIds.add(id);
-      const dr = parseFloat(card.getAttribute('data-rating'));
-      if (!Number.isFinite(dr) || dr <= 0) return; // unrated excluded from BINS only
-      ratings.set(id, dr / 2); // site 0-10 scale -> stars
-    });
-    const frame = doc.getElementById('games_pagination');
-    const nextSrc = frame && frame.getAttribute('src');
-    return { ratings, seenIds, nextSrc };
-  }
-
-  async function scrapeCollections(epoch) {
-    const user = selfUsername();
-    if (!user) return null;
-    const roots = ['played', 'playing', 'backlog']
-      .map(t => `/u/${encodeURIComponent(user)}/games/${t}/`);
-    const all = new Map();
-    const seen = new Set();
-    for (const root of roots) {
-      let url = root;
-      let probing = false; // true while following a generated ?page=N (no advertised next)
-      for (let page = 0; page < 50 && url; page++) {
-        if (epoch !== graphEpoch) return null; // navigation/supersede: abandon
-        let html;
-        try {
-          const res = await fetch(url, { credentials: 'same-origin' });
-          // v1.5.2 (parity audit F1): a failed page must NOT be cached as a
-          // complete graph. v1.5.4 (parity BUG-V153-2): a failed PROBE only means
-          // the collection ended; a failed ADVERTISED page is truncation.
-          if (!res.ok) {
-            if (probing) break;
-            return null;
-          }
-          html = await res.text();
-        } catch (_) {
-          if (probing) break;
-          return null;
-        }
-        if (epoch !== graphEpoch) return null;
-        const { ratings, seenIds, nextSrc } = parseCollection(html);
-        // v1.5.2 (parity audit F1): pagination must stop on "no new IDS AT ALL",
-        // not "no new rated ids" — an unrated-only or duplicate-only page does
-        // not prove the collection ends there.
-        let newIds = 0;
-        seenIds.forEach(id => { if (!seen.has(id)) { seen.add(id); newIds++; } });
-        ratings.forEach((v, k) => { if (!all.has(k)) all.set(k, v); });
-        // v1.5.4 (parity BUG-V153-2): resolve the advertised next against the
-        // CURRENT page (relative src), and decide on the resolved URL, not on
-        // nextSrc merely being truthy.
-        // v1.5.5 (race sign-off #1): resolve against the URL actually FETCHED
-        // (the collection root), not the subpage the viewer happens to be on.
-        let next = null;
-        if (nextSrc) {
-          try {
-            const u = new URL(nextSrc, new URL(url, location.href));
-            if (u.origin === location.origin) next = u.pathname + u.search;
-          } catch (_) { /* advertised but unusable -> truncation below */ }
-        }
-        if (!next) {
-          // v1.5.5 (race sign-off #2): an advertised next we cannot follow means
-          // the collection MAY continue: treat as truncation, never as complete.
-          if (nextSrc) return null;
-          if (seenIds.size === 0) break; // empty page: collection ended
-          if (!newIds) break; // duplicate-only, nothing advertised: stop
-        }
-        url = next || (root + '?page=' + (page + 2));
-        probing = !next; // a generated probe's failure just ends this root
-        // v1.5.3 (parity BUG-2): reaching the cap with more to read is truncation,
-        // not completion — abandon so a partial graph is never cached as complete.
-        if (page === 49 && url) return null;
-      }
-    }
-    return all;
-  }
-
-  function buildGraphPanel(target, serverStars, epoch) {
-    const ids = [...serverStars.keys()];
-    try {
-      chrome.storage.local.get(ids.map(starsKey), items => {
-        if (epoch === graphEpoch) graphPending = false; // this render settles the guard
-        // v1.5.1 (audit Findings 3/4): this callback can run after a Turbo swap.
-        // Only the current epoch may render, and only onto a still-connected target.
-        if (epoch !== graphEpoch || !target.isConnected) return;
-        if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
-        const bins = [];
-        for (let i = 0; i < 10; i++) bins.push({ total: 0, exact: 0, exactValues: new Map() });
-        serverStars.forEach((sv, gid) => {
-          // exact local value wins for binning; server truth is the fallback and the
-          // floor for games rated before the extension existed.
-          const lv = validStoredStars(items ? items[starsKey(gid)] : null);
-          const best = lv != null ? lv : sv;
-          const idx = Math.min(9, Math.max(0, Math.floor(best * 2)));
-          const b = bins[idx];
-          b.total++;
-          if (lv != null) {
-            b.exact++;
-            b.exactValues.set(lv, (b.exactValues.get(lv) || 0) + 1);
-          }
-        });
-        renderGraphPanel(target, bins, ids.length);
-      });
-    } catch (err) {
-      graphPending = false;
-      console.error(LOG, 'graph overlay read failed:', err);
-    }
-  }
-
-  function renderGraphPanel(target, bins, gameCount) {
-    const existing = document.querySelector('[data-qs-graph]');
-    if (existing) existing.remove(); // Turbo re-render: never duplicate
-    const maxTotal = Math.max(1, ...bins.map(b => b.total));
-    const panel = document.createElement('div');
-    panel.className = 'qs-graph';
-    panel.dataset.qsGraph = '1';
-    const head = document.createElement('div');
-    head.className = 'qs-graph-head';
-    const title = document.createElement('span');
-    title.className = 'qs-graph-title';
-    title.textContent = 'Your ratings' + (gameCount ? ' \u00b7 ' + gameCount + (gameCount === 1 ? ' game' : ' games') : '');
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'qs-graph-close';
-    close.setAttribute('aria-label', 'Hide ratings graph');
-    close.textContent = '\u00d7';
-    close.addEventListener('click', () => {
-      // v1.5.2 (parity audit F6): use the checked helper; a sync storage failure
-      // must not prevent the in-page dismissal.
-      try { storageSet(GRAPH_HIDDEN_KEY, true); } catch (_) {}
-      graphHidden = true;
-      panel.remove();
-    });
-    head.append(title, close);
-    panel.appendChild(head);
-    const bars = document.createElement('div');
-    bars.className = 'qs-graph-bars';
-    bins.forEach((b, i) => {
-      if (!b.total) return;
-      const lo = (i / 2).toFixed(1), hi = ((i + 1) / 2).toFixed(1);
-      const row = document.createElement('div');
-      row.className = 'qs-graph-row';
-      row.title = lo + '\u2013' + hi + '\u2605: ' + b.total + (b.total === 1 ? ' game' : ' games') +
-        (b.exact ? ' \u2014 ' + b.exact + ' with exact local precision (' +
-          [...b.exactValues.entries()].map(([v, n]) => v + '\u2605 \u00d7' + n).join(', ') + ')' : '');
-      const lab = document.createElement('span');
-      lab.className = 'qs-graph-label';
-      lab.textContent = lo;
-      const track = document.createElement('div');
-      track.className = 'qs-graph-track';
-      const total = document.createElement('div');
-      total.className = 'qs-graph-total';
-      total.style.width = (b.total / maxTotal * 100) + '%';
-      const exact = document.createElement('div');
-      exact.className = 'qs-graph-exact';
-      // v1.5.2 (parity audit F2): the exact segment is a SIBLING of the total bar
-      // on the same track, so it must share the track's denominator (maxTotal) —
-      // b.exact/b.total overstated it whenever this bin wasn't the max.
-      exact.style.width = (b.exact / maxTotal * 100) + '%';
-      track.append(total, exact);
-      const cnt = document.createElement('span');
-      cnt.className = 'qs-graph-count';
-      cnt.textContent = String(b.total);
-      row.append(lab, track, cnt);
-      bars.appendChild(row);
-    });
-    if (!bars.children.length) {
-      const empty = document.createElement('div');
-      empty.className = 'qs-graph-empty';
-      empty.textContent = 'No rated games found.';
-      bars.appendChild(empty);
-    }
-    panel.appendChild(bars);
-    const legend = document.createElement('div');
-    legend.className = 'qs-graph-legend';
-    legend.textContent = 'Half-star bins from server ratings; the inner segment marks games with exact quarter precision saved locally.';
-    panel.appendChild(legend);
-    if (target.parentElement) {
-      try { target.parentElement.insertBefore(panel, target); }
-      catch (err) { console.error(LOG, 'graph insert failed:', err); panel.remove(); }
-    } else {
-      panel.remove(); // v1.5.5: no parent -> don't keep a detached node
-    }
-  }
-
-  function maybeRenderGraph() {
-    if (!graphInScope()) {
-      // Out of scope: don't leave the collection-only panel behind on retained
-      // DOM. (v1.5.4: this runs even when dismissed, and NOT on a transient
-      // missing target while still in scope.)
-      const stray = document.querySelector('[data-qs-graph]');
-      if (stray) stray.remove();
+  function refineNativeSort() {
+    if (!collectionScope()) return;
+    const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
+    const sortingByRating = /\/by\/user-rating(\/|$)/.test(location.pathname);
+    if (!sortingByRating || !cols.length) {
+      cols.forEach(c => { c.style.order = ''; });
       return;
     }
-    if (graphHidden) return;
-    const target = graphTarget();
-    if (!target) return; // transient absence while in scope: keep the panel
-    const existing = document.querySelector('[data-qs-graph]');
-    if (existing) {
-      // v1.5.4 (race verdict #1): a retained panel from ANOTHER collection
-      // pathname is stale after the Turbo cache reset; rebuild for this one.
-      if (graphPending || graphCache.has(location.pathname)) return;
-      existing.remove();
+    // Direction: the button shows the CURRENT direction in data-tippy-content and
+    // links to the OPPOSITE one in its href.
+    const btn = document.getElementById('sort-direction-btn');
+    let asc = false;
+    if (btn) {
+      const tip = (btn.getAttribute('data-tippy-content') || '').toLowerCase();
+      const href = (btn.getAttribute('href') || '').toLowerCase();
+      if (tip.includes('asc')) asc = true;
+      else if (tip.includes('desc')) asc = false;
+      else if (href.includes('user-rating:asc')) asc = false; // toggles to asc => now desc
+      else if (href.includes('user-rating:desc')) asc = true;
     }
-    if (graphPending) return; // scrape or panel render in flight
-    const epoch = graphEpoch;
-    graphPending = true;
-    // v1.5.1 (audit Findings 1/2): every completion is epoch-scoped, and a
-    // synchronous storage exception must not leave graphPending stuck forever.
-    try {
-      if (graphCache.has(location.pathname)) {
-        // buildGraphPanel clears graphPending in its own guarded callback, so a
-        // second scan cannot start a duplicate render (Finding 4).
-        buildGraphPanel(target, graphCache.get(location.pathname), epoch);
-        return;
-      }
-      chrome.storage.local.get([GRAPH_HIDDEN_KEY], items => {
-        if (epoch !== graphEpoch) return; // a newer navigation owns the flags
-        if (chrome.runtime && chrome.runtime.lastError) { graphPending = false; return; }
-        if (items && items[GRAPH_HIDDEN_KEY]) { graphHidden = true; graphPending = false; return; }
-        scrapeCollections(epoch).then(data => {
-          if (epoch !== graphEpoch) return; // stale completion: newer scrape owns pending
-          if (!data) { graphPending = false; return; }
-          graphCache.set(location.pathname, data);
-          const t = graphTarget();
-          if (!t) { graphPending = false; return; }
-          buildGraphPanel(t, data, epoch); // clears graphPending in its callback
-        }).catch(err => {
-          if (epoch === graphEpoch) graphPending = false;
-          console.error(LOG, 'graph build failed:', err);
-        });
+    // Sorted views render bare static rows inside the columns (no .user-rating).
+    const gidOfCol = col => {
+      const card = col.querySelector('.user-rating[game_id]');
+      if (card) return card.getAttribute('game_id');
+      const row = col.querySelector('.star-ratings-static');
+      return row ? rowGameId(row) : null;
+    };
+    const ids = cols.map(gidOfCol).filter(Boolean);
+    const key = cols.map(c => {
+      const gid = gidOfCol(c);
+      const rated = c.querySelector('[data-rating]');
+      return gid + ':' + (rated ? rated.getAttribute('data-rating') : '');
+    }).join(',');
+    const apply = () => {
+      const ranked = cols.map(col => {
+        const gid = gidOfCol(col);
+        const v = gid != null ? exactStars.get(gid) : null;
+        return { col, v: v == null ? -1 : v };
+      }).sort((a, b) => asc ? a.v - b.v : b.v - a.v);
+      ranked.forEach((x, i) => { x.col.style.order = String(i); });
+    };
+    if (key === exactKey) { apply(); return; }
+    chrome.storage.local.get(ids.map(starsKey), items => {
+      if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
+      exactKey = key;
+      exactStars.clear();
+      cols.forEach(col => {
+        const gid = gidOfCol(col);
+        if (gid == null) return;
+        const lv = validStoredStars(items ? items[starsKey(gid)] : null);
+        const rated = col.querySelector('[data-rating]');
+        const sv = rated ? (parseFloat(rated.getAttribute('data-rating')) || 0) / 2 : 0;
+        exactStars.set(gid, lv != null ? lv : (sv > 0 ? sv : null));
       });
-    } catch (err) {
-      graphPending = false;
-      console.error(LOG, 'graph scheduling failed:', err);
-    }
-  }
-
-  /* ---------------- rating filter (Option B, v1.5.0) ---------------- */
-  // Page-local filter over the LOADED collection cards. Complements the site's
-  // native rating slider: we only hide/show columns, never touch URLs, order or
-  // server pagination. Exact-quarter matching uses the local overlay when
-  // present, else the server-floored value.
-  let filterMin = null; // lower bound in stars; null = all
-  let filterIdsKey = ''; // DOM snapshot the card ratings were resolved for
-  let filterReqSeq = 0; // monotonic request id (v1.5.2 F3: same-key reads can race)
-  const cardStars = new Map(); // gameId -> best-known stars
-  // v1.5.1 (audit Finding 5b): a local rating change must invalidate the resolved
-  // filter data, or the same-id view keeps filtering with old values.
-  if (chrome.storage && chrome.storage.onChanged) {
-    chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local') return;
-      if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) filterIdsKey = '';
+      apply();
     });
-  }
-
-  function filterInScope() {
-    return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname) &&
-      !/^\/u\/[^/]+\/games\/wishlist(\/|$)/.test(location.pathname);
-  }
-  function filterTarget() {
-    return filterInScope() ? document.getElementById('user_games') : null;
-  }
-
-  const FILTER_BINS = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5, 0];
-
-  function ensureFilterControl(target) {
-    const existing = document.querySelector('[data-qs-filter]');
-    if (existing) {
-      // v1.5.2 (parity audit F4): filterMin can be reset externally (Turbo); keep
-      // the retained control in sync instead of only syncing at creation.
-      const es = existing.querySelector('select');
-      if (es) es.value = filterMin == null ? '' : String(filterMin);
-      return;
-    }
-    const row = document.createElement('div');
-    row.className = 'qs-filter';
-    row.dataset.qsFilter = '1';
-    const label = document.createElement('label');
-    label.className = 'qs-filter-label';
-    label.textContent = 'Rating: ';
-    const sel = document.createElement('select');
-    sel.className = 'qs-filter-select';
-    const all = document.createElement('option');
-    all.value = '';
-    all.textContent = 'All';
-    sel.appendChild(all);
-    FILTER_BINS.forEach(lo => {
-      const o = document.createElement('option');
-      o.value = String(lo);
-      o.textContent = lo === 0 ? '< 0.5\u2605' : lo === 5 ? '5\u2605' : lo + '\u2013' + (lo + 0.5) + '\u2605';
-      sel.appendChild(o);
-    });
-    sel.value = filterMin == null ? '' : String(filterMin);
-    sel.addEventListener('change', () => {
-      filterMin = sel.value === '' ? null : Number(sel.value);
-      applyFilter();
-    });
-    label.appendChild(sel);
-    row.appendChild(label);
-    const note = document.createElement('span');
-    note.className = 'qs-filter-note';
-    note.textContent = 'loaded pages only';
-    row.appendChild(note);
-    if (target.parentElement) {
-      // v1.5.4 (race verdict #3): same containment as the graph insert.
-      try { target.parentElement.insertBefore(row, target); }
-      catch (err) { console.error(LOG, 'filter insert failed:', err); row.remove(); }
-    } else {
-      row.remove(); // v1.5.5: no parent -> don't keep a detached node
-    }
-  }
-
-  function applyFilter() {
-    document.querySelectorAll('#user_games .user-rating[game_id]').forEach(card => {
-      const gid = card.getAttribute('game_id');
-      const stars = cardStars.get(gid);
-      let hide = false;
-      if (filterMin != null) {
-        if (stars == null) hide = true; // unrated: never in a rating range
-        else if (filterMin === 5) hide = stars < 5;
-        else hide = !(stars >= filterMin && stars < filterMin + 0.5);
-      }
-      (card.closest('.col-cus-user-games') || card).classList.toggle('qs-filter-hidden', hide);
-    });
-  }
-
-  function refreshFilterData() {
-    const cards = [...document.querySelectorAll('#user_games .user-rating[game_id]')];
-    const ids = cards.map(c => c.getAttribute('game_id'));
-    // v1.5.1 (audit Finding 5): the snapshot includes the rendered server value,
-    // so a Turbo swap that keeps the same ids but changes ratings is re-resolved.
-    const key = cards.map(c => c.getAttribute('game_id') + ':' + (c.getAttribute('data-rating') || '')).join(',');
-    // v1.5.3 (parity BUG-3): also invalidate any older in-flight read. A rendered
-    // key can revert A->B->A; without this bump, B's read would still pass the
-    // monotonic guard and overwrite A's correct data.
-    if (key === filterIdsKey) { filterReqSeq++; applyFilter(); return; }
-    // v1.5.2 (parity audit F3): a KEY check cannot order two reads of the SAME
-    // snapshot; a monotonic id can. Only the newest issued read may apply.
-    const req = ++filterReqSeq;
-    const serverStars = new Map(cards.map(c => [c.getAttribute('game_id'), (parseFloat(c.getAttribute('data-rating')) || 0) / 2]));
-    try {
-      chrome.storage.local.get(ids.map(starsKey), items => {
-        if (req !== filterReqSeq) return; // a newer read was issued (or a Turbo reset)
-        if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
-        filterIdsKey = key;
-        cardStars.clear();
-        ids.forEach(id => {
-          const lv = validStoredStars(items ? items[starsKey(id)] : null);
-          const sv = serverStars.get(id) || 0;
-          cardStars.set(id, lv != null ? lv : (sv > 0 ? sv : null));
-        });
-        applyFilter();
-      });
-    } catch (err) {
-      // v1.5.2 (parity audit F8): a synchronous storage throw must not abort scan().
-      console.error(LOG, 'filter storage read failed:', err);
-    }
-  }
-
-  function maybeRenderFilter() {
-    if (!filterInScope()) {
-      // Leaving the filtered surface: restore hidden cards and drop the control
-      // on retained DOM. (v1.5.4: not on a transient missing target in scope.)
-      document.querySelectorAll('.qs-filter-hidden').forEach(el => el.classList.remove('qs-filter-hidden'));
-      const stray = document.querySelector('[data-qs-filter]');
-      if (stray) stray.remove();
-      return;
-    }
-    const target = filterTarget();
-    if (!target) return;
-    ensureFilterControl(target);
-    refreshFilterData();
   }
 
   let scanQueued = false;
@@ -2098,8 +1766,7 @@
       fixStaticRows();
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
-      maybeRenderGraph(); // Option A: owner-only ratings distribution panel
-      maybeRenderFilter(); // Option B: page-local rating filter
+      refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
       // are monotonic so remembering them costs a tiny entry per call and is the
@@ -2241,17 +1908,6 @@
     // so in-flight storage reads/renders from the old page are dropped.
     selfUsernameCache = undefined;
     interactionEpoch++;
-    // Option A/B: cancel in-flight collection scrapes, drop the per-page cache,
-    // reset the dismissal memo (storage stays the source of truth) and the
-    // resolved filter data (v1.5.1 audit Findings 5c/7).
-    graphEpoch++;
-    graphPending = false;
-    graphCache.clear();
-    graphHidden = null;
-    filterIdsKey = '';
-    filterReqSeq++; // invalidate any outstanding filter read (v1.5.2 F3)
-    cardStars.clear();
-    filterMin = null;
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
