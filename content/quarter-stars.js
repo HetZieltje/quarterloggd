@@ -2357,6 +2357,23 @@
     });
   }
 
+  // v1.10.6: the active-filter chip ("Rating: 3.5 x") is the site's own element.
+  // When a quarter intent is active for this page, show the exact quarter in the
+  // SAME format; the x icon and the link are untouched.
+  function refineActiveFilterChip() {
+    const tags = document.getElementById('filter-tags');
+    if (!tags) return;
+    const a = tags.querySelector('a');
+    if (!a) return;
+    const node = [...a.childNodes].find(n => n.nodeType === 3 && /Rating:/.test(n.nodeValue || ''));
+    if (!node) return;
+    const m = /(?:^|[;/])rating:(\d+)/.exec(location.pathname);
+    const N = m ? parseInt(m[1], 10) : null;
+    if (N == null || !filterIntended || filterIntended.N !== N) return;
+    const text = 'Rating: ' + filterIntended.value + ' ';
+    if (node.nodeValue !== text) node.nodeValue = text;
+  }
+
   let scanQueued = false;
   function scan() {
     if (scanQueued) return;
@@ -2402,6 +2419,7 @@
       refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
       wireNativeRatingFilter(); // v1.10.0: the native rating picker remembers the exact quarter
       refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
+      refineActiveFilterChip(); // v1.10.6: the active-filter chip shows the exact quarter
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
       // are monotonic so remembering them costs a tiny entry per call and is the
