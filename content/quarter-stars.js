@@ -2021,7 +2021,7 @@
       delete c.dataset.qsRatingHidden;
       delete c.dataset.qsPrevDisplay;
     });
-    const m = collectionScope() ? /\/rating:(\d+)(?::[a-z]+)?(\/|$)/.exec(location.pathname) : null;
+    const m = collectionScope() ? /(?:^|[;/])rating:(\d+)(?::[a-z]+)?(?:[;/]|$)/.exec(location.pathname) : null;
     if (!m) { restore(); filterIntended = null; return; }
     // Still on a rating page but the grid is momentarily empty (Turbo morph /
     // pagination): keep the resolved intent (v1.10.2).
