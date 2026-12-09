@@ -43,6 +43,7 @@
         var poll = null;
         var timeout = null;
         var respAttr = "data-qs-resp-" + reqId;
+        var reqAttr = "data-qs-req-" + reqId;
         function finish(value) {
           if (done) return;
           done = true;
@@ -52,6 +53,8 @@
           // attribute back onto <html> after finish() removed it.
           if (timeout) clearTimeout(timeout);
           try { window.postMessage({ __bgdQSReq: true, reqId: reqId, op: "cancel" }, "*"); } catch (_) {}
+          // v1.11.6: request channel cleanup (DOM attribute variant).
+          try { document.documentElement.removeAttribute(reqAttr); } catch (_) {}
           window.removeEventListener("message", onMsg);
           // v1.3.13: clean up our own response attribute so the document does not
           // accumulate one per call over a long session.
@@ -81,7 +84,11 @@
         // Never let a caller hang: give up after 8s.
         timeout = setTimeout(function () { finish("bridge-timeout"); }, 8000);
         window.addEventListener("message", onMsg);
-        window.postMessage(Object.assign({ __bgdQSReq: true, reqId: reqId, op: op }, payload || {}), "*");
+        // v1.11.6: DOM request channel (attributes cross worlds even where
+        // postMessage does not). The content script removes the attribute.
+        var reqPayload = Object.assign({ __bgdQSReq: true, reqId: reqId, op: op }, payload || {});
+        try { document.documentElement.setAttribute(reqAttr, JSON.stringify(reqPayload)); } catch (_) {}
+        window.postMessage(reqPayload, "*");
       });
     }
   function field(gameId) {

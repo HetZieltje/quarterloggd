@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Backloggd Quarter Stars",
-  "version": "1.11.3",
+  "version": "1.11.6",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
-  "permissions": ["storage"],
+  "permissions": [
+    "storage"
+  ],
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -11,15 +13,25 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://backloggd.com/*"],
-      "js": ["content/bridge-main.js"],
+      "matches": [
+        "https://backloggd.com/*"
+      ],
+      "js": [
+        "content/bridge-main.js"
+      ],
       "run_at": "document_idle",
       "world": "MAIN"
     },
     {
-      "matches": ["https://backloggd.com/*"],
-      "js": ["content/quarter-stars.js"],
-      "css": ["content/quarter-stars.css"],
+      "matches": [
+        "https://backloggd.com/*"
+      ],
+      "js": [
+        "content/quarter-stars.js"
+      ],
+      "css": [
+        "content/quarter-stars.css"
+      ],
       "run_at": "document_idle"
     }
   ]

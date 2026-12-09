@@ -2758,17 +2758,18 @@
     try { document.documentElement.setAttribute('data-qs-resp-' + reqId, payload); } catch (_) {}
   }
 
-  window.addEventListener('message', e => {
-    const d = e.data;
+  // v1.11.6: the REQUEST travels over the same DOM attribute channel as the
+  // response. Chrome 158 no longer delivers MAIN->ISOLATED postMessage in this
+  // harness, and attributes are shared across worlds by definition. Deduped by
+  // reqId in case both channels deliver.
+  const handledBridgeReq = new Set();
+  function handleBridgeRequest(d) {
     if (!d || d.__bgdQSReq !== true) return;
-    // v1.11.3 (deep audit M1): only our own window can drive this listener -
-    // no other frame/opener may reach extension-privileged operations.
-    if (e.source !== window || e.origin !== location.origin) return;
-    // reqId must be a plain non-negative integer id.
-    if (!/^\\d+$/.test(String(d.reqId))) return;
-    // No e.source check: cross-world source identity is unreliable. Gating on
-    // the __bgdQSReq flag + op whitelist adds no attack surface (a page script
-    // could already issue these same requests via fetch with the in-DOM CSRF).
+    const rid = String(d.reqId);
+    if (!/^\d+$/.test(rid)) return;
+    if (handledBridgeReq.has(rid)) return;
+    handledBridgeReq.add(rid);
+    if (handledBridgeReq.size > 1000) handledBridgeReq.clear(); // bounded
     const { op, gameId } = d;
     if (op === 'submit') {
       bridgeRespond(d.reqId, op, 'accepted');
@@ -2833,7 +2834,27 @@
       } catch (err) { result = 'error: ' + (err && err.message); }
       bridgeRespond(d.reqId, op, result);
     }
+  }
+
+  // Channel 1 (historical): cross-world postMessage, origin-checked. May not be
+  // delivered on newer Chromium, so it is no longer the only request channel.
+  window.addEventListener('message', e => {
+    if (e.origin !== location.origin) return;
+    handleBridgeRequest(e.data);
   });
+  // Channel 2 (v1.11.6): request stamped on <html> by the MAIN-world bridge,
+  // consumed here by a MutationObserver (attributes cross worlds by definition).
+  const bridgeReqMo = new MutationObserver(records => {
+    records.forEach(rec => {
+      const name = rec.attributeName;
+      if (rec.type !== 'attributes' || !name || !name.startsWith('data-qs-req-')) return;
+      const raw = document.documentElement.getAttribute(name);
+      if (raw == null) return;
+      document.documentElement.removeAttribute(name);
+      try { handleBridgeRequest(JSON.parse(raw)); } catch (err) { console.error(LOG, 'bad bridge request:', err); }
+    });
+  });
+  bridgeReqMo.observe(document.documentElement, { attributes: true });
 
   console.log(LOG, 'quarter-star content script v' + EXT_VERSION + ' loaded on', location.pathname);
 })();
