@@ -295,6 +295,9 @@
     // that no longer exists (its mouseleave can never fire).
     previews.delete(gameId);
     const widget = document.createElement('div');
+    // v1.11.0: a restored Turbo snapshot brings back the markup but not the
+    // listeners; this live marker lets scan() detect and rebuild dead clones.
+    widget.__qsLive = true;
     // Inherit the native field's layout classes (col-auto mx-auto star-rating-field
     // rating-log ...) so the clone sits in the site's own centered layout instead
     // of hugging the left edge. Site rules targeting >input / >label are inert on
@@ -572,6 +575,11 @@
   async function submitRating(gameId, stars) {
     // seedState tolerates surfaces without an upgraded widget (static listing rows):
     // the submission path must not depend on a clone existing.
+    // v1.11.0 (deep audit m1): the bridge can pass any string; the site id is numeric.
+    if (!/^\d+$/.test(String(gameId))) {
+      console.warn(LOG, 'submitRating: rejecting invalid game id', gameId);
+      return;
+    }
     const s = seedState(gameId, 0);
     // v1.3.27 (surface NEW-2): strict TYPE + quarter invariants. The old
     // Number(stars) coercion let true / '4.5' / ['4.5'] through as valid quarters.
@@ -1139,6 +1147,7 @@
       }
       w.remove(); // orphan from a re-created/moved modal: drop
     }
+    if (kept && !kept.__qsLive) { kept.remove(); kept = null; } // v1.11.0: dead after Turbo restore
     if (kept && !modalField.querySelector('input[data-qs-mirror]')) { kept.remove(); kept = null; }
     if (!kept) {
       // F3 recovery: no clone survived (removed, or never built), or the mirror
@@ -1202,6 +1211,12 @@
       // resurrect a rating that no longer exists anywhere. noZero callers
       // (modal upgrades) can't see the real rating state and never zero.
       if (nativeStars === 0 && !opts.noZero) s.stars = 0;
+      else if (nativeStars > 0 && !opts.noZero && !s.busy) {
+        // v1.11.0: with nothing stored, the server value is the only truth -
+        // cached in-memory state (possibly from another page/account) must not
+        // outrank it.
+        s.stars = nativeStars;
+      }
     } else if (Number.isFinite(stored) && stored > 0) {
       if (nativeStars > 0 && nativeStars < stored) {
         // v1.7.4 (account safety): restore ONLY when the server render is exactly
@@ -1233,13 +1248,25 @@
         // Turbo-cached load — too aggressive).
         s.stars = 0;
         scheduleStaleRevalidation(gameId);
+      } else if (nativeStars > stored) {
+        // v1.11.0: the server genuinely holds a HIGHER rating than storage
+        // (re-rated elsewhere) - adopt it upward on every surface, not just memory.
+        s.stars = nativeStars;
+        staticRowStars.set(gameId, nativeStars);
+        storageSet(starsKey(gameId), nativeStars);
       }
     }
     // F2 follow-through: a HIGHER native reading means the server genuinely holds
     // a newer/higher rating than memory or storage (re-rated on another device
     // while this page was open) — take it. A LOWER native reading is just the
     // floored render of our exact value and must never clobber it (audit F2).
-    if (nativeStars > s.stars) s.stars = nativeStars;
+    if (nativeStars > s.stars) {
+      s.stars = nativeStars;
+      // v1.11.0: the server is authoritative UPWARD too - repaint and persist so
+      // profile rows, tooltips, sort and the histogram do not keep a stale lower value.
+      staticRowStars.set(gameId, nativeStars);
+      storageSet(starsKey(gameId), nativeStars);
+    }
     renderAll(gameId);
   }
 
@@ -2146,53 +2173,6 @@
     setStateStars('__filter__', stars);
   }
 
-  function wireNativeRatingFilter() {
-    [...document.querySelectorAll('.star-rating-field')].forEach(field => {
-      if (!field.querySelector('input[name="filters[rating]"]')) return;
-      // a PROPERTY, not an attribute: Turbo restores attributes but not listeners
-      if (field.__qsFilterWired) return;
-      field.__qsFilterWired = true;
-      field.addEventListener('click', ev => {
-        const rect = field.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const cells = [...field.querySelectorAll('label')]
-          .filter(l => l.getBoundingClientRect().width > 0)
-          .map(l => {
-            const m = /rating_(\d+)/.exec(l.getAttribute('for') || '');
-            return m ? { r: l.getBoundingClientRect(), v: parseInt(m[1], 10) } : null;
-          })
-          .filter(Boolean)
-          .sort((a, b) => a.r.left - b.r.left);
-        if (!cells.length) return;
-        let cell = cells.find(c => ev.clientX >= c.r.left && ev.clientX <= c.r.right);
-        if (!cell) {
-          let best = null;
-          cells.forEach(c => {
-            const d = Math.abs(ev.clientX - (c.r.left + c.r.right) / 2);
-            if (!best || d < best.d) best = { ...c, d };
-          });
-          cell = best;
-        }
-        if (!cell) return;
-        const frac = Math.max(0, Math.min(1, (ev.clientX - cell.r.left) / cell.r.width));
-        const q = Math.max(0, Math.min(3, Math.floor(frac * 4 + 1e-9)));
-        const stars = Math.max(0.5, (cell.v / 2 - 1) + (q + 1) / 4);
-        const wantBin = Math.max(1, Math.min(10, Math.floor(stars * 2)));
-        setFilterIntent(stars, wantBin);
-        // v1.10.0: always submit the ROUNDED-DOWN half-star (the server stores
-        // floors), then narrow the result locally. Correct the picker's own
-        // checked radio if the pointer selected a higher one.
-        setTimeout(() => {
-          const want = document.querySelector('input[name="filters[rating]"][value="' + wantBin + '"]');
-          if (want && !want.checked) {
-            want.checked = true;
-            want.dispatchEvent(new Event('change', { bubbles: true }));
-          }
-        }, 0);
-      });
-    });
-  }
-
   /* ---------------- personal ratings histogram refinement ---------------- */
   // The site's own "Personal Ratings" bars are half-star columns computed from
   // floored server values. The native way is ONE BAR PER RATING, so the quarter
@@ -2382,7 +2362,17 @@
       scanQueued = false;
       // upgrade any new native widgets (Turbo navigation, modal opening, re-renders)
       document.querySelectorAll('.star-rating-field').forEach(f => {
-        if (f.dataset.qsUpgraded || f.dataset.qsFilterUpgraded) return;
+        if (f.classList.contains('qs-field')) return; // our clone, not a native field
+        if (f.dataset.qsUpgraded || f.dataset.qsFilterUpgraded) {
+          const clone = f.nextElementSibling;
+          const dead = clone && clone.classList.contains('qs-field') && !clone.__qsLive;
+          if (!dead) return;
+          // v1.11.0: Turbo restored a snapshot - the markup came back, the
+          // listeners did not. Drop the dead clone and re-upgrade the native.
+          clone.remove();
+          delete f.dataset.qsUpgraded;
+          delete f.dataset.qsFilterUpgraded;
+        }
         if (f.querySelector('input[name="filters[rating]"]')) { upgradeFilterField(f); return; }
         upgradeField(f);
       });
@@ -2417,7 +2407,6 @@
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
       refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
-      wireNativeRatingFilter(); // v1.10.0: the native rating picker remembers the exact quarter
       refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
       refineActiveFilterChip(); // v1.10.6: the active-filter chip shows the exact quarter
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
@@ -2481,12 +2470,15 @@
   // One-time diagnostics: capture structures we can't see from here so the
   // per-surface handlers can be written against real DOM.
   let modalDiag = false;
+  // v1.11.0 (deep audit m11): diagnostics persist page markup into extension storage
+  // and console. Keep them off production Backloggd unless explicitly requested.
+  const diagEnabled = () => !/backloggd\.com$/.test(location.hostname) || /[?&]qsdiag=1/.test(location.search);
   // v1.5.7 (race NO-GO): per-GAME snapshot map (was a single slot that leaked
   // across modal switches). Reconciled on modal close; cleared on Turbo.
-  const modalOptimistic = new Map(); // gameId -> {prevStars, clicked, nativeAtClick}
+  const modalOptimistic = new Map(); // gameId -> {prevStars, clicked}
   let modalTimer = null;
   function diagModal() {
-    if (modalDiag) return;
+    if (!diagEnabled() || modalDiag) return;
     const m = document.getElementById('modal-rating');
     if (!m) return;
     modalDiag = true;
@@ -2498,7 +2490,7 @@
 
   let listingDiag = false;
   function diagListing() {
-    if (listingDiag) return;
+    if (!diagEnabled() || listingDiag) return;
     const cards = document.querySelectorAll('.user-rating');
     if (!cards.length) return;
     listingDiag = true;
@@ -2527,7 +2519,7 @@
   // per-surface handler against real DOM.
   let searchDiag = false;
   function diagSearch() {
-    if (searchDiag) return;
+    if (!diagEnabled() || searchDiag) return;
     const groups = document.querySelectorAll('.star-rating-search');
     if (!groups.length) return;
     searchDiag = true;
