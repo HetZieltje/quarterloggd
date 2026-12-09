@@ -2061,12 +2061,11 @@
         // markup, unrated) stays visible, so a markup change cannot blank the page.
         return { col, hide: v != null && Math.abs(v - intended) > 1e-9 };
       });
-      // v1.10.3 (user): follow NATIVE behaviour when nothing matches - the site
-      // shows an empty collection for an empty filter result, so hide all
-      // rather than falling back to the whole half-star bin.
-      if (decisions.length && decisions.every(d => d.hide)) {
-        console.log(LOG, 'exact filter has no matches on this page; showing empty like the native filter');
-      }
+      // v1.10.3/1.10.4 (user): follow NATIVE behaviour when nothing matches. The
+      // site renders an empty state paragraph in #user-games-container instead of
+      // the grid; reproduce exactly that (same classes/text) and drop it again
+      // when cards are shown.
+      const allHidden = decisions.length > 0 && decisions.every(d => d.hide);
       decisions.forEach(({ col, hide }) => {
         if (hide) {
           if (!col.dataset.qsRatingHidden) col.dataset.qsPrevDisplay = col.style.display || '';
@@ -2078,6 +2077,22 @@
           delete col.dataset.qsPrevDisplay;
         }
       });
+      const container = document.getElementById('user-games-container');
+      const grid = document.getElementById('user_games');
+      const msg = container ? container.querySelector('[data-qs-empty]') : null;
+      if (allHidden && container) {
+        if (grid) grid.style.display = 'none';
+        if (!msg) {
+          const p = document.createElement('p');
+          p.className = 'subtitle-text text-center mt-3';
+          p.setAttribute('data-qs-empty', '1');
+          p.textContent = 'No games found with current filters';
+          container.appendChild(p);
+        }
+      } else {
+        if (msg) msg.remove();
+        if (grid && grid.style.display === 'none') grid.style.display = '';
+      }
     };
     if (key === filterExactKey) { apply(); return; }
     const req = ++filterReqSeq;
