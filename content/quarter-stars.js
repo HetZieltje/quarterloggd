@@ -190,6 +190,9 @@
   function gameIdOf(field) {
     const radio = field.querySelector('input.star-radio');
     if (radio) {
+      // The site's OWN filter controls (filters[rating] etc.) are never rating
+      // widgets: never adopt them, even on a page that also has a game meta id.
+      if (/^filters\[/.test(radio.name || '')) return null;
       const m = /^rating_(\d+)$/.exec(radio.name || '');
       if (m) return m[1];
     }
