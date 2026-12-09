@@ -355,10 +355,20 @@
       clr.addEventListener('click', e => {
         e.preventDefault();
         if (opts.filter) {
-          // replace the hidden native cancel: uncheck the picker, forget the intent
-          document.querySelectorAll('input[name="filters[rating]"]').forEach(r => { r.checked = false; });
+          // replace the hidden native cancel: uncheck the picker (and tell the
+          // site), forget the intent AND the resolved filter state (v1.10.2).
+          document.querySelectorAll('input[name="filters[rating]"]').forEach(r => {
+            if (!r.checked) return;
+            r.checked = false;
+            r.dispatchEvent(new Event('change', { bubbles: true }));
+          });
           clearFilterIntent();
+          filterIntended = null;
+          filterExactKey = '';
+          filterExactStars.clear();
+          filterReqSeq++;
           setStateStars(gameId, 0);
+          scan();
           return;
         }
         // v1.5.2 (parity audit F9): contain any rejection the event caller can't see.
@@ -426,7 +436,8 @@
         // renders a delete control for this log, adopt its id now; otherwise scan()
         // adopts it after the save (see adoptSiteLogId). Without it, a later clear
         // can only reconcile locally and the rating resurrects after reload.
-        adoptSiteLogId(gameId);
+        // v1.10.2: contain any synchronous adoption failure in the click handler.
+        try { adoptSiteLogId(gameId); } catch (err) { console.error(LOG, 'modal adopt failed:', err); }
         // Parity with the site's own #modal-rating input click handler
         // (bundle @558331): clicking a star reveals the journal cancel button
         // and checks the play toggle (= marks the log played/completed). The
@@ -1409,13 +1420,21 @@
     if (!radios.length) return;
     field.dataset.qsFilterUpgraded = '1';
     const checked = radios.find(r => r.checked);
-    const seed = checked ? (parseInt(checked.value, 10) || 0) / 2 : 0;
+    // v1.10.2: if a quarter intent targets this same bin, seed the picker with
+    // the EXACT quarter (it is what the grid is narrowed to) instead of the
+    // half-star the radio carries.
+    const pend = readFilterIntent();
+    const seed = pend && pend.bin === (checked ? parseInt(checked.value, 10) : -1)
+      ? (validStoredStars(pend.value) || (parseInt(checked.value, 10) || 0) / 2)
+      : checked ? (parseInt(checked.value, 10) || 0) / 2 : 0;
     const s = state.get(FILTER_WIDGET_ID);
     if (!s) state.set(FILTER_WIDGET_ID, { stars: seed, logId: null, busy: false, opSeq: 0 });
     else s.stars = seed;
     const m = mirrorMetrics(field);
     field.style.display = 'none';
     const widget = buildWidget(FILTER_WIDGET_ID, m, { nativeClasses: field.className, filter: true });
+    widget.__qsLive = true; // property: Turbo restores attributes, not listeners
+    field.dataset.qsNative = 'filter'; // scan() re-hides it if site JS re-shows it
     if (field.parentNode) field.parentNode.insertBefore(widget, field.nextSibling);
     renderAll(FILTER_WIDGET_ID);
   }
@@ -1986,7 +2005,8 @@
     try {
       const j = JSON.parse(sessionStorage.getItem(FILTER_INTENT_KEY) || 'null');
       if (!j) return null;
-      if (!(Date.now() - (j.at || 0) < 10 * 60 * 1000)) { clearFilterIntent(); return null; } // expired: drop it
+      // expired OR future-dated (clock skew) -> invalid, drop it (v1.10.2)
+      if (!(Date.now() - (j.at || 0) < 10 * 60 * 1000) || (j.at || 0) > Date.now()) { clearFilterIntent(); return null; }
       return j;
     } catch (_) { return null; }
   }
@@ -2002,17 +2022,22 @@
       delete c.dataset.qsPrevDisplay;
     });
     const m = collectionScope() ? /\/rating:(\d+)(?::[a-z]+)?(\/|$)/.exec(location.pathname) : null;
-    if (!m || !cols.length) { restore(); filterIntended = null; return; }
+    if (!m) { restore(); filterIntended = null; return; }
+    // Still on a rating page but the grid is momentarily empty (Turbo morph /
+    // pagination): keep the resolved intent (v1.10.2).
+    if (!cols.length) return;
     const N = parseInt(m[1], 10);
     // Resolve once per N, but a FRESH pending intent always re-resolves (v1.9.3:
     // a later click in the same bin must not be ignored), and leaving the rating
     // page retires the resolved value so a later plain visit is not re-filtered.
     const pending = readFilterIntent();
-    if (!filterIntended || filterIntended.N !== N || pending) {
+    const pendingUsable = !!(pending && validStoredStars(pending.value) != null &&
+      pending.bin === N && !(pending.at > Date.now()));
+    if (!filterIntended || filterIntended.N !== N || pendingUsable) {
       const intent = pending;
       const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
-      const usable = intent && iv != null && intent.bin === N && !(intent.at > Date.now());
+      const usable = !!(intent && iv != null && intent.bin === N && !(intent.at > Date.now()));
       if (usable) value = iv;
       filterIntended = { N, value };
       // v1.9.5: consume only an intent we actually APPLIED. A scan on the old page
@@ -2303,15 +2328,12 @@
             const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
             const href = a.getAttribute('href') || '';
             if (/rating:\d+/.test(href)) {
-              if (!a.dataset.qsOrigHref) a.dataset.qsOrigHref = href;
-              a.setAttribute('href', href.replace(/rating:\d+/, 'rating:' + bin));
-              // v1.9.5: restore only if still rewritten (rapid double clicks must
-              // not restore out of order).
+              const rewritten = href.replace(/rating:\d+/, 'rating:' + bin);
+              a.setAttribute('href', rewritten);
+              // restore only if the href is still exactly what THIS rewrite wrote
+              // (rapid double clicks must not restore out of order)
               setTimeout(() => {
-                if (a.isConnected && a.dataset.qsOrigHref && /rating:\d+/.test(a.getAttribute('href') || '')) {
-                  a.setAttribute('href', a.dataset.qsOrigHref);
-                  delete a.dataset.qsOrigHref;
-                }
+                if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
               }, 0);
             }
             setFilterIntent(v);
@@ -2332,6 +2354,17 @@
         if (f.dataset.qsUpgraded || f.dataset.qsFilterUpgraded) return;
         if (f.querySelector('input[name="filters[rating]"]')) { upgradeFilterField(f); return; }
         upgradeField(f);
+      });
+      // v1.10.2: a restored Turbo snapshot has the attribute but no live widget
+      // listeners - rebuild in that case.
+      document.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').forEach(w => {
+        if (w.__qsLive) return;
+        const f = w.previousElementSibling;
+        if (f && f.querySelector && f.querySelector('input[name="filters[rating]"]')) {
+          delete f.dataset.qsFilterUpgraded;
+          w.remove();
+          upgradeFilterField(f);
+        }
       });
       // drop filter clones whose native picker is gone (re-rendered/removed)
       document.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').forEach(w => {
