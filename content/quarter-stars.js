@@ -1356,12 +1356,13 @@
     if (!isOwnProfileSurface()) return;
     profileCardsFor(gameId).forEach(card => {
       const exact = String(stars * 2); // our value on the site's 0-10 scale
-      // v1.9.4: keep the SERVER-rendered value before the first patch, so later
-      // scans (filter/sort/account gate) never compare local against itself.
-      if (card.getAttribute('data-qs-server-rating') == null) {
-        card.setAttribute('data-qs-server-rating', card.getAttribute('data-rating') || '0');
-      }
-      if (card.getAttribute('data-rating') !== exact) card.setAttribute('data-rating', exact);
+      // v1.9.4/1.9.5: keep the SERVER-rendered value accurate before patching, so
+      // later scans never compare local against itself. A value we did not write
+      // ourselves is the server's (site re-render, clear, new submit).
+      const cur = card.getAttribute('data-rating') || '0';
+      if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
+      if (cur !== exact) card.setAttribute('data-rating', exact);
+      card.dataset.qsLocalWritten = exact;
       const row = card.querySelector('.star-ratings-static');
       if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
     });
@@ -1372,6 +1373,9 @@
   function zeroProfileCardsFor(gameId) {
     if (!isOwnProfileSurface()) return;
     profileCardsFor(gameId).forEach(card => {
+      // v1.9.5: a clear is a server fact too - keep the preserved value honest.
+      card.setAttribute('data-qs-server-rating', '0');
+      card.dataset.qsLocalWritten = '0';
       if (card.getAttribute('data-rating') !== '0') card.setAttribute('data-rating', '0');
       const row = card.querySelector('.star-ratings-static');
       if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, 0);
@@ -1426,11 +1430,12 @@
       const stars = staticRowStars.get(gameId);
       if (stars == null) return; // no stored value: server truth stands
       const exact = String(stars * 2); // our value on the site's 0-10 scale
-      // v1.9.4: preserve the server-rendered value before the first patch.
-      if (card.getAttribute('data-qs-server-rating') == null) {
-        card.setAttribute('data-qs-server-rating', card.getAttribute('data-rating') || '0');
-      }
-      if (card.getAttribute('data-rating') !== exact) card.setAttribute('data-rating', exact);
+      // v1.9.4/1.9.5: keep the SERVER-rendered value accurate before patching. A
+      // value we did not write ourselves is the server's.
+      const cur = card.getAttribute('data-rating') || '0';
+      if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
+      if (cur !== exact) card.setAttribute('data-rating', exact);
+      card.dataset.qsLocalWritten = exact;
       // The site re-renders cards from its own data (Turbo cache / quick-access
       // bar load) and overwrites data-rating back to the floored value — and on
       // some listing surfaces there is no .star-ratings-static row for fixStaticRows
@@ -1811,6 +1816,7 @@
         filterExactStars.clear();
         sortReqSeq++; // v1.9.3: invalidate in-flight reads, not just the caches
         filterReqSeq++;
+        staticRowStars.clear(); // v1.9.5: resolved rows are stale after a rating change
         scan(); // v1.6.2: invalidation alone left the visual order stale
       }
     });
@@ -1962,9 +1968,12 @@
       const intent = pending;
       const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
-      if (intent && iv != null && intent.bin === N && !(intent.at > Date.now())) value = iv;
+      const usable = intent && iv != null && intent.bin === N && !(intent.at > Date.now());
+      if (usable) value = iv;
       filterIntended = { N, value };
-      if (intent) clearFilterIntent();
+      // v1.9.5: consume only an intent we actually APPLIED. A scan on the old page
+      // (still rating:N) must not eat the intent for the navigation in flight.
+      if (usable) clearFilterIntent();
     }
     const intended = filterIntended.value;
     const gidOfCol = col => {
@@ -1975,22 +1984,33 @@
     };
     const ids = cols.map(gidOfCol).filter(Boolean);
     const key = cols.map(c => gidOfCol(c) + ':' + serverStarsOf(c)).join(',');
-    const apply = () => cols.forEach(col => {
-      const gid = gidOfCol(col);
-      const v = gid != null ? filterExactStars.get(gid) : null;
-      // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
-      // markup, unrated) stays visible, so a markup change cannot blank the page.
-      const hide = v != null && Math.abs(v - intended) > 1e-9;
-      if (hide) {
-        if (!col.dataset.qsRatingHidden) col.dataset.qsPrevDisplay = col.style.display || '';
-        col.style.display = 'none';
-        col.dataset.qsRatingHidden = '1';
-      } else if (col.dataset.qsRatingHidden) {
-        col.style.display = col.dataset.qsPrevDisplay || '';
-        delete col.dataset.qsRatingHidden;
-        delete col.dataset.qsPrevDisplay;
+    const apply = () => {
+      const decisions = cols.map(col => {
+        const gid = gidOfCol(col);
+        const v = gid != null ? filterExactStars.get(gid) : null;
+        // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
+        // markup, unrated) stays visible, so a markup change cannot blank the page.
+        return { col, hide: v != null && Math.abs(v - intended) > 1e-9 };
+      });
+      // v1.9.5: an exact request with no matches on the loaded page must not
+      // blank the whole grid (the native footer would still claim games exist).
+      if (decisions.length && decisions.every(d => d.hide)) {
+        console.warn(LOG, 'exact filter would hide every card; keeping the native page');
+        restore();
+        return;
       }
-    });
+      decisions.forEach(({ col, hide }) => {
+        if (hide) {
+          if (!col.dataset.qsRatingHidden) col.dataset.qsPrevDisplay = col.style.display || '';
+          col.style.display = 'none';
+          col.dataset.qsRatingHidden = '1';
+        } else if (col.dataset.qsRatingHidden) {
+          col.style.display = col.dataset.qsPrevDisplay || '';
+          delete col.dataset.qsRatingHidden;
+          delete col.dataset.qsPrevDisplay;
+        }
+      });
+    };
     if (key === filterExactKey) { apply(); return; }
     const req = ++filterReqSeq;
     chrome.storage.local.get(ids.map(starsKey), items => {
@@ -2009,6 +2029,14 @@
         filterExactStars.set(gid, usable != null ? usable : (sv > 0 ? sv : null));
       });
       apply();
+    });
+    // v1.9.5: a column hidden earlier that morphed OUT of #user_games must not
+    // stay hidden forever - restore anything hidden that is not in this grid.
+    document.querySelectorAll('[data-qs-rating-hidden]').forEach(c => {
+      if (cols.includes(c)) return;
+      c.style.display = c.dataset.qsPrevDisplay || '';
+      delete c.dataset.qsRatingHidden;
+      delete c.dataset.qsPrevDisplay;
     });
   }
 
@@ -2161,12 +2189,15 @@
             const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
             const href = a.getAttribute('href') || '';
             if (/rating:\d+/.test(href)) {
+              if (!a.dataset.qsOrigHref) a.dataset.qsOrigHref = href;
               a.setAttribute('href', href.replace(/rating:\d+/, 'rating:' + bin));
-              // v1.9.3: restore after the event has been dispatched (Turbo reads
-              // the href during its own listener), so the rewrite is not cached
-              // into Turbo's snapshot nor followed by a later modified click.
+              // v1.9.5: restore only if still rewritten (rapid double clicks must
+              // not restore out of order).
               setTimeout(() => {
-                if (a.isConnected) a.setAttribute('href', href);
+                if (a.isConnected && a.dataset.qsOrigHref && /rating:\d+/.test(a.getAttribute('href') || '')) {
+                  a.setAttribute('href', a.dataset.qsOrigHref);
+                  delete a.dataset.qsOrigHref;
+                }
               }, 0);
             }
             setFilterIntent(v);
@@ -2354,6 +2385,7 @@
     filterExactKey = '';
     filterExactStars.clear();
     filterReqSeq++;
+    staticRowStars.clear(); // v1.9.5: row cache must not survive a navigation
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
