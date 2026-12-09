@@ -1923,8 +1923,7 @@
     });
   }
 
-  /* ---------------- native rating-page refinement (v1.9.0) ---------------- */
-  // The site's rating filter is server-side and exact on the FLOORED value, and
+  /* ---------------- native rating-page refinement (v1.9.0) ---------------- */  // The site's rating filter is server-side and exact on the FLOORED value, and
   // its range token is ignored by the server (both verified live). Without added
   // UI, the only quarter-capable request is an existing quarter bar click plus
   // local exact values: the click records the intended exact value, and on the
@@ -1938,8 +1937,15 @@
   let filterIntended = null; // resolved exact request for this page load (one-shot intent)
   const filterExactStars = new Map();
 
-  function setFilterIntent(v) {
-    try { sessionStorage.setItem(FILTER_INTENT_KEY, JSON.stringify({ value: v, bin: Math.floor(v * 2), at: Date.now() })); } catch (_) {}
+  function setFilterIntent(v, bin) {
+    try {
+      sessionStorage.setItem(FILTER_INTENT_KEY, JSON.stringify({
+        value: v,
+        // the bin the native control will actually submit (defaults to the floor)
+        bin: bin != null ? bin : Math.floor(v * 2),
+        at: Date.now(),
+      }));
+    } catch (_) {}
   }
   function readFilterIntent() {
     try {
@@ -2040,6 +2046,59 @@
       c.style.display = c.dataset.qsPrevDisplay || '';
       delete c.dataset.qsRatingHidden;
       delete c.dataset.qsPrevDisplay;
+    });
+  }
+
+  // v1.10.0: make the site's OWN rating picker quarter-capable as an INPUT.
+  // The 10 native radios still submit the half-star value the server understands
+  // (so the server page is unchanged), but the pointer position inside the star
+  // row is remembered as the intended exact quarter; the resulting /rating:N/
+  // page then hides non-matching cards locally (refineNativeRatingPage above).
+  // No element is added: only a click listener and a remembered value.
+  function wireNativeRatingFilter() {
+    [...document.querySelectorAll('.star-rating-field')].forEach(field => {
+      if (!field.querySelector('input[name="filters[rating]"]')) return;
+      // a PROPERTY, not an attribute: Turbo restores attributes but not listeners
+      if (field.__qsFilterWired) return;
+      field.__qsFilterWired = true;
+      field.addEventListener('click', ev => {
+        const rect = field.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const cells = [...field.querySelectorAll('label')]
+          .filter(l => l.getBoundingClientRect().width > 0)
+          .map(l => {
+            const m = /rating_(\d+)/.exec(l.getAttribute('for') || '');
+            return m ? { r: l.getBoundingClientRect(), v: parseInt(m[1], 10) } : null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => a.r.left - b.r.left);
+        if (!cells.length) return;
+        let cell = cells.find(c => ev.clientX >= c.r.left && ev.clientX <= c.r.right);
+        if (!cell) {
+          let best = null;
+          cells.forEach(c => {
+            const d = Math.abs(ev.clientX - (c.r.left + c.r.right) / 2);
+            if (!best || d < best.d) best = { ...c, d };
+          });
+          cell = best;
+        }
+        if (!cell) return;
+        const frac = Math.max(0, Math.min(1, (ev.clientX - cell.r.left) / cell.r.width));
+        const q = Math.max(0, Math.min(3, Math.floor(frac * 4 + 1e-9)));
+        const stars = Math.max(0.5, (cell.v / 2 - 1) + (q + 1) / 4);
+        const wantBin = Math.max(1, Math.min(10, Math.floor(stars * 2)));
+        setFilterIntent(stars, wantBin);
+        // v1.10.0: always submit the ROUNDED-DOWN half-star (the server stores
+        // floors), then narrow the result locally. Correct the picker's own
+        // checked radio if the pointer selected a higher one.
+        setTimeout(() => {
+          const want = document.querySelector('input[name="filters[rating]"][value="' + wantBin + '"]');
+          if (want && !want.checked) {
+            want.checked = true;
+            want.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        }, 0);
+      });
     });
   }
 
@@ -2235,6 +2294,7 @@
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
       refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
+      wireNativeRatingFilter(); // v1.10.0: the native rating picker remembers the exact quarter
       refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
