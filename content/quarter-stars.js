@@ -302,6 +302,7 @@
     widget.className = 'qs-field' + (opts.nativeClasses ? ' ' + opts.nativeClasses : '');
     widget.dataset.gameId = gameId;
     if (opts.modal) widget.dataset.qsModal = '1';
+    if (opts.filter) widget.dataset.qsFilterWidget = '1';
     widget.style.setProperty('--qs-font', m.fontFamily);
     widget.style.setProperty('--qs-size', m.fontSize);
     if (m.baseColor) widget.style.setProperty('--qs-base-color', m.baseColor);
@@ -342,7 +343,7 @@
     // modalGameId() falls back to 'modal' when #game-page-meta is absent (log
     // editor opened off a game page) — a × there would clear a synthetic bucket,
     // never the actual game/log. No affordance is better than a wrong one.
-    if (/^\d+$/.test(String(gameId))) {
+    if (opts.filter || /^\d+$/.test(String(gameId))) {
       const clr = document.createElement('button');
       clr.type = 'button';
       clr.className = 'qs-cancel d-none';
@@ -353,6 +354,13 @@
       clr.append(ic);
       clr.addEventListener('click', e => {
         e.preventDefault();
+        if (opts.filter) {
+          // replace the hidden native cancel: uncheck the picker, forget the intent
+          document.querySelectorAll('input[name="filters[rating]"]').forEach(r => { r.checked = false; });
+          clearFilterIntent();
+          setStateStars(gameId, 0);
+          return;
+        }
         // v1.5.2 (parity audit F9): contain any rejection the event caller can't see.
         Promise.resolve(clearRating(gameId)).catch(err => console.error(LOG, 'clear failed:', err));
       });
@@ -380,6 +388,13 @@
       // at the old preview until the next mousemove/mouseleave.
       previews.delete(gameId);
       interactionEpoch++;
+      if (opts.filter) {
+        // The site's own rating picker, made quarter-capable as an INPUT: the
+        // native radio submits the rounded-down half-star, we remember the exact
+        // quarter, and paint it locally.
+        applyFilterQuarter(pos.stars);
+        return;
+      }
       if (opts.modal) {
         // Log-modal path: no immediate POST. The site collects the checked
         // rating_modal radio at log-save time; our hidden mirror radio carries
@@ -1385,6 +1400,26 @@
     });
   }
 
+  // v1.10.1: the site's OWN rating picker in the filter menu, clone-replaced like
+  // every other star input so the user actually SEES quarter options. The native
+  // radios stay in the form (hidden) and are still what the site submits.
+  const FILTER_WIDGET_ID = '__filter__';
+  function upgradeFilterField(field) {
+    const radios = [...field.querySelectorAll('input[name="filters[rating]"]')];
+    if (!radios.length) return;
+    field.dataset.qsFilterUpgraded = '1';
+    const checked = radios.find(r => r.checked);
+    const seed = checked ? (parseInt(checked.value, 10) || 0) / 2 : 0;
+    const s = state.get(FILTER_WIDGET_ID);
+    if (!s) state.set(FILTER_WIDGET_ID, { stars: seed, logId: null, busy: false, opSeq: 0 });
+    else s.stars = seed;
+    const m = mirrorMetrics(field);
+    field.style.display = 'none';
+    const widget = buildWidget(FILTER_WIDGET_ID, m, { nativeClasses: field.className, filter: true });
+    if (field.parentNode) field.parentNode.insertBefore(widget, field.nextSibling);
+    renderAll(FILTER_WIDGET_ID);
+  }
+
   function upgradeField(field) {
     if (field.dataset.qsUpgraded) return;
     const radios = field.querySelectorAll('input.star-radio');
@@ -2055,6 +2090,23 @@
   // row is remembered as the intended exact quarter; the resulting /rating:N/
   // page then hides non-matching cards locally (refineNativeRatingPage above).
   // No element is added: only a click listener and a remembered value.
+  // v1.10.1: the quarter-selection logic of the native picker, shared by the
+  // click handler and the debug hook (the page cancels synthetic clicks, so the
+  // branch must be verifiable without a pointer event).
+  function applyFilterQuarter(stars) {
+    const wantBin = Math.max(1, Math.min(10, Math.floor(stars * 2)));
+    const radio = document.querySelector('input[name="filters[rating]"][value="' + wantBin + '"]');
+    if (radio) {
+      radio.checked = true;
+      radio.dispatchEvent(new Event('change', { bubbles: true }));
+      const grp = radio.closest('.rating-filter') || radio.closest('.star-rating-field');
+      const nativeCancel = grp && grp.parentElement ? grp.parentElement.querySelector('.cancel-rating') : null;
+      if (nativeCancel) nativeCancel.classList.remove('d-none');
+    }
+    setFilterIntent(stars, wantBin);
+    setStateStars('__filter__', stars);
+  }
+
   function wireNativeRatingFilter() {
     [...document.querySelectorAll('.star-rating-field')].forEach(field => {
       if (!field.querySelector('input[name="filters[rating]"]')) return;
@@ -2277,7 +2329,14 @@
       scanQueued = false;
       // upgrade any new native widgets (Turbo navigation, modal opening, re-renders)
       document.querySelectorAll('.star-rating-field').forEach(f => {
-        if (!f.dataset.qsUpgraded) upgradeField(f);
+        if (f.dataset.qsUpgraded || f.dataset.qsFilterUpgraded) return;
+        if (f.querySelector('input[name="filters[rating]"]')) { upgradeFilterField(f); return; }
+        upgradeField(f);
+      });
+      // drop filter clones whose native picker is gone (re-rendered/removed)
+      document.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').forEach(w => {
+        const prev = w.previousElementSibling;
+        if (!prev || !prev.querySelector || !prev.querySelector('input[name="filters[rating]"]')) w.remove();
       });
       // fallback: rating radio groups whose wrapper isn't .star-rating-field
       // (search results, listing cards reuse the same widget partial but the
@@ -2541,6 +2600,9 @@
     validStoredStars, adoptSiteLogId, adoptRenderedLogIds, markLogIdDead, deadLogIds,
     // v1.6.1: sort-refinement internals for live probing.
     exactStars, refineNativeSort,
+    // v1.10.1: the native picker's quarter-selection branch, callable without a
+    // pointer event (the page cancels synthetic clicks).
+    applyFilterQuarter,
   };
 
   /* Debug bridge to the main world: the main-world half lives in
