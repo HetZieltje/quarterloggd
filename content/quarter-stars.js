@@ -2061,12 +2061,11 @@
         // markup, unrated) stays visible, so a markup change cannot blank the page.
         return { col, hide: v != null && Math.abs(v - intended) > 1e-9 };
       });
-      // v1.9.5: an exact request with no matches on the loaded page must not
-      // blank the whole grid (the native footer would still claim games exist).
+      // v1.10.3 (user): follow NATIVE behaviour when nothing matches - the site
+      // shows an empty collection for an empty filter result, so hide all
+      // rather than falling back to the whole half-star bin.
       if (decisions.length && decisions.every(d => d.hide)) {
-        console.warn(LOG, 'exact filter would hide every card; keeping the native page');
-        restore();
-        return;
+        console.log(LOG, 'exact filter has no matches on this page; showing empty like the native filter');
       }
       decisions.forEach(({ col, hide }) => {
         if (hide) {
