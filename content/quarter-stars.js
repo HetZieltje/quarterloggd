@@ -25,6 +25,7 @@
 
   // gameId -> { stars:number, logId:string|null, busy:boolean }
   const state = new Map();
+  const initSeq = new Map(); // v1.11.1: per-game init sequence (last init wins)
   // gameId -> number|null (hover preview in stars, quarter steps, 0.5-5.0)
   const previews = new Map();
   // Bumped on every user interaction (click/submit/clear). Async work that
@@ -83,6 +84,8 @@
   // username when known (document-stable), empty otherwise (test harness keeps
   // the original unscoped keys).
   let accountScope = ''; // cached once the signed-in username is known
+  let scopeAtLastScan = ''; // v1.11.1: detect the empty -> known transition
+  let migrationAttemptedWithAccount = false;
   function accountKey() {
     // v1.7.6: encodeURIComponent is injective over distinct usernames
     // ('ExampleName' -> 'J%C3%BCrgen' vs 'ExampleName'), unlike character replacement,
@@ -1169,13 +1172,17 @@
       nativeStars >= 0 && nativeStars <= 5 && Number.isInteger(nativeStars * 2)
       ? nativeStars : 0;
     const epoch = interactionEpoch;
+    // v1.11.1: per-game init sequence (the same pattern as the other async
+    // readers) - two inits for one game (page widget + modal) must not race.
+    const seq = (initSeq.get(gameId) || 0) + 1;
+    initSeq.set(gameId, seq);
     seedState(gameId, nativeStars);
     const s = state.get(gameId);
     const logRes = await storageGet(logKey(gameId));
     // A user interaction while the storage read was in flight makes this init
     // stale: its whole purpose (restore/zero from storage) would overwrite the
     // fresher in-memory state produced by the click.
-    if (epoch !== interactionEpoch) return;
+    if (epoch !== interactionEpoch || initSeq.get(gameId) !== seq) return;
     // only numeric log ids are usable for the DELETE path; garbage (e.g. a stray
     // "undefined") must never reach /delete-rating/<x>. Race#15: also REPAIR an
     // invalid in-memory id from a valid stored one — the old `!s.logId` gate let
@@ -1188,7 +1195,7 @@
       s.logId = String(logRes.value);
     }
     const starsRes = await storageGet(starsKey(gameId));
-    if (epoch !== interactionEpoch) return;
+    if (epoch !== interactionEpoch || initSeq.get(gameId) !== seq) return;
     // Race#7: a FAILED read is not an absent key. On transient errors preserve
     // memory + logId and skip reconciliation entirely — inferring "no rating"
     // from a failed read is exactly the v1.3.9 over-wipe class of bug.
@@ -1236,7 +1243,9 @@
           // or widget/static/sort surfaces would keep showing the old value.
           s.stars = nativeStars;
           staticRowStars.set(gameId, nativeStars);
-          storageRemove(starsKey(gameId));
+          // v1.11.1: the modal caller's noZero contract forbids storage side
+          // effects from an unverifiable reading (display adoption is fine).
+          if (!opts.noZero) storageRemove(starsKey(gameId));
         }
       } else if (nativeStars === 0 && !opts.noZero) {
         // Server shows NO rating while we hold one: either the log was deleted
@@ -1253,7 +1262,7 @@
         // (re-rated elsewhere) - adopt it upward on every surface, not just memory.
         s.stars = nativeStars;
         staticRowStars.set(gameId, nativeStars);
-        storageSet(starsKey(gameId), nativeStars);
+        if (!opts.noZero) storageSet(starsKey(gameId), nativeStars); // v1.11.1: noZero contract
       }
     }
     // F2 follow-through: a HIGHER native reading means the server genuinely holds
@@ -2360,6 +2369,24 @@
     scanQueued = true;
     requestAnimationFrame(() => {
       scanQueued = false;
+      // v1.11.1: if the account scope only became known AFTER widgets were
+      // reconciled, re-run reconciliation against the scoped keys and retry the
+      // one-time migration.
+      const scopeNow = accountKey();
+      if (scopeNow && scopeAtLastScan !== scopeNow) {
+        scopeAtLastScan = scopeNow;
+        document.querySelectorAll('[data-qs-native]').forEach(f => {
+          const gid = f.dataset.qsNative;
+          if (!/^\d+$/.test(String(gid))) return;
+          const checked = f.querySelector('input.star-radio:checked');
+          const native = checked ? (parseFloat(checked.value) || 0) / 2 : 0;
+          Promise.resolve(initGame(gid, native)).catch(err => console.error(LOG, 're-init after scope resolve failed:', err));
+        });
+        if (!migrationAttemptedWithAccount) {
+          migrationAttemptedWithAccount = true;
+          migrateUnscopedStorage(() => {});
+        }
+      }
       // upgrade any new native widgets (Turbo navigation, modal opening, re-renders)
       document.querySelectorAll('.star-rating-field').forEach(f => {
         if (f.classList.contains('qs-field')) return; // our clone, not a native field
@@ -2553,6 +2580,7 @@
     // so in-flight storage reads/renders from the old page are dropped.
     selfUsernameCache = undefined;
     accountScope = ''; // v1.8.2: a Turbo navigation may land on another account/context
+    scopeAtLastScan = ''; // v1.11.1: re-detect the scope on the next scan
     interactionEpoch++;
     // v1.6.2: sort cache/requests must not cross a navigation either.
     exactKey = '';
