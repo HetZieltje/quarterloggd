@@ -2767,9 +2767,22 @@
     if (!d || d.__bgdQSReq !== true) return;
     const rid = String(d.reqId);
     if (!/^\d+$/.test(rid)) return;
+    // v1.11.7: a cancel is a LATE notice for a reqId we already handled - route
+    // it BEFORE the dedupe, or the Race#10 suppression is never armed on timeout.
+    if (d.op === 'cancel') {
+      cancelledReqIds.set(rid, Date.now());
+      if (cancelledReqIds.size > 1000) {
+        [...cancelledReqIds.entries()].sort((a, b) => a[1] - b[1]).slice(0, cancelledReqIds.size - 1000)
+          .forEach(([oldId]) => cancelledReqIds.delete(oldId));
+      }
+      try { document.documentElement.removeAttribute('data-qs-resp-' + rid); } catch (_) {}
+      return;
+    }
     if (handledBridgeReq.has(rid)) return;
     handledBridgeReq.add(rid);
-    if (handledBridgeReq.size > 1000) handledBridgeReq.clear(); // bounded
+    // v1.11.7: prune the OLDEST instead of clearing (clearing reopened a replay
+    // window for very late duplicates).
+    if (handledBridgeReq.size > 1000) [...handledBridgeReq].slice(0, 500).forEach(x => handledBridgeReq.delete(x));
     const { op, gameId } = d;
     if (op === 'submit') {
       bridgeRespond(d.reqId, op, 'accepted');
@@ -2789,24 +2802,6 @@
         return 'ok';
       })()).then(r => bridgeRespond(d.reqId, op, r))
         .catch(err => bridgeRespond(d.reqId, op, 'error: ' + (err && err.message)));
-    } else if (op === 'cancel') {
-      // Race#10: the caller gave up (timeout) — mark the reqId cancelled so a
-      // LATE response for it is not stamped onto <html> and left to accumulate.
-      // Race v1.3.15 (NEW-3): also remove any attribute already stamped for this
-      // reqId. The caller's finish() removes it too, but a response that lands
-      // between finish()'s removeAttribute and this message's processing could
-      // restamp it after the caller stopped polling; removing here closes that
-      // window. The cancelled-reqId 'cancelled' response is itself suppressed
-      // by bridgeRespond (reqId is already in the set).
-      const cancelId = String(d.reqId);
-      cancelledReqIds.set(cancelId, Date.now());
-      // v1.11.3: bound the map (ids are monotonic; only recent ones can still answer).
-      if (cancelledReqIds.size > 1000) {
-        const oldest = [...cancelledReqIds.entries()].sort((a, b) => a[1] - b[1]).slice(0, cancelledReqIds.size - 1000);
-        oldest.forEach(([oldId]) => cancelledReqIds.delete(oldId));
-      }
-      try { document.documentElement.removeAttribute('data-qs-resp-' + cancelId); } catch (_) {}
-      bridgeRespond(cancelId, op, 'cancelled');
     } else {
       let result = null;
       try {
