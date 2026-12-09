@@ -686,6 +686,10 @@
       // ourselves (native radios are hidden), so replicate both DOM updates —
       // otherwise the row only reflects the rating after a full refresh.
       applySitePostRateUI(gameId, logStatus);
+      // v1.11.3 (deep audit M2): re-assert the committed value - a concurrent
+      // initGame during the POST must not leave the widget showing something the
+      // server just accepted away.
+      s.stars = stars;
       renderAll(gameId);
     } catch (err) {
       console.error(LOG, 'submit failed:', err);
@@ -727,6 +731,11 @@
   }
 
   async function clearRating(gameId) {
+    // v1.11.3: mirror submit's numeric guard (the bridge can pass anything).
+    if (!/^\d+$/.test(String(gameId))) {
+      console.warn(LOG, 'clearRating: rejecting invalid game id', gameId);
+      return;
+    }
     const s = state.get(gameId);
     if (!s || s.busy) return;
     interactionEpoch++;
@@ -1182,7 +1191,13 @@
     // A user interaction while the storage read was in flight makes this init
     // stale: its whole purpose (restore/zero from storage) would overwrite the
     // fresher in-memory state produced by the click.
-    if (epoch !== interactionEpoch || initSeq.get(gameId) !== seq) return;
+    if (initSeq.get(gameId) !== seq) return; // superseded by a newer init
+    if (epoch !== interactionEpoch) {
+      // v1.11.3 (deep audit M3): a click on ANOTHER game bumped the global epoch;
+      // retry once instead of silently dropping this game's restore.
+      if (!opts.__retried) setTimeout(() => initGame(gameId, nativeStars, Object.assign({}, opts, { __retried: true })), 0);
+      return;
+    }
     // only numeric log ids are usable for the DELETE path; garbage (e.g. a stray
     // "undefined") must never reach /delete-rating/<x>. Race#15: also REPAIR an
     // invalid in-memory id from a valid stored one — the old `!s.logId` gate let
@@ -1195,7 +1210,13 @@
       s.logId = String(logRes.value);
     }
     const starsRes = await storageGet(starsKey(gameId));
-    if (epoch !== interactionEpoch || initSeq.get(gameId) !== seq) return;
+    if (initSeq.get(gameId) !== seq) return; // superseded by a newer init
+    if (epoch !== interactionEpoch) {
+      // v1.11.3 (deep audit M3): a click on ANOTHER game bumped the global epoch;
+      // retry once instead of silently dropping this game's restore.
+      if (!opts.__retried) setTimeout(() => initGame(gameId, nativeStars, Object.assign({}, opts, { __retried: true })), 0);
+      return;
+    }
     // Race#7: a FAILED read is not an absent key. On transient errors preserve
     // memory + logId and skip reconciliation entirely — inferring "no rating"
     // from a failed read is exactly the v1.3.9 over-wipe class of bug.
@@ -1247,7 +1268,7 @@
           // effects from an unverifiable reading (display adoption is fine).
           if (!opts.noZero) storageRemove(starsKey(gameId));
         }
-      } else if (nativeStars === 0 && !opts.noZero) {
+      } else if (nativeStars === 0 && !opts.noZero && !s.busy) {
         // Server shows NO rating while we hold one: either the log was deleted
         // outside our clear path (stale storage — user-reported resurrection bug)
         // or the page simply hasn't hydrated this widget yet. Show nothing for now
@@ -1260,21 +1281,23 @@
       } else if (nativeStars > stored) {
         // v1.11.0: the server genuinely holds a HIGHER rating than storage
         // (re-rated elsewhere) - adopt it upward on every surface, not just memory.
-        s.stars = nativeStars;
-        staticRowStars.set(gameId, nativeStars);
-        if (!opts.noZero) storageSet(starsKey(gameId), nativeStars); // v1.11.1: noZero contract
+        if (!s.busy) { // v1.11.3: never clobber an in-flight submit's state
+          s.stars = nativeStars;
+          staticRowStars.set(gameId, nativeStars);
+          if (!opts.noZero) storageSet(starsKey(gameId), nativeStars); // v1.11.1: noZero contract
+        }
       }
     }
     // F2 follow-through: a HIGHER native reading means the server genuinely holds
     // a newer/higher rating than memory or storage (re-rated on another device
     // while this page was open) — take it. A LOWER native reading is just the
     // floored render of our exact value and must never clobber it (audit F2).
-    if (nativeStars > s.stars) {
+    if (nativeStars > s.stars && !s.busy) {
       s.stars = nativeStars;
       // v1.11.0: the server is authoritative UPWARD too - repaint and persist so
       // profile rows, tooltips, sort and the histogram do not keep a stale lower value.
       staticRowStars.set(gameId, nativeStars);
-      storageSet(starsKey(gameId), nativeStars);
+      if (!opts.noZero) storageSet(starsKey(gameId), nativeStars); // v1.11.3: third site
     }
     renderAll(gameId);
   }
@@ -2052,11 +2075,18 @@
     const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
     // v1.9.2: restore DOCUMENT-wide (a retained/morphed node may have left
     // #user_games) and preserve any inline display the site had set.
-    const restore = () => document.querySelectorAll('[data-qs-rating-hidden]').forEach(c => {
-      c.style.display = c.dataset.qsPrevDisplay || '';
-      delete c.dataset.qsRatingHidden;
-      delete c.dataset.qsPrevDisplay;
-    });
+    const restore = () => {
+      document.querySelectorAll('[data-qs-rating-hidden]').forEach(c => {
+        c.style.display = c.dataset.qsPrevDisplay || '';
+        delete c.dataset.qsRatingHidden;
+        delete c.dataset.qsPrevDisplay;
+      });
+      // v1.11.2 (caught by the new suite section): the native empty state must go too.
+      const msg = document.querySelector('[data-qs-empty]');
+      if (msg) msg.remove();
+      const grid = document.getElementById('user_games');
+      if (grid && grid.style.display === 'none') grid.style.display = '';
+    };
     const m = collectionScope() ? /(?:^|[;/])rating:(\d+)(?::[a-z]+)?(?:[;/]|$)/.exec(location.pathname) : null;
     if (!m) { restore(); filterIntended = null; return; }
     // Still on a rating page but the grid is momentarily empty (Turbo morph /
@@ -2429,11 +2459,13 @@
       // [data-rating] with our local value (that made the filter's account gate
       // circular).
       refineNativeRatingPage();
+      // v1.11.3 (deep audit M5): run the sort BEFORE fixStaticRows rewrites the
+      // server's % widths to px (the fallback would otherwise read nothing).
+      refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
       upgradeProfileCards();
       fixStaticRows();
       healRecentRows();
       adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
-      refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
       refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
       refineActiveFilterChip(); // v1.10.6: the active-filter chip shows the exact quarter
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
@@ -2729,6 +2761,11 @@
   window.addEventListener('message', e => {
     const d = e.data;
     if (!d || d.__bgdQSReq !== true) return;
+    // v1.11.3 (deep audit M1): only our own window can drive this listener -
+    // no other frame/opener may reach extension-privileged operations.
+    if (e.source !== window || e.origin !== location.origin) return;
+    // reqId must be a plain non-negative integer id.
+    if (!/^\\d+$/.test(String(d.reqId))) return;
     // No e.source check: cross-world source identity is unreliable. Gating on
     // the __bgdQSReq flag + op whitelist adds no attack surface (a page script
     // could already issue these same requests via fetch with the in-DOM CSRF).
@@ -2762,6 +2799,11 @@
       // by bridgeRespond (reqId is already in the set).
       const cancelId = String(d.reqId);
       cancelledReqIds.set(cancelId, Date.now());
+      // v1.11.3: bound the map (ids are monotonic; only recent ones can still answer).
+      if (cancelledReqIds.size > 1000) {
+        const oldest = [...cancelledReqIds.entries()].sort((a, b) => a[1] - b[1]).slice(0, cancelledReqIds.size - 1000);
+        oldest.forEach(([oldId]) => cancelledReqIds.delete(oldId));
+      }
       try { document.documentElement.removeAttribute('data-qs-resp-' + cancelId); } catch (_) {}
       bridgeRespond(cancelId, op, 'cancelled');
     } else {
@@ -2778,7 +2820,8 @@
         // so tests cannot reset it directly).
         else if (op === 'initGame') {
           const s = state.get(String(gameId));
-          if (s && d.logId !== undefined) s.logId = d.logId;
+          // v1.11.3: the override is a LOG ID - only null or digits.
+          if (s && d.logId !== undefined && (d.logId === null || /^\d+$/.test(String(d.logId)))) s.logId = d.logId;
           // v1.3.27 (surface NEW-2): pass the RAW value. Number(...) coercion here
           // would turn true -> 1 or '4.5' -> 4.5 before initGame's type check ran.
           // v1.7.6: initGame is async; never leave its rejection unhandled.
