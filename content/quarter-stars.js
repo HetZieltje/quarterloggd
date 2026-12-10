@@ -382,6 +382,7 @@
           filterExactKey = '';
           filterExactStars.clear();
           filterReqSeq++;
+          filterClearedKey = location.pathname + location.search; // v1.13.6: explicit clear
           setStateStars(gameId, 0);
           scan();
           return;
@@ -1494,11 +1495,16 @@
     const checked = radios.find(r => r.checked);
     // v1.10.2: if a quarter intent targets this same bin, seed the picker with
     // the EXACT quarter (it is what the grid is narrowed to) instead of the
-    // half-star the radio carries.
+    // half-star the radio carries. v1.13.6: the URL-applied quarter wins too,
+    // or a reload shows the half-star in the picker while the chip says 4.25.
     const pend = readFilterIntent();
-    const seed = pend && pend.bin === (checked ? parseInt(checked.value, 10) : -1)
+    const uq = (() => {
+      try { const raw = new URLSearchParams(location.search).get('qs'); return raw != null ? validStoredStars(Number(raw)) : null; }
+      catch (_) { return null; }
+    })();
+    const seed = uq != null ? uq : (pend && pend.bin === (checked ? parseInt(checked.value, 10) : -1)
       ? (validStoredStars(pend.value) || (parseInt(checked.value, 10) || 0) / 2)
-      : checked ? (parseInt(checked.value, 10) || 0) / 2 : 0;
+      : checked ? (parseInt(checked.value, 10) || 0) / 2 : 0);
     const s = state.get(FILTER_WIDGET_ID);
     if (!s) state.set(FILTER_WIDGET_ID, { stars: seed, logId: null, busy: false, opSeq: 0 });
     else s.stars = seed;
@@ -1752,9 +1758,10 @@
       }
       const raw = sessionStorage.getItem('bgd_qs_self');
       if (!raw) return null;
-      let cached = raw, at = 0;
+      let cached = null, at = 0;
       try { const j = JSON.parse(raw); if (j && typeof j === 'object') { cached = j.name; at = j.at || 0; } } catch (_) {}
-      if (!cached) return null;
+      // v1.13.6: a legacy plain-string entry has no timestamp - treat it as expired.
+      if (!cached) { sessionStorage.removeItem('bgd_qs_self'); return null; }
       if (at && Date.now() - at > 30 * 60 * 1000) { sessionStorage.removeItem('bgd_qs_self'); return null; }
       return cached;
     } catch (_) { return null; }
@@ -2089,6 +2096,7 @@
   let filterExactKey = '';
   let filterReqSeq = 0;
   let filterIntended = null; // resolved exact request for this page load (one-shot intent)
+  let filterClearedKey = ''; // v1.13.6: URL the user explicitly cleared - do not re-default it
   const filterExactStars = new Map();
 
   function setFilterIntent(v, bin) {
@@ -2103,6 +2111,8 @@
   }
   function readFilterIntent() {
     try {
+      // a logged-out page disproves any remembered account state (v1.13.6)
+      if (document.body && document.body.dataset.authenticated === 'false') { clearFilterIntent(); return null; }
       const j = JSON.parse(sessionStorage.getItem(FILTER_INTENT_KEY) || 'null');
       if (!j) return null;
       // expired OR future-dated (clock skew) -> invalid, drop it (v1.10.2)
@@ -2166,6 +2176,15 @@
     // pagination): keep the resolved intent (v1.10.2).
     if (!cols.length) return;
     const N = parseInt(m[1], 10);
+    const here = location.pathname + location.search;
+    // v1.13.6: an explicit clear means "remove the filter", like the native
+    // cancel - it must not be reinterpreted as the half-star default.
+    const pendingNow = readFilterIntent();
+    const urlNow = (() => { try { const raw = new URLSearchParams(location.search).get('qs'); return raw != null ? validStoredStars(Number(raw)) : null; } catch (_) { return null; } })();
+    if (filterClearedKey === here) {
+      if (pendingNow || urlNow != null) filterClearedKey = ''; // the user picked again
+      else { restore(); return; }
+    }
     // Resolve once per N, but a FRESH pending intent always re-resolves (v1.9.3:
     // a later click in the same bin must not be ignored), and leaving the rating
     // page retires the resolved value so a later plain visit is not re-filtered.
@@ -2175,10 +2194,17 @@
       try {
         const raw = new URLSearchParams(location.search).get('qs');
         if (raw == null) return null;
-        const q = validStoredStars(Number(raw)); // strict: rejects '4,25' / '4.25abc'
-        // v1.13.4: a quarter that does not belong to this page's bin is not a
-        // filter we can honour - ignore it instead of hiding every card.
-        return q != null && Math.floor(q * 2) === N ? q : null;
+        // v1.13.6: strict decimal form ('0x4' / '4e0' are not ratings)
+        const q = /^\d+(\.\d+)?$/.test(raw) ? validStoredStars(Number(raw)) : null;
+        const ok = q != null && Math.floor(q * 2) === N;
+        if (!ok) {
+          // a qs we cannot honour must not stay in the address bar
+          const u = new URL(location.href);
+          u.searchParams.delete('qs');
+          history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+          return null;
+        }
+        return q;
       } catch (_) { return null; }
     })();
     const pending = readFilterIntent();
@@ -2192,19 +2218,23 @@
       const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
       const usable = pendingUsable;
-      if (usable) {
+      if (urlQs != null) {
+        // v1.13.6: the URL is authoritative; a stale same-bin intent must not
+        // override it (a fresh picker choice already synced the URL).
+        value = urlQs;
+        clearFilterIntent();
+        setAppliedFilter(location.pathname + location.search, urlQs);
+      } else if (usable) {
         value = iv;
         clearFilterIntent();
-        setAppliedFilter(location.pathname + location.search, iv);
-        // keep the address bar the single source of truth for the exact view
+        // v1.13.6: sync the address bar FIRST, then record the applied value
+        // under the URL the user actually sees.
         try {
           const u = new URL(location.href);
           u.searchParams.set('qs', String(iv));
           history.replaceState(history.state, '', u.pathname + u.search + u.hash);
         } catch (_) {}
-      } else if (urlQs != null) {
-        value = urlQs; // URL wins over the applied record / default
-        setAppliedFilter(location.pathname + location.search, urlQs);
+        setAppliedFilter(location.pathname + location.search, iv);
       } else {
         const applied = readAppliedFilter();
         if (applied != null) value = applied;
@@ -2320,6 +2350,8 @@
             filterExactKey = '';
             filterExactStars.clear();
             filterReqSeq++;
+            filterClearedKey = location.pathname + location.search; // v1.13.6: explicit clear
+            restore(); // v1.13.6: bring the hidden cards back immediately
             try {
               const u = new URL(location.href);
               if (u.searchParams.has('qs')) {
