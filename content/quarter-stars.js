@@ -2203,12 +2203,17 @@
     // cancel - it must not be reinterpreted as the half-star default.
     const pendingNow = readFilterIntent();
     const urlNow = (() => { const p = parseQs(); return p ? p.value : null; })();
-    if (filterClearedKey === here || readClearedFilter() === here) {
-      // v1.13.8: the explicit clear is durable (sessionStorage) so a reload of
-      // the same URL does not re-narrow to the half-star default.
-      if (pendingNow || urlNow != null) { filterClearedKey = ''; clearClearedFilter(); } // the user picked again
-      else {
-        // v1.13.9: leave no stale in-memory filter behind on this early return.
+    // v1.13.11: the durable record is for a RELOAD of the same URL (or back/
+    // forward), never for a fresh navigation to it.
+    const navType = (() => { try { return (performance.getEntriesByType('navigation')[0] || {}).type || 'navigate'; } catch (_) { return 'navigate'; } })();
+    const clearedHere = filterClearedKey === here ||
+      ((navType === 'reload' || navType === 'back_forward') && readClearedFilter() === here);
+    if (clearedHere) {
+      // v1.13.8/1.13.11: only a USABLE same-bin pick (or a URL quarter) lifts it.
+      if ((pendingNow && pendingNow.bin === N && validStoredStars(pendingNow.value) != null && !(pendingNow.at > Date.now())) || urlNow != null) {
+        filterClearedKey = '';
+        clearClearedFilter();
+      } else {
         filterIntended = null;
         filterExactKey = '';
         filterExactStars.clear();
@@ -2611,7 +2616,8 @@
   function refineActiveFilterChip() {
     const tags = document.getElementById('filter-tags');
     if (!tags) return;
-    const a = tags.querySelector('a');
+    // v1.13.11: the rating tag need not be the FIRST active filter.
+    const a = [...tags.querySelectorAll('a')].find(x => [...x.childNodes].some(n => n.nodeType === 3 && /Rating:/.test(n.nodeValue || '')));
     if (!a) return;
     const node = [...a.childNodes].find(n => n.nodeType === 3 && /Rating:/.test(n.nodeValue || ''));
     if (!node) return;
@@ -2867,9 +2873,9 @@
   // quarter intent here too (a later plain visit must not inherit it).
   window.addEventListener('popstate', () => {
     filterIntended = null;
-    // v1.13.9: the durable cleared record covers the reload case only; a real
-    // navigation retires it so later plain visits keep the accepted default.
-    clearClearedFilter();
+    // v1.13.11: do NOT retire the cleared record here - back/forward to the same
+    // URL must keep the cleared view (the navigation-type guard covers fresh
+    // navigations instead).
   });
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => {
