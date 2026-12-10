@@ -2202,7 +2202,11 @@
     // v1.13.6: an explicit clear means "remove the filter", like the native
     // cancel - it must not be reinterpreted as the half-star default.
     const pendingNow = readFilterIntent();
-    const urlNow = (() => { const p = parseQs(); return p ? p.value : null; })();
+    const urlNow = (() => {
+      const p = parseQs();
+      if (!p || p.value == null) return null;
+      return Math.floor(p.value * 2) === N ? p.value : null; // same bin as urlQs (v1.13.12)
+    })();
     // v1.13.11: the durable record is for a RELOAD of the same URL (or back/
     // forward), never for a fresh navigation to it.
     const navType = (() => { try { return (performance.getEntriesByType('navigation')[0] || {}).type || 'navigate'; } catch (_) { return 'navigate'; } })();
@@ -2220,6 +2224,10 @@
         restore();
         return;
       }
+    } else if (readClearedFilter() === here) {
+      // v1.13.12: a FRESH navigation to a URL with a stale cleared record is not
+      // treated as cleared - retire the record so a later reload is not poisoned.
+      clearClearedFilter();
     }
     // Resolve once per N, but a FRESH pending intent always re-resolves (v1.9.3:
     // a later click in the same bin must not be ignored), and leaving the rating
@@ -2873,9 +2881,11 @@
   // quarter intent here too (a later plain visit must not inherit it).
   window.addEventListener('popstate', () => {
     filterIntended = null;
-    // v1.13.11: do NOT retire the cleared record here - back/forward to the same
-    // URL must keep the cleared view (the navigation-type guard covers fresh
-    // navigations instead).
+    // v1.13.12: a Turbo back/forward is same-document, so performance.navigation
+    // keeps the ORIGINAL type; re-arm the in-memory guard from the durable record
+    // when it matches this URL (fresh navigations are retired by the gate).
+    const rec = readClearedFilter();
+    if (rec && rec === location.pathname + location.search) filterClearedKey = rec;
   });
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => {
@@ -2885,7 +2895,10 @@
     // sessionStorage and resolves it on arrival). turbo:load must NOT clear it:
     // it fires after the first scans of the new page.
     filterIntended = null;
-    clearClearedFilter(); // v1.13.9: durable only for the reload case, not across real navigation
+    // v1.13.12: do NOT retire the durable cleared record here. The native-cancel
+    // clear happens in a capture handler and Turbo then fires turbo:click for
+    // the same interaction; clearing here lost the explicit clear on reload.
+    // The navigation-type gate decides whether the record applies.
     resetTurboCaches();
     setTimeout(scan, 0);
   });
