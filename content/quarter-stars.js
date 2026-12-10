@@ -285,8 +285,11 @@
     fields.forEach(w => w.querySelectorAll('.qs-cancel').forEach(c => {
       c.classList.toggle('d-none', !(s && s.stars > 0));
     }));
-    // keep the log modal's hidden mirror radio in sync with committed stars
-    if (s && fields.some(w => w.dataset.qsModal === '1')) {
+    // keep the log modal's hidden mirror radio in sync with committed stars.
+    // v1.13.17: only while the modal still belongs to THIS game - a shared modal
+    // repopulated for another game must not have the old game's rollback written
+    // into its fresh radio group (it would clobber the new prefill).
+    if (s && fields.some(w => w.dataset.qsModal === '1') && String(modalGameId()) === String(gameId)) {
       syncMirrorRadio(gameId, s.stars);
     }
   }
@@ -1105,28 +1108,38 @@
   // v1.13.16: the upgrade mutates the WHOLE native radio group (the carrier's
   // value, the checked radio). Snapshot it first so a teardown restores the
   // site's prefill exactly, not just the carrier.
-  function snapshotModalRadios(field) {
+  // v1.13.17: the snapshot records the game it belongs to - the shared modal can
+  // be repopulated for another game, and the old group must never be written
+  // over the new one.
+  function snapshotModalRadios(field, gameId) {
     if (field.dataset.qsRadioSnapshot != null) return;
-    field.dataset.qsRadioSnapshot = JSON.stringify(
-      [...field.querySelectorAll('input[name="rating_modal"]')]
-        .map(r => ({ id: r.id || '', v: r.value, c: r.checked }))
-    );
+    field.dataset.qsRadioSnapshot = JSON.stringify({
+      g: /^\d+$/.test(String(gameId)) ? String(gameId) : null,
+      radios: [...field.querySelectorAll('input[name="rating_modal"]')]
+        .map(r => ({ id: r.id || '', v: r.value, c: r.checked })),
+    });
   }
 
-  function restoreModalRadios(field) {
+  function restoreModalRadios(field, gameId) {
     const raw = field.dataset.qsRadioSnapshot;
     if (raw == null) return;
+    let rec = null;
+    try { rec = JSON.parse(raw); } catch (_) { rec = null; }
     delete field.dataset.qsRadioSnapshot;
-    let snap;
-    try { snap = JSON.parse(raw); } catch (_) { return; }
-    if (!Array.isArray(snap)) return;
+    const cur = /^\d+$/.test(String(gameId)) ? String(gameId) : null;
+    const owner = rec && rec.g != null ? String(rec.g) : null;
+    // A snapshot captured for ANOTHER game must not overwrite a group the site
+    // has since repopulated for the new game (id-diff rebuild path).
+    if (owner != null && cur != null && owner !== cur) return;
+    const snap = rec && Array.isArray(rec.radios) ? rec.radios : [];
     const radios = [...field.querySelectorAll('input[name="rating_modal"]')];
     const byId = new Map(radios.filter(r => r.id).map(r => [r.id, r]));
-    snap.forEach((rec, i) => {
-      const r = (rec.id && byId.get(rec.id)) || radios[i];
+    snap.forEach((srec, i) => {
+      // an id that no longer exists is not a licence to write onto a stranger
+      const r = srec.id ? byId.get(srec.id) : radios[i];
       if (!r) return;
-      r.value = rec.v;
-      r.checked = !!rec.c;
+      r.value = srec.v;
+      r.checked = !!srec.c;
     });
   }
 
@@ -1159,8 +1172,12 @@
     field.dataset.qsUpgraded = '1';
     field.dataset.qsNative = 'modal'; // scan() re-hides it if site JS re-shows it
     // idempotent: untag any carrier left over from a previous upgrade of this element
-    field.querySelectorAll('input[data-qs-mirror]').forEach(el => { delete el.dataset.qsMirror; });
-    snapshotModalRadios(field);
+    field.querySelectorAll('input[data-qs-mirror]').forEach(el => {
+      delete el.dataset.qsMirror;
+      delete el.dataset.qsMirrorOrigValue;
+      delete el.dataset.qsMirrorOrigChecked;
+    });
+    snapshotModalRadios(field, gameId);
 
     const m = mirrorMetrics(field); // read metrics while natives are still visible
 
@@ -1191,7 +1208,9 @@
   // v1.13.16: the whole radio group is restored from the upgrade-time snapshot -
   // a quarter click had unchecked the site's prefilled radio, so restoring only
   // the carrier could leave the group with nothing checked.
-  function restoreModalFieldNative(field) {
+  // v1.13.17: gameId is the group's CURRENT owner; a snapshot captured for
+  // another game is discarded, never written over a repopulated group.
+  function restoreModalFieldNative(field, gameId) {
     field.style.display = '';
     delete field.dataset.qsUpgraded;
     delete field.dataset.qsNative;
@@ -1203,7 +1222,7 @@
       delete el.dataset.qsMirrorOrigChecked;
       delete el.dataset.qsMirror;
     });
-    restoreModalRadios(field);
+    restoreModalRadios(field, gameId);
   }
 
   // Keep at most one modal clone, directly after the live #modal-rating; drop
@@ -1223,7 +1242,7 @@
     // hidden behind a clone. Creates nothing.
     if (!/^\d+$/.test(gidNow)) {
       clones.forEach(w => w.remove());
-      restoreModalFieldNative(modalField);
+      restoreModalFieldNative(modalField, gidNow);
       return;
     }
     for (const w of clones) {
@@ -1248,13 +1267,16 @@
     if (kept && gidNow !== String(kept.getAttribute('data-game-id') || '')) {
       kept.remove();
       kept = null;
-      restoreModalFieldNative(modalField);
+      restoreModalFieldNative(modalField, gidNow);
     }
     if (!kept) {
       // F3 recovery: no clone survived (removed, or never built), or the mirror
       // radio was stripped. Clear the flag so upgradeModal() does not early-return,
       // then rebuild from scratch.
       delete modalField.dataset.qsUpgraded;
+      // v1.13.17: if a dead clone left our mutation behind, recover the native
+      // group first so the rebuild snapshots the site's state, not our leftovers.
+      restoreModalFieldNative(modalField, gidNow);
       upgradeModal();
     }
   }
