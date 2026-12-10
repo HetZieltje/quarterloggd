@@ -1726,25 +1726,38 @@
     const a = [...document.querySelectorAll('a')].find(x => (x.textContent || '').trim() === 'My Profile');
     const m = a && /^\/u\/([^/?#]+)/.exec(a.getAttribute('href') || '');
     if (m) name = decode(m[1]);
-    // 2) v1.13.2: "Edit Profile" only renders on your OWN profile page.
+    // 2) v1.13.2: "Edit Profile" only renders on your OWN profile page; v1.13.4:
+    // accept it only on the profile ROOT so a global control can never make
+    // another user's page look like ours.
     if (!name) {
       const edit = [...document.querySelectorAll('a, button')]
         .find(x => /^\s*Edit Profile\s*$/i.test(x.textContent || ''));
-      const pm = edit && /^\/u\/([^/?#]+)/.exec(location.pathname);
+      const pm = edit && /^\/u\/([^/?#]+)\/?$/.exec(location.pathname);
       if (pm) name = decode(pm[1]);
     }
     // v1.8.1: never cache a MISS - the nav can hydrate after the first scan, and a
     // cached null would disable every own-surface feature for the whole page.
     if (name) {
       selfUsernameCache = name;
-      try { sessionStorage.setItem('bgd_qs_self', name); } catch (_) {}
-    } else {
-      // v1.13.1: some pages render no identity marker at all. The signed-in
-      // user is the same for the whole tab session, so fall back to the last
-      // confirmed identity (never cached, so a later marker still wins).
-      try { return sessionStorage.getItem('bgd_qs_self'); } catch (_) {}
+      try { sessionStorage.setItem('bgd_qs_self', JSON.stringify({ name, at: Date.now() })); } catch (_) {}
+      return name;
     }
-    return name;
+    // v1.13.1: some pages render no identity marker at all; fall back to the last
+    // confirmed identity for this tab. v1.13.4: a logged-out page disproves it,
+    // and the cache expires, so an account switch cannot inherit the old name.
+    try {
+      if (document.body && document.body.dataset.authenticated === 'false') {
+        sessionStorage.removeItem('bgd_qs_self');
+        return null;
+      }
+      const raw = sessionStorage.getItem('bgd_qs_self');
+      if (!raw) return null;
+      let cached = raw, at = 0;
+      try { const j = JSON.parse(raw); if (j && typeof j === 'object') { cached = j.name; at = j.at || 0; } } catch (_) {}
+      if (!cached) return null;
+      if (at && Date.now() - at > 30 * 60 * 1000) { sessionStorage.removeItem('bgd_qs_self'); return null; }
+      return cached;
+    } catch (_) { return null; }
   }
 
   // Own-profile-surface gate (audit scope note, CONFIRMED live on /u/TestUser/
@@ -2103,7 +2116,13 @@
   // (F5 must not silently swap the quarter view for the half-star default).
   const APPLIED_INTENT_KEY = 'bgd_qs_filter_applied';
   function setAppliedFilter(url, value) {
-    try { sessionStorage.setItem(APPLIED_INTENT_KEY, JSON.stringify({ url, value, at: Date.now() })); } catch (_) {}
+    try {
+      // v1.13.4: only write when the record actually changes - rewriting on
+      // every scan slid its 30-minute window indefinitely.
+      const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
+      if (cur && cur.url === url && cur.value === value) return;
+      sessionStorage.setItem(APPLIED_INTENT_KEY, JSON.stringify({ url, value, at: Date.now() }));
+    } catch (_) {}
   }
   function readAppliedFilter() {
     try {
@@ -2132,7 +2151,17 @@
       if (grid && grid.style.display === 'none') grid.style.display = '';
     };
     const m = collectionScope() ? /(?:^|[;/])rating:(\d+)(?::[a-z]+)?(?:[;/]|$)/.exec(location.pathname) : null;
-    if (!m) { restore(); filterIntended = null; return; }
+    if (!m) {
+      restore();
+      filterIntended = null;
+      // v1.13.5: leaving the rating page (native chip ×, site cancel, back...)
+      // retires the applied record so a later plain visit is not narrowed.
+      try {
+        const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
+        if (cur && /\/rating:/.test(cur.url || '')) clearAppliedFilter();
+      } catch (_) {}
+      return;
+    }
     // Still on a rating page but the grid is momentarily empty (Turbo morph /
     // pagination): keep the resolved intent (v1.10.2).
     if (!cols.length) return;
@@ -2145,35 +2174,40 @@
     const urlQs = (() => {
       try {
         const raw = new URLSearchParams(location.search).get('qs');
-        return raw != null ? validStoredStars(parseFloat(raw)) : null;
+        if (raw == null) return null;
+        const q = validStoredStars(Number(raw)); // strict: rejects '4,25' / '4.25abc'
+        // v1.13.4: a quarter that does not belong to this page's bin is not a
+        // filter we can honour - ignore it instead of hiding every card.
+        return q != null && Math.floor(q * 2) === N ? q : null;
       } catch (_) { return null; }
     })();
     const pending = readFilterIntent();
     const pendingUsable = !!(pending && validStoredStars(pending.value) != null &&
       pending.bin === N && !(pending.at > Date.now()));
-    if (!filterIntended || filterIntended.N !== N || pendingUsable || urlQs != null) {
+    // v1.13.5: a FRESH picker choice outranks a same-bin ?qs (the URL is kept in
+    // sync below); a changed URL (back/forward/edit) always re-resolves.
+    if (!filterIntended || filterIntended.N !== N || pendingUsable ||
+        (urlQs != null && filterIntended.value !== urlQs)) {
       const intent = pending;
       const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
-      if (urlQs != null) {
-        value = urlQs; // URL wins: it is the explicit, shareable, reload-safe request
-        // v1.13.3: the URL supersedes any fallback intent - drain it, or a later
-        // plain visit to the same bin would inherit the stale quarter.
+      const usable = pendingUsable;
+      if (usable) {
+        value = iv;
         clearFilterIntent();
+        setAppliedFilter(location.pathname + location.search, iv);
+        // keep the address bar the single source of truth for the exact view
+        try {
+          const u = new URL(location.href);
+          u.searchParams.set('qs', String(iv));
+          history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+        } catch (_) {}
+      } else if (urlQs != null) {
+        value = urlQs; // URL wins over the applied record / default
         setAppliedFilter(location.pathname + location.search, urlQs);
       } else {
-        const usable = !!(intent && iv != null && intent.bin === N && !(intent.at > Date.now()));
-        if (usable) {
-          value = iv;
-          // v1.9.5: consume only an intent we actually APPLIED. A scan on the old page
-          // (still rating:N) must not eat the intent for the navigation in flight.
-          clearFilterIntent();
-          setAppliedFilter(location.pathname + location.search, iv); // v1.11.8: reload keeps it
-        } else if (!intent) {
-          // no fresh request: a previously APPLIED exact filter for this URL wins
-          const applied = readAppliedFilter();
-          if (applied != null) value = applied;
-        }
+        const applied = readAppliedFilter();
+        if (applied != null) value = applied;
       }
       filterIntended = { N, value };
     }
@@ -2273,10 +2307,41 @@
       radio.dispatchEvent(new Event('change', { bubbles: true }));
       const grp = radio.closest('.rating-filter') || radio.closest('.star-rating-field');
       const nativeCancel = grp && grp.parentElement ? grp.parentElement.querySelector('.cancel-rating') : null;
-      if (nativeCancel) nativeCancel.classList.remove('d-none');
+      if (nativeCancel) {
+        nativeCancel.classList.remove('d-none');
+        // v1.13.5: the site's own cancel clears the filter - retire our exact
+        // state too, or a later plain visit re-applies the stale quarter.
+        if (!nativeCancel.__qsCancelHooked) {
+          nativeCancel.__qsCancelHooked = true;
+          nativeCancel.addEventListener('click', () => {
+            clearFilterIntent();
+            clearAppliedFilter();
+            filterIntended = null;
+            filterExactKey = '';
+            filterExactStars.clear();
+            filterReqSeq++;
+            try {
+              const u = new URL(location.href);
+              if (u.searchParams.has('qs')) {
+                u.searchParams.delete('qs');
+                history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+              }
+            } catch (_) {}
+          }, true); // capture: before the site clears its radios
+        }
+      }
     }
     setFilterIntent(stars, wantBin);
     setStateStars('__filter__', stars);
+    // v1.13.5: keep the address bar in sync immediately, so a same-bin change is
+    // not overridden by the previous ?qs on the next scan.
+    try {
+      const u = new URL(location.href);
+      if (u.searchParams.has('qs')) {
+        u.searchParams.set('qs', String(stars));
+        history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+      }
+    } catch (_) {}
   }
 
   /* ---------------- personal ratings histogram refinement ---------------- */
@@ -2425,6 +2490,9 @@
           // The anchor still navigates to the native /rating:N/ page; we record the
           // intended exact value (synchronously) so that page can refine by it.
           a.addEventListener('click', ev => {
+            // v1.13.4: keyboard activation (detail 0, clientX 0) has no pointer
+            // position - never guess a quarter from it.
+            if (ev.detail === 0) return;
             // v1.9.2: only a plain primary click navigates this tab; modified
             // clicks open elsewhere and must not poison this tab's intent.
             if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
@@ -2442,7 +2510,7 @@
               // quarter in the URL (?qs=), so the view survives reload/share.
               const u = new URL(href.replace(/rating:\d+/, 'rating:' + bin), location.origin);
               u.searchParams.set('qs', String(v));
-              const rewritten = u.pathname + u.search;
+              const rewritten = u.pathname + u.search + u.hash; // v1.13.4: keep the fragment
               a.setAttribute('href', rewritten);
               setTimeout(() => {
                 if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
