@@ -1087,7 +1087,11 @@
   function mirrorCarrier(field) {
     let m = field.querySelector('input[data-qs-mirror]');
     if (!m) {
-      m = field.querySelector('input[name="rating_modal"]');
+      // v1.13.16: tag an UNCHECKED radio when one exists. The checked radio's
+      // value/checked state is the site's prefill evidence; tagging it first
+      // made a prefilled 5.0-star log read as unrated (see upgradeModal).
+      const radios = [...field.querySelectorAll('input[name="rating_modal"]')];
+      m = radios.find(r => !r.checked) || radios[0];
       if (m) {
         // v1.6.5: remember the stock state so a teardown can restore it exactly.
         m.dataset.qsMirrorOrigValue = m.value;
@@ -1096,6 +1100,34 @@
       }
     }
     return m || null;
+  }
+
+  // v1.13.16: the upgrade mutates the WHOLE native radio group (the carrier's
+  // value, the checked radio). Snapshot it first so a teardown restores the
+  // site's prefill exactly, not just the carrier.
+  function snapshotModalRadios(field) {
+    if (field.dataset.qsRadioSnapshot != null) return;
+    field.dataset.qsRadioSnapshot = JSON.stringify(
+      [...field.querySelectorAll('input[name="rating_modal"]')]
+        .map(r => ({ id: r.id || '', v: r.value, c: r.checked }))
+    );
+  }
+
+  function restoreModalRadios(field) {
+    const raw = field.dataset.qsRadioSnapshot;
+    if (raw == null) return;
+    delete field.dataset.qsRadioSnapshot;
+    let snap;
+    try { snap = JSON.parse(raw); } catch (_) { return; }
+    if (!Array.isArray(snap)) return;
+    const radios = [...field.querySelectorAll('input[name="rating_modal"]')];
+    const byId = new Map(radios.filter(r => r.id).map(r => [r.id, r]));
+    snap.forEach((rec, i) => {
+      const r = (rec.id && byId.get(rec.id)) || radios[i];
+      if (!r) return;
+      r.value = rec.v;
+      r.checked = !!rec.c;
+    });
   }
 
   function syncMirrorRadio(gameId, stars) {
@@ -1117,10 +1149,18 @@
     // instead of hiding affordances we cannot restore.
     if (!/^\d+$/.test(String(gameId))) return;
     if (field.dataset.qsUpgraded === '1' && field.querySelector('input[data-qs-mirror]')) return;
+    // v1.13.16: read the site's prefill BEFORE any mutation. When the prefilled
+    // rating is a whole 5.0 stars the first radio (value 10) is checked; the
+    // old order tagged it as carrier first, then found nothing checked among
+    // the untagged radios and treated an existing 5-star log as unrated - a
+    // save could then submit 0 and wipe it.
+    const checkedNative = field.querySelector('input[name="rating_modal"]:checked');
+    const nativeStars = checkedNative ? (parseFloat(checkedNative.value) || 0) / 2 : 0;
     field.dataset.qsUpgraded = '1';
     field.dataset.qsNative = 'modal'; // scan() re-hides it if site JS re-shows it
     // idempotent: untag any carrier left over from a previous upgrade of this element
     field.querySelectorAll('input[data-qs-mirror]').forEach(el => { delete el.dataset.qsMirror; });
+    snapshotModalRadios(field);
 
     const m = mirrorMetrics(field); // read metrics while natives are still visible
 
@@ -1137,8 +1177,6 @@
     if (parent) parent.insertBefore(widget, field.nextSibling);
     else document.body.appendChild(widget);
 
-    const checked = field.querySelector('input[name="rating_modal"]:checked:not([data-qs-mirror])');
-    const nativeStars = checked ? (parseFloat(checked.value) || 0) / 2 : 0;
     // noZero: the modal's visible rating is our carrier radio once upgraded, so a
     // zero native reading here proves nothing and must never wipe live state.
     Promise.resolve(initGame(gameId, nativeStars, { noZero: true }))
@@ -1150,6 +1188,9 @@
   // reopened for a different game (non-game pages) or its id is no longer
   // resolvable: the native field, including the stock carrier value/checked
   // state, must come back before anything rebuilds on top of it.
+  // v1.13.16: the whole radio group is restored from the upgrade-time snapshot -
+  // a quarter click had unchecked the site's prefilled radio, so restoring only
+  // the carrier could leave the group with nothing checked.
   function restoreModalFieldNative(field) {
     field.style.display = '';
     delete field.dataset.qsUpgraded;
@@ -1162,6 +1203,7 @@
       delete el.dataset.qsMirrorOrigChecked;
       delete el.dataset.qsMirror;
     });
+    restoreModalRadios(field);
   }
 
   // Keep at most one modal clone, directly after the live #modal-rating; drop
@@ -3020,7 +3062,8 @@
   // field when it closes so the next opening (possibly a different game) starts
   // clean; shown.bs.modal rebuilds for the new id.
   document.addEventListener('hidden.bs.modal', () => {
-    if (document.querySelector('#game-page-meta[data-game-id]')) return; // game-page lifecycle
+    const meta = document.querySelector('#game-page-meta[data-game-id]');
+    if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) return; // game-page lifecycle
     if (document.querySelector('#journal-game-modal.show')) return; // not fully closed
     const modalField = document.getElementById('modal-rating');
     if (!modalField) return;
