@@ -2207,7 +2207,14 @@
       // v1.13.8: the explicit clear is durable (sessionStorage) so a reload of
       // the same URL does not re-narrow to the half-star default.
       if (pendingNow || urlNow != null) { filterClearedKey = ''; clearClearedFilter(); } // the user picked again
-      else { restore(); return; }
+      else {
+        // v1.13.9: leave no stale in-memory filter behind on this early return.
+        filterIntended = null;
+        filterExactKey = '';
+        filterExactStars.clear();
+        restore();
+        return;
+      }
     }
     // Resolve once per N, but a FRESH pending intent always re-resolves (v1.9.3:
     // a later click in the same bin must not be ignored), and leaving the rating
@@ -2858,7 +2865,12 @@
   }
   // v1.9.4: back/forward navigation emits no turbo:click, so retire the resolved
   // quarter intent here too (a later plain visit must not inherit it).
-  window.addEventListener('popstate', () => { filterIntended = null; });
+  window.addEventListener('popstate', () => {
+    filterIntended = null;
+    // v1.13.9: the durable cleared record covers the reload case only; a real
+    // navigation retires it so later plain visits keep the accepted default.
+    clearClearedFilter();
+  });
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   document.addEventListener('turbo:click', () => {
     // v1.9.3: a navigation STARTS here. Retire the previous page's resolved
@@ -2867,6 +2879,7 @@
     // sessionStorage and resolves it on arrival). turbo:load must NOT clear it:
     // it fires after the first scans of the new page.
     filterIntended = null;
+    clearClearedFilter(); // v1.13.9: durable only for the reload case, not across real navigation
     resetTurboCaches();
     setTimeout(scan, 0);
   });
