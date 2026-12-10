@@ -370,6 +370,14 @@
           });
           clearFilterIntent();
           clearAppliedFilter(); // v1.11.8: the × also forgets the reload-persistent exact filter
+          // v1.13.3: and strip the URL-carried quarter, or the next scan re-applies it.
+          try {
+            const u = new URL(location.href);
+            if (u.searchParams.has('qs')) {
+              u.searchParams.delete('qs');
+              history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+            }
+          } catch (_) {}
           filterIntended = null;
           filterExactKey = '';
           filterExactStars.clear();
@@ -2149,6 +2157,9 @@
       let value = N / 2;
       if (urlQs != null) {
         value = urlQs; // URL wins: it is the explicit, shareable, reload-safe request
+        // v1.13.3: the URL supersedes any fallback intent - drain it, or a later
+        // plain visit to the same bin would inherit the stale quarter.
+        clearFilterIntent();
         setAppliedFilter(location.pathname + location.search, urlQs);
       } else {
         const usable = !!(intent && iv != null && intent.bin === N && !(intent.at > Date.now()));
