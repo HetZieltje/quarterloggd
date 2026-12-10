@@ -346,9 +346,10 @@
     // (bundle @220806: immediate DELETE + UI reset); our namespaced class keeps
     // the site's unguarded handler from binding to it.
     // v1.3.17 (race N1): only when the widget is bound to a REAL per-game id.
-    // modalGameId() falls back to 'modal' when #game-page-meta is absent (log
-    // editor opened off a game page) — a × there would clear a synthetic bucket,
-    // never the actual game/log. No affordance is better than a wrong one.
+    // v1.13.15: off a game page, modalGameId() resolves the id from the shown
+    // journal modal itself; 'modal' is returned only when no numeric id exists
+    // anywhere — a × there would clear a synthetic bucket, never the actual
+    // game/log. No affordance is better than a wrong one.
     if (opts.filter || /^\d+$/.test(String(gameId))) {
       const clr = document.createElement('button');
       clr.type = 'button';
@@ -1066,7 +1067,21 @@
   // with data-qs-mirror; we never create one.
   function modalGameId() {
     const meta = document.querySelector('#game-page-meta[data-game-id]');
-    return (meta && meta.dataset.gameId) || 'modal';
+    if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) return meta.dataset.gameId;
+    // v1.13.15: the shared journal modal can be opened from ANY page (home feed,
+    // profile cards, lists). Those pages have no #game-page-meta, but the modal
+    // carries the game id itself. Only trust it while the modal is actually
+    // shown: the closed skeleton keeps the last game's id around.
+    const modal = document.getElementById('journal-game-modal');
+    if (modal && modal.classList.contains('show')) {
+      const holder = modal.querySelector('.game-id-container[game_id]');
+      const held = holder ? holder.getAttribute('game_id') : '';
+      if (/^\d+$/.test(String(held))) return held;
+      const form = modal.querySelector('form[action*="/log/"]');
+      const fm = form ? /\/log\/(\d+)(?:[/?#]|$)/.exec(form.getAttribute('action') || '') : null;
+      if (fm) return fm[1];
+    }
+    return 'modal';
   }
 
   function mirrorCarrier(field) {
@@ -1131,6 +1146,24 @@
     console.log(LOG, 'upgraded log modal rating widget (game', gameId + ', native stars:', nativeStars + ')');
   }
 
+  // v1.13.15: undo a modal upgrade in place. Used when the shared log modal is
+  // reopened for a different game (non-game pages) or its id is no longer
+  // resolvable: the native field, including the stock carrier value/checked
+  // state, must come back before anything rebuilds on top of it.
+  function restoreModalFieldNative(field) {
+    field.style.display = '';
+    delete field.dataset.qsUpgraded;
+    delete field.dataset.qsNative;
+    field.querySelectorAll('input[data-qs-mirror]').forEach(el => {
+      // v1.6.5: restore the radio's stock checked/value, not just the tag.
+      if (el.dataset.qsMirrorOrigValue != null) el.value = el.dataset.qsMirrorOrigValue;
+      el.checked = el.dataset.qsMirrorOrigChecked === 'true';
+      delete el.dataset.qsMirrorOrigValue;
+      delete el.dataset.qsMirrorOrigChecked;
+      delete el.dataset.qsMirror;
+    });
+  }
+
   // Keep at most one modal clone, directly after the live #modal-rating; drop
   // any orphan (site re-created or moved the modal) and upgrade fresh ones.
   function scanModal() {
@@ -1140,24 +1173,15 @@
       clones.forEach(w => w.remove());
       return;
     }
+    const gidNow = String(modalGameId());
     let kept = null;
     // v1.6.4 (vision re-check D1): a retained #modal-rating that was upgraded
     // under a numeric id must be torn down when the id is no longer resolvable,
     // so the native modal (including its cancel) is restored instead of staying
     // hidden behind a clone. Creates nothing.
-    if (!/^\d+$/.test(String(modalGameId()))) {
+    if (!/^\d+$/.test(gidNow)) {
       clones.forEach(w => w.remove());
-      modalField.style.display = '';
-      delete modalField.dataset.qsUpgraded;
-      delete modalField.dataset.qsNative;
-      modalField.querySelectorAll('input[data-qs-mirror]').forEach(el => {
-        // v1.6.5: restore the radio's stock checked/value, not just the tag.
-        if (el.dataset.qsMirrorOrigValue != null) el.value = el.dataset.qsMirrorOrigValue;
-        el.checked = el.dataset.qsMirrorOrigChecked === 'true';
-        delete el.dataset.qsMirrorOrigValue;
-        delete el.dataset.qsMirrorOrigChecked;
-        delete el.dataset.qsMirror;
-      });
+      restoreModalFieldNative(modalField);
       return;
     }
     for (const w of clones) {
@@ -1176,6 +1200,14 @@
     }
     if (kept && !kept.__qsLive) { kept.remove(); kept = null; } // v1.11.0: dead after Turbo restore
     if (kept && !modalField.querySelector('input[data-qs-mirror]')) { kept.remove(); kept = null; }
+    // v1.13.15: the shared log modal can be reopened for ANOTHER game on any
+    // page. A clone (and its mutated carrier radio) built for the previous id
+    // must never serve the new one.
+    if (kept && gidNow !== String(kept.getAttribute('data-game-id') || '')) {
+      kept.remove();
+      kept = null;
+      restoreModalFieldNative(modalField);
+    }
     if (!kept) {
       // F3 recovery: no clone survived (removed, or never built), or the mirror
       // radio was stripped. Clear the flag so upgradeModal() does not early-return,
@@ -2982,6 +3014,18 @@
       reconcileModalOptimistic();
     }
     scan();
+  });
+  // v1.13.15: on pages without #game-page-meta (home feed, profiles, lists) the
+  // shared journal modal holds a per-game id of its own. Restore the native
+  // field when it closes so the next opening (possibly a different game) starts
+  // clean; shown.bs.modal rebuilds for the new id.
+  document.addEventListener('hidden.bs.modal', () => {
+    if (document.querySelector('#game-page-meta[data-game-id]')) return; // game-page lifecycle
+    if (document.querySelector('#journal-game-modal.show')) return; // not fully closed
+    const modalField = document.getElementById('modal-rating');
+    if (!modalField) return;
+    document.querySelectorAll('.qs-field[data-qs-modal="1"]').forEach(w => w.remove());
+    restoreModalFieldNative(modalField);
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => migrateUnscopedStorage(scan));
   else migrateUnscopedStorage(scan);
