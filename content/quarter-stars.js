@@ -373,7 +373,10 @@
             r.dispatchEvent(new Event('change', { bubbles: true }));
           });
           clearFilterIntent();
-          clearAppliedFilter(); // v1.11.8: the × also forgets the reload-persistent exact filter
+          // v1.11.8: the × also forgets the reload-persistent exact filter.
+          // v1.13.19: scoped to THIS URL - the single applied slot may belong to
+          // another URL and must survive (read before ?qs is stripped below).
+          clearAppliedFilterFor(location.pathname + location.search);
           // v1.13.3: and strip the URL-carried quarter, or the next scan re-applies it.
           try {
             const u = new URL(location.href);
@@ -1068,6 +1071,20 @@
   // the exact decimal — no new submit path, no extra request.
   // v1.6.3 (vision audit Deviation 2): the carrier is an EXISTING radio tagged
   // with data-qs-mirror; we never create one.
+  // v1.13.19: resolve the journal modal's game WITHOUT the .show guard. Only the
+  // teardown uses it (the modal is already hidden there); the upgrade path keeps
+  // the guard so a closed skeleton's stale id is never adopted.
+  function modalGameIdAny() {
+    const modal = document.getElementById('journal-game-modal');
+    if (!modal) return null;
+    const holder = modal.querySelector('.game-id-container[game_id]');
+    const held = holder ? holder.getAttribute('game_id') : '';
+    if (/^\d+$/.test(String(held))) return held;
+    const form = modal.querySelector('form[action*="/log/"]');
+    const fm = form ? /\/log\/(\d+)(?:[/?#]|$)/.exec(form.getAttribute('action') || '') : null;
+    return fm ? fm[1] : null;
+  }
+
   function modalGameId() {
     const meta = document.querySelector('#game-page-meta[data-game-id]');
     if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) return meta.dataset.gameId;
@@ -1077,12 +1094,8 @@
     // shown: the closed skeleton keeps the last game's id around.
     const modal = document.getElementById('journal-game-modal');
     if (modal && modal.classList.contains('show')) {
-      const holder = modal.querySelector('.game-id-container[game_id]');
-      const held = holder ? holder.getAttribute('game_id') : '';
-      if (/^\d+$/.test(String(held))) return held;
-      const form = modal.querySelector('form[action*="/log/"]');
-      const fm = form ? /\/log\/(\d+)(?:[/?#]|$)/.exec(form.getAttribute('action') || '') : null;
-      if (fm) return fm[1];
+      const any = modalGameIdAny();
+      if (any) return any;
     }
     return 'modal';
   }
@@ -1227,12 +1240,25 @@
     field.style.display = '';
     delete field.dataset.qsUpgraded;
     delete field.dataset.qsNative;
+    // v1.13.19: a snapshot whose carrier is gone belongs to a dead session (the
+    // site re-rendered the group) - discard it instead of restoring an outdated
+    // prefill in the F3 recovery path.
+    if (field.dataset.qsRadioSnapshot != null && !field.querySelector('input[data-qs-mirror]')) {
+      delete field.dataset.qsRadioSnapshot;
+    }
     const cur = /^\d+$/.test(String(gameId)) ? String(gameId) : null;
     const owner = snapshotOwner(field);
     const foreign = owner != null && cur != null && owner !== cur;
+    const mirror = field.querySelector('input[data-qs-mirror]');
+    const checkedNow = field.querySelector('input[name="rating_modal"]:checked');
+    // v1.13.19: a checked radio that is not our carrier means the group was
+    // taken over (site repopulated it, or the user acted) since the upgrade -
+    // never write our stock state back over it.
+    const reowned = !!(checkedNow && checkedNow !== mirror);
+    if (reowned && field.dataset.qsRadioSnapshot != null) delete field.dataset.qsRadioSnapshot;
     field.querySelectorAll('input[data-qs-mirror]').forEach(el => {
       // v1.6.5: restore the radio's stock checked/value, not just the tag.
-      if (!foreign) {
+      if (!foreign && !reowned) {
         if (el.dataset.qsMirrorOrigValue != null) el.value = el.dataset.qsMirrorOrigValue;
         el.checked = el.dataset.qsMirrorOrigChecked === 'true';
       }
@@ -2270,6 +2296,19 @@
       if (cur && cur.url === url) clearAppliedFilter();
     } catch (_) {}
   }
+  // v1.13.19: the honoured-clear branch runs on the CLEANED URL, while an applied
+  // record always carries the ?qs URL it was written for - compare the pathname
+  // (query aside) so an explicit clear really forgets this page's exact filter
+  // without touching another page's record.
+  function clearAppliedFilterForPath(pathname) {
+    try {
+      const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
+      if (!cur) return;
+      let p = '';
+      try { p = new URL(cur.url, location.origin).pathname; } catch (_) { p = String(cur.url || '').split('?')[0]; }
+      if (p === pathname) clearAppliedFilter();
+    } catch (_) {}
+  }
 
   // v1.13.8: ONE strict parser for ?qs, shared by the refinement and the picker seed.
   function parseQs() {
@@ -2345,7 +2384,7 @@
         filterIntended = null;
         filterExactKey = '';
         filterExactStars.clear();
-        clearAppliedFilterFor(here); // v1.13.14: scoped so another URL's record survives
+        clearAppliedFilterForPath(location.pathname); // v1.13.19: path-scoped (the record carries ?qs)
         restore();
         return;
       }
@@ -2506,7 +2545,9 @@
     nativeCancel.__qsCancelHooked = true;
     nativeCancel.addEventListener('click', () => {
       clearFilterIntent();
-      clearAppliedFilter();
+      // v1.13.19: forget only THIS URL's applied record (the slot is shared);
+      // capture it before the ?qs strip below.
+      clearAppliedFilterFor(location.pathname + location.search);
       filterIntended = null;
       filterExactKey = '';
       filterExactStars.clear();
@@ -3108,7 +3149,10 @@
     const modalField = document.getElementById('modal-rating');
     if (!modalField) return;
     document.querySelectorAll('.qs-field[data-qs-modal="1"]').forEach(w => w.remove());
-    restoreModalFieldNative(modalField);
+    // v1.13.19: the modal is already hidden, so modalGameId() would say 'modal';
+    // read the container/form directly so a group repopulated for ANOTHER game
+    // is never overwritten with the closed game's prefill.
+    restoreModalFieldNative(modalField, modalGameIdAny() || 'modal');
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => migrateUnscopedStorage(scan));
   else migrateUnscopedStorage(scan);
