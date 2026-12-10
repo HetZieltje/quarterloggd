@@ -2221,6 +2221,7 @@
         filterIntended = null;
         filterExactKey = '';
         filterExactStars.clear();
+        clearAppliedFilter(); // v1.13.13: "clear" forgets the exact filter symmetrically
         restore();
         return;
       }
@@ -2870,7 +2871,9 @@
     filterExactKey = '';
     filterExactStars.clear();
     filterReqSeq++;
-    filterClearedKey = ''; // v1.13.7: a navigation retires the explicit-clear guard
+    // v1.13.13: keep a guard that refers to the CURRENT URL (just set by the
+    // native-cancel hook, or re-armed by popstate); real navigations away drop it.
+    if (filterClearedKey && filterClearedKey !== location.pathname + location.search) filterClearedKey = '';
     staticRowStars.clear(); // v1.9.5: row cache must not survive a navigation
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
