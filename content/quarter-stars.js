@@ -383,6 +383,7 @@
           filterExactStars.clear();
           filterReqSeq++;
           filterClearedKey = location.pathname + location.search; // v1.13.6: explicit clear
+          setClearedFilter(filterClearedKey); // v1.13.8: durable across reloads
           setStateStars(gameId, 0);
           scan();
           return;
@@ -1498,10 +1499,11 @@
     // half-star the radio carries. v1.13.6: the URL-applied quarter wins too,
     // or a reload shows the half-star in the picker while the chip says 4.25.
     const pend = readFilterIntent();
-    const uq = (() => {
-      try { const raw = new URLSearchParams(location.search).get('qs'); return raw != null ? validStoredStars(Number(raw)) : null; }
-      catch (_) { return null; }
-    })();
+    // v1.13.8: strict parse + bin check, same as the refinement.
+    const Nm = /(?:^|[;\/])rating:(\d+)/.exec(location.pathname);
+    const Np = Nm ? parseInt(Nm[1], 10) : null;
+    const pq = parseQs();
+    const uq = pq && pq.value != null && Np != null && Math.floor(pq.value * 2) === Np ? pq.value : null;
     const seed = uq != null ? uq : (pend && pend.bin === (checked ? parseInt(checked.value, 10) : -1)
       ? (validStoredStars(pend.value) || (parseInt(checked.value, 10) || 0) / 2)
       : checked ? (parseInt(checked.value, 10) || 0) / 2 : 0);
@@ -1762,7 +1764,8 @@
       try { const j = JSON.parse(raw); if (j && typeof j === 'object') { cached = j.name; at = j.at || 0; } } catch (_) {}
       // v1.13.6: a legacy plain-string entry has no timestamp - treat it as expired.
       if (!cached) { sessionStorage.removeItem('bgd_qs_self'); return null; }
-      if (at && Date.now() - at > 30 * 60 * 1000) { sessionStorage.removeItem('bgd_qs_self'); return null; }
+      // v1.13.8: an entry without a timestamp is invalid too.
+      if (!(at > 0) || Date.now() - at > 30 * 60 * 1000) { sessionStorage.removeItem('bgd_qs_self'); return null; }
       return cached;
     } catch (_) { return null; }
   }
@@ -2144,6 +2147,20 @@
   }
   function clearAppliedFilter() { try { sessionStorage.removeItem(APPLIED_INTENT_KEY); } catch (_) {} }
 
+  // v1.13.8: ONE strict parser for ?qs, shared by the refinement and the picker seed.
+  function parseQs() {
+    try {
+      const raw = new URLSearchParams(location.search).get('qs');
+      if (raw == null) return null;
+      if (!/^\d+(\.\d+)?$/.test(raw)) return { raw, value: null };
+      return { raw, value: validStoredStars(Number(raw)) };
+    } catch (_) { return null; }
+  }
+
+  function setClearedFilter(url) { try { sessionStorage.setItem('bgd_qs_filter_cleared', url); } catch (_) {} }
+  function readClearedFilter() { try { return sessionStorage.getItem('bgd_qs_filter_cleared') || ''; } catch (_) { return ''; } }
+  function clearClearedFilter() { try { sessionStorage.removeItem('bgd_qs_filter_cleared'); } catch (_) {} }
+
   function refineNativeRatingPage() {
     const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
     // v1.9.2: restore DOCUMENT-wide (a retained/morphed node may have left
@@ -2176,13 +2193,20 @@
     // pagination): keep the resolved intent (v1.10.2).
     if (!cols.length) return;
     const N = parseInt(m[1], 10);
+    // v1.13.7: install the native-cancel hook on EVERY rating-page entry, not
+    // only after a picker click (URL-loaded quarter state needs it too).
+    const pickerField = document.querySelector('.star-rating-field.rating-filter') ||
+      [...document.querySelectorAll('.star-rating-field')].find(f => f.querySelector('input[name="filters[rating]"]'));
+    if (pickerField) hookNativeCancel(pickerField.querySelector('.cancel-rating'));
     const here = location.pathname + location.search;
     // v1.13.6: an explicit clear means "remove the filter", like the native
     // cancel - it must not be reinterpreted as the half-star default.
     const pendingNow = readFilterIntent();
-    const urlNow = (() => { try { const raw = new URLSearchParams(location.search).get('qs'); return raw != null ? validStoredStars(Number(raw)) : null; } catch (_) { return null; } })();
-    if (filterClearedKey === here) {
-      if (pendingNow || urlNow != null) filterClearedKey = ''; // the user picked again
+    const urlNow = (() => { const p = parseQs(); return p ? p.value : null; })();
+    if (filterClearedKey === here || readClearedFilter() === here) {
+      // v1.13.8: the explicit clear is durable (sessionStorage) so a reload of
+      // the same URL does not re-narrow to the half-star default.
+      if (pendingNow || urlNow != null) { filterClearedKey = ''; clearClearedFilter(); } // the user picked again
       else { restore(); return; }
     }
     // Resolve once per N, but a FRESH pending intent always re-resolves (v1.9.3:
@@ -2192,10 +2216,9 @@
     // it survives reload and back/forward without any consumption bookkeeping.
     const urlQs = (() => {
       try {
-        const raw = new URLSearchParams(location.search).get('qs');
-        if (raw == null) return null;
-        // v1.13.6: strict decimal form ('0x4' / '4e0' are not ratings)
-        const q = /^\d+(\.\d+)?$/.test(raw) ? validStoredStars(Number(raw)) : null;
+        const parsed = parseQs();
+        if (!parsed) return null;
+        const q = parsed.value;
         const ok = q != null && Math.floor(q * 2) === N;
         if (!ok) {
           // a qs we cannot honour must not stay in the address bar
@@ -2210,8 +2233,9 @@
     const pending = readFilterIntent();
     const pendingUsable = !!(pending && validStoredStars(pending.value) != null &&
       pending.bin === N && !(pending.at > Date.now()));
-    // v1.13.5: a FRESH picker choice outranks a same-bin ?qs (the URL is kept in
-    // sync below); a changed URL (back/forward/edit) always re-resolves.
+    // v1.13.5/1.13.7: the URL is authoritative; a fresh picker choice re-resolves
+    // and keeps the URL in sync (applyFilterQuarter writes ?qs), so a stale
+    // same-bin intent can never override what the address bar says.
     if (!filterIntended || filterIntended.N !== N || pendingUsable ||
         (urlQs != null && filterIntended.value !== urlQs)) {
       const intent = pending;
@@ -2329,6 +2353,33 @@
   // v1.10.1: the quarter-selection logic of the native picker, shared by the
   // click handler and the debug hook (the page cancels synthetic clicks, so the
   // branch must be verifiable without a pointer event).
+  // v1.13.5/1.13.7: the site's own cancel clears the filter - retire our exact
+  // state too, or a later visit re-applies the stale quarter. Mirrors the clone's
+  // ×: strip ?qs FIRST, then record the CLEANED URL for the guard.
+  function hookNativeCancel(nativeCancel) {
+    if (!nativeCancel || nativeCancel.__qsCancelHooked) return;
+    nativeCancel.__qsCancelHooked = true;
+    nativeCancel.addEventListener('click', () => {
+      clearFilterIntent();
+      clearAppliedFilter();
+      filterIntended = null;
+      filterExactKey = '';
+      filterExactStars.clear();
+      filterReqSeq++;
+      try {
+        const u = new URL(location.href);
+        if (u.searchParams.has('qs')) {
+          u.searchParams.delete('qs');
+          history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+        }
+      } catch (_) {}
+      filterClearedKey = location.pathname + location.search; // the URL the user now sees
+      setClearedFilter(filterClearedKey); // v1.13.8: durable across reloads
+      setStateStars(FILTER_WIDGET_ID, 0);
+      scan();
+    }, true); // capture: before the site clears its radios
+  }
+
   function applyFilterQuarter(stars) {
     const wantBin = Math.max(1, Math.min(10, Math.floor(stars * 2)));
     const radio = document.querySelector('input[name="filters[rating]"][value="' + wantBin + '"]');
@@ -2337,34 +2388,12 @@
       radio.dispatchEvent(new Event('change', { bubbles: true }));
       const grp = radio.closest('.rating-filter') || radio.closest('.star-rating-field');
       const nativeCancel = grp && grp.parentElement ? grp.parentElement.querySelector('.cancel-rating') : null;
-      if (nativeCancel) {
-        nativeCancel.classList.remove('d-none');
-        // v1.13.5: the site's own cancel clears the filter - retire our exact
-        // state too, or a later plain visit re-applies the stale quarter.
-        if (!nativeCancel.__qsCancelHooked) {
-          nativeCancel.__qsCancelHooked = true;
-          nativeCancel.addEventListener('click', () => {
-            clearFilterIntent();
-            clearAppliedFilter();
-            filterIntended = null;
-            filterExactKey = '';
-            filterExactStars.clear();
-            filterReqSeq++;
-            filterClearedKey = location.pathname + location.search; // v1.13.6: explicit clear
-            restore(); // v1.13.6: bring the hidden cards back immediately
-            try {
-              const u = new URL(location.href);
-              if (u.searchParams.has('qs')) {
-                u.searchParams.delete('qs');
-                history.replaceState(history.state, '', u.pathname + u.search + u.hash);
-              }
-            } catch (_) {}
-          }, true); // capture: before the site clears its radios
-        }
-      }
+      if (nativeCancel) nativeCancel.classList.remove('d-none');
+      hookNativeCancel(nativeCancel);
     }
     setFilterIntent(stars, wantBin);
     setStateStars('__filter__', stars);
+    clearClearedFilter(); // a new pick supersedes an explicit clear
     // v1.13.5: keep the address bar in sync immediately, so a same-bin change is
     // not overridden by the previous ?qs on the next scan.
     try {
@@ -2581,8 +2610,11 @@
     if (!node) return;
     const m = /(?:^|[;/])rating:(\d+)/.exec(location.pathname);
     const N = m ? parseInt(m[1], 10) : null;
-    if (N == null || !filterIntended || filterIntended.N !== N) return;
-    const text = 'Rating: ' + filterIntended.value + ' ';
+    if (N == null) return;
+    // v1.13.8: also RESTORE the native text after a clear (never keep a stale quarter)
+    const text = filterIntended && filterIntended.N === N
+      ? 'Rating: ' + filterIntended.value + ' '
+      : 'Rating: ' + (N / 2) + ' ';
     if (node.nodeValue !== text) node.nodeValue = text;
   }
 
@@ -2817,6 +2849,7 @@
     filterExactKey = '';
     filterExactStars.clear();
     filterReqSeq++;
+    filterClearedKey = ''; // v1.13.7: a navigation retires the explicit-clear guard
     staticRowStars.clear(); // v1.9.5: row cache must not survive a navigation
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
