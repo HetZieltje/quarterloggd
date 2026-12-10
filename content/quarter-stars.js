@@ -428,11 +428,15 @@
         // real log). Persistence now happens only after the save is observed
         // (hidden.bs.modal handler below).
         if (!modalOptimistic.has(gameId)) {
-          // v1.5.10: no save-detection snapshot is needed any more; the close
-          // reconcile rolls back unconditionally (guarded by the clicked value).
+          // Snapshot for the close reconcile (v1.12.0): the PAGE widget's radio
+          // (never the modal group our mirror mutates) is the observable save
+          // signal; null = cannot verify on this surface -> rollback only.
+          const nativeRadio = [...document.querySelectorAll('input.star-radio')]
+            .find(r => r.name === 'rating_' + String(gameId) && r.checked && !r.closest('#modal-rating'));
           modalOptimistic.set(gameId, {
             prevStars: s ? s.stars : 0,
             clicked: pos.stars,
+            nativeAtClick: nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : null,
           });
         }
         const mo = modalOptimistic.get(gameId);
@@ -2711,12 +2715,25 @@
   function reconcileModalOptimistic() {
     modalOptimistic.forEach((mo, gid) => {
       const s = state.get(gid);
-      // v1.5.10: the site owns the modal POST and local code cannot reliably
-      // observe whether it succeeded (three review rounds found the heuristic
-      // could misclassify cancel/save). Roll back ONLY: this can never create a
-      // phantom or overwrite the server's saved truth. Exact local precision for
-      // modal edits is surrendered by design (the server keeps the saved value).
-      if (s && Number(s.stars) === mo.clicked) setStateStars(gid, mo.prevStars);
+      // v1.12.0: only while memory still holds this session's latest click.
+      if (!s || Number(s.stars) !== mo.clicked) return;
+      // The site's save updates the PAGE widget's native radio; that is the only
+      // reliable, self-independent signal we have (the modal group is ours).
+      const nativeRadio = [...document.querySelectorAll('input.star-radio')]
+        .find(r => r.name === 'rating_' + String(gid) && r.checked && !r.closest('#modal-rating'));
+      const nativeNow = nativeRadio ? (parseFloat(nativeRadio.value) || 0) / 2 : null;
+      const saved = mo.nativeAtClick != null && nativeNow != null && nativeNow !== mo.nativeAtClick;
+      if (saved) {
+        // observed save: keep the clicked quarter and persist it
+        storageSet(starsKey(gid), mo.clicked);
+        staticRowStars.set(gid, mo.clicked);
+        paintStaticRowsFor(gid, mo.clicked);
+      } else {
+        // cancelled, failed, or unverifiable: roll back (never a phantom).
+        // Floor-coincidence limit: a save whose floored radio equals the old
+        // value is not observable and loses exact precision here.
+        setStateStars(gid, mo.prevStars);
+      }
     });
     modalOptimistic.clear();
   }
