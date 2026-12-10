@@ -2146,6 +2146,16 @@
     } catch (_) { return null; }
   }
   function clearAppliedFilter() { try { sessionStorage.removeItem(APPLIED_INTENT_KEY); } catch (_) {} }
+  // v1.13.14: the honoured-clear branch may only forget THIS URL's exact filter.
+  // The single applied slot can belong to another URL when the user cleared A,
+  // browsed B (pick stored under B?qs=...), then reloaded A - clearing blind
+  // deleted B's reload-persistent quarter (filter specialist MINOR on v1.13.13).
+  function clearAppliedFilterFor(url) {
+    try {
+      const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
+      if (cur && cur.url === url) clearAppliedFilter();
+    } catch (_) {}
+  }
 
   // v1.13.8: ONE strict parser for ?qs, shared by the refinement and the picker seed.
   function parseQs() {
@@ -2221,7 +2231,7 @@
         filterIntended = null;
         filterExactKey = '';
         filterExactStars.clear();
-        clearAppliedFilter(); // v1.13.13: "clear" forgets the exact filter symmetrically
+        clearAppliedFilterFor(here); // v1.13.14: scoped so another URL's record survives
         restore();
         return;
       }
