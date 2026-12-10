@@ -369,6 +369,7 @@
             r.dispatchEvent(new Event('change', { bubbles: true }));
           });
           clearFilterIntent();
+          clearAppliedFilter(); // v1.11.8: the × also forgets the reload-persistent exact filter
           filterIntended = null;
           filterExactKey = '';
           filterExactStars.clear();
@@ -2071,6 +2072,22 @@
   }
   function clearFilterIntent() { try { sessionStorage.removeItem(FILTER_INTENT_KEY); } catch (_) {} }
 
+  // v1.11.8: the exact filter that was APPLIED for a URL survives reloads
+  // (F5 must not silently swap the quarter view for the half-star default).
+  const APPLIED_INTENT_KEY = 'bgd_qs_filter_applied';
+  function setAppliedFilter(url, value) {
+    try { sessionStorage.setItem(APPLIED_INTENT_KEY, JSON.stringify({ url, value, at: Date.now() })); } catch (_) {}
+  }
+  function readAppliedFilter() {
+    try {
+      const j = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
+      if (!j || j.url !== location.pathname + location.search) return null;
+      if (!(Date.now() - (j.at || 0) < 30 * 60 * 1000)) return null;
+      return validStoredStars(j.value);
+    } catch (_) { return null; }
+  }
+  function clearAppliedFilter() { try { sessionStorage.removeItem(APPLIED_INTENT_KEY); } catch (_) {} }
+
   function refineNativeRatingPage() {
     const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
     // v1.9.2: restore DOCUMENT-wide (a retained/morphed node may have left
@@ -2104,11 +2121,18 @@
       const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
       const usable = !!(intent && iv != null && intent.bin === N && !(intent.at > Date.now()));
-      if (usable) value = iv;
+      if (usable) {
+        value = iv;
+        // v1.9.5: consume only an intent we actually APPLIED. A scan on the old page
+        // (still rating:N) must not eat the intent for the navigation in flight.
+        clearFilterIntent();
+        setAppliedFilter(location.pathname + location.search, iv); // v1.11.8: reload keeps it
+      } else if (!intent) {
+        // no fresh request: a previously APPLIED exact filter for this URL wins
+        const applied = readAppliedFilter();
+        if (applied != null) value = applied;
+      }
       filterIntended = { N, value };
-      // v1.9.5: consume only an intent we actually APPLIED. A scan on the old page
-      // (still rating:N) must not eat the intent for the navigation in flight.
-      if (usable) clearFilterIntent();
     }
     const intended = filterIntended.value;
     const gidOfCol = col => {
