@@ -2323,11 +2323,12 @@
           bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
           bar.classList.toggle('empty', c === 0);
         });
-        // v1.11.9: the lowest column has no 0.25 slot any more - show ONE bar
-        // (the 0.5 quarter) at full column width instead of a dead left bar.
+        // v1.11.9/1.11.10: the lowest column has no 0.25 slot any more - hide the
+        // dead left bar and keep the 0.5 bar at the normal bar width (the other
+        // columns' half-column width), not stretched across the column.
         if (n === 1) {
           bars[0].style.display = 'none';
-          bars[1].style.width = '100%';
+          bars[1].style.width = '';
         } else {
           bars[0].style.display = '';
           bars[1].style.width = '';
