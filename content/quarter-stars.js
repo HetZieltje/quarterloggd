@@ -1120,6 +1120,15 @@
     });
   }
 
+  function snapshotOwner(field) {
+    const raw = field.dataset.qsRadioSnapshot;
+    if (raw == null) return null;
+    try {
+      const rec = JSON.parse(raw);
+      return rec && rec.g != null ? String(rec.g) : null;
+    } catch (_) { return null; }
+  }
+
   function restoreModalRadios(field, gameId) {
     const raw = field.dataset.qsRadioSnapshot;
     if (raw == null) return;
@@ -1210,14 +1219,23 @@
   // the carrier could leave the group with nothing checked.
   // v1.13.17: gameId is the group's CURRENT owner; a snapshot captured for
   // another game is discarded, never written over a repopulated group.
+  // v1.13.18: when the snapshot belongs to another game, the group was
+  // repopulated for the new one - the carrier's stock state must not be written
+  // into it either (the new prefill may sit on that very radio), only our
+  // bookkeeping is dropped.
   function restoreModalFieldNative(field, gameId) {
     field.style.display = '';
     delete field.dataset.qsUpgraded;
     delete field.dataset.qsNative;
+    const cur = /^\d+$/.test(String(gameId)) ? String(gameId) : null;
+    const owner = snapshotOwner(field);
+    const foreign = owner != null && cur != null && owner !== cur;
     field.querySelectorAll('input[data-qs-mirror]').forEach(el => {
       // v1.6.5: restore the radio's stock checked/value, not just the tag.
-      if (el.dataset.qsMirrorOrigValue != null) el.value = el.dataset.qsMirrorOrigValue;
-      el.checked = el.dataset.qsMirrorOrigChecked === 'true';
+      if (!foreign) {
+        if (el.dataset.qsMirrorOrigValue != null) el.value = el.dataset.qsMirrorOrigValue;
+        el.checked = el.dataset.qsMirrorOrigChecked === 'true';
+      }
       delete el.dataset.qsMirrorOrigValue;
       delete el.dataset.qsMirrorOrigChecked;
       delete el.dataset.qsMirror;
