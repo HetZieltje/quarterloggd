@@ -1712,15 +1712,30 @@
   let selfUsernameCache;
   function selfUsername() {
     if (selfUsernameCache !== undefined) return selfUsernameCache;
+    const decode = seg => { try { return decodeURIComponent(seg); } catch (_) { return seg; } };
+    let name = null;
+    // 1) explicit nav link (older layouts)
     const a = [...document.querySelectorAll('a')].find(x => (x.textContent || '').trim() === 'My Profile');
     const m = a && /^\/u\/([^/?#]+)/.exec(a.getAttribute('href') || '');
-    // Surface#3: a malformed percent-encoding in the href must not throw out of
-    // the gate into every scan batch — fall back to the raw segment.
-    let name = null;
-    if (m) { try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; } }
+    if (m) name = decode(m[1]);
+    // 2) v1.13.2: "Edit Profile" only renders on your OWN profile page.
+    if (!name) {
+      const edit = [...document.querySelectorAll('a, button')]
+        .find(x => /^\s*Edit Profile\s*$/i.test(x.textContent || ''));
+      const pm = edit && /^\/u\/([^/?#]+)/.exec(location.pathname);
+      if (pm) name = decode(pm[1]);
+    }
     // v1.8.1: never cache a MISS - the nav can hydrate after the first scan, and a
     // cached null would disable every own-surface feature for the whole page.
-    if (name) selfUsernameCache = name;
+    if (name) {
+      selfUsernameCache = name;
+      try { sessionStorage.setItem('bgd_qs_self', name); } catch (_) {}
+    } else {
+      // v1.13.1: some pages render no identity marker at all. The signed-in
+      // user is the same for the whole tab session, so fall back to the last
+      // confirmed identity (never cached, so a later marker still wins).
+      try { return sessionStorage.getItem('bgd_qs_self'); } catch (_) {}
+    }
     return name;
   }
 
@@ -2117,24 +2132,37 @@
     // Resolve once per N, but a FRESH pending intent always re-resolves (v1.9.3:
     // a later click in the same bin must not be ignored), and leaving the rating
     // page retires the resolved value so a later plain visit is not re-filtered.
+    // v1.13.0: a quarter carried in the URL (?qs=3.75) is first-class state -
+    // it survives reload and back/forward without any consumption bookkeeping.
+    const urlQs = (() => {
+      try {
+        const raw = new URLSearchParams(location.search).get('qs');
+        return raw != null ? validStoredStars(parseFloat(raw)) : null;
+      } catch (_) { return null; }
+    })();
     const pending = readFilterIntent();
     const pendingUsable = !!(pending && validStoredStars(pending.value) != null &&
       pending.bin === N && !(pending.at > Date.now()));
-    if (!filterIntended || filterIntended.N !== N || pendingUsable) {
+    if (!filterIntended || filterIntended.N !== N || pendingUsable || urlQs != null) {
       const intent = pending;
       const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
-      const usable = !!(intent && iv != null && intent.bin === N && !(intent.at > Date.now()));
-      if (usable) {
-        value = iv;
-        // v1.9.5: consume only an intent we actually APPLIED. A scan on the old page
-        // (still rating:N) must not eat the intent for the navigation in flight.
-        clearFilterIntent();
-        setAppliedFilter(location.pathname + location.search, iv); // v1.11.8: reload keeps it
-      } else if (!intent) {
-        // no fresh request: a previously APPLIED exact filter for this URL wins
-        const applied = readAppliedFilter();
-        if (applied != null) value = applied;
+      if (urlQs != null) {
+        value = urlQs; // URL wins: it is the explicit, shareable, reload-safe request
+        setAppliedFilter(location.pathname + location.search, urlQs);
+      } else {
+        const usable = !!(intent && iv != null && intent.bin === N && !(intent.at > Date.now()));
+        if (usable) {
+          value = iv;
+          // v1.9.5: consume only an intent we actually APPLIED. A scan on the old page
+          // (still rating:N) must not eat the intent for the navigation in flight.
+          clearFilterIntent();
+          setAppliedFilter(location.pathname + location.search, iv); // v1.11.8: reload keeps it
+        } else if (!intent) {
+          // no fresh request: a previously APPLIED exact filter for this URL wins
+          const applied = readAppliedFilter();
+          if (applied != null) value = applied;
+        }
       }
       filterIntended = { N, value };
     }
@@ -2399,15 +2427,17 @@
             const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
             const href = a.getAttribute('href') || '';
             if (/rating:\d+/.test(href)) {
-              const rewritten = href.replace(/rating:\d+/, 'rating:' + bin);
+              // v1.13.0: point at the clicked quarter's bin AND carry the exact
+              // quarter in the URL (?qs=), so the view survives reload/share.
+              const u = new URL(href.replace(/rating:\d+/, 'rating:' + bin), location.origin);
+              u.searchParams.set('qs', String(v));
+              const rewritten = u.pathname + u.search;
               a.setAttribute('href', rewritten);
-              // restore only if the href is still exactly what THIS rewrite wrote
-              // (rapid double clicks must not restore out of order)
               setTimeout(() => {
                 if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
               }, 0);
             }
-            setFilterIntent(v);
+            setFilterIntent(v); // fallback for the picker path (site builds the URL from the form)
           });
         }
       });
@@ -2785,6 +2815,8 @@
     // v1.10.1: the native picker's quarter-selection branch, callable without a
     // pointer event (the page cancels synthetic clicks).
     applyFilterQuarter,
+    // v1.13.0: filter internals for live probing.
+    filterExactStars, getFilterIntended: () => filterIntended,
   };
 
   /* Debug bridge to the main world: the main-world half lives in
