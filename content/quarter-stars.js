@@ -2323,6 +2323,15 @@
           bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
           bar.classList.toggle('empty', c === 0);
         });
+        // v1.11.9: the lowest column has no 0.25 slot any more - show ONE bar
+        // (the 0.5 quarter) at full column width instead of a dead left bar.
+        if (n === 1) {
+          bars[0].style.display = 'none';
+          bars[1].style.width = '100%';
+        } else {
+          bars[0].style.display = '';
+          bars[1].style.width = '';
+        }
         // v1.7.5 (user diagnosis): the hitbox is the FULL-HEIGHT anchor, like
         // the native bars, not the painted bar height. The pointer's x position
         // picks the quarter (left half = lower, right half = upper), so hovering
@@ -2397,6 +2406,20 @@
           });
         }
       });
+      // v1.11.9: the axis legend must start at the real minimum (0.5★), not 1★.
+      const host = own[0] && (own[0].closest('#ratings-bars-height') || own[0].parentElement);
+      const axisRow = (() => {
+        if (!host) return null;
+        for (const sib of [host.nextElementSibling, host.previousElementSibling]) {
+          if (sib && sib.querySelector && sib.querySelector('.subtitle-text')) return sib;
+        }
+        return null;
+      })();
+      if (axisRow) {
+        [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
+          if (/^\s*1\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '0.5\u2605';
+        });
+      }
     });
   }
 
