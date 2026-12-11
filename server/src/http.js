@@ -68,7 +68,15 @@ export function preflight(request, env) {
   return new Response(null, { status: 204, headers });
 }
 
-/** Best-effort client IP for rate limiting (section 7: CF-Connecting-IP counters). */
+/**
+ * Best-effort client IP for rate limiting (section 7: CF-Connecting-IP counters).
+ *
+ * Trust model: these headers are trusted only from a proxy that sets or
+ * overwrites them. Cloudflare sets CF-Connecting-IP itself. The VPS fallback
+ * must have its reverse proxy OVERWRITE X-Forwarded-For (never append to a
+ * client-supplied value); otherwise a client can spoof the header and evade
+ * or poison the per-IP rate limits.
+ */
 export function clientIp(request) {
   const cf = request.headers.get('cf-connecting-ip');
   if (cf) return cf;

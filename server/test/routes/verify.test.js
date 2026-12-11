@@ -15,6 +15,7 @@ import {
   profileWithToken,
   freshToken,
   resetRateCounters,
+  fetchWorker,
 } from './helpers/client.js';
 import {
   generateKeyPair,
@@ -22,6 +23,7 @@ import {
   signCanonical,
   buildVerifyCanonical,
 } from '../../src/canonical.js';
+import { HOUR_MS, VERIFY_PER_IP_PER_HOUR } from '../../src/ratelimit.js';
 
 const WORKER_BASE = 'https://qs-sync.test';
 
@@ -399,5 +401,160 @@ describe('POST /v1/verify', () => {
       keyPair: reborn.keyPair,
     });
     expect(me.status).toBe(200);
+  });
+
+  it('rename recovery: an unverified user is re-attached on re-verify and keeps pushes and reads', async () => {
+    const oldName = nextUsername('recoverOld');
+    const bound = await bindDevice({ username: oldName, canonical: oldName });
+    expect(bound.verifyResponse.status).toBe(200);
+
+    // A rating exists before the rename.
+    const pushed = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: { ratings: [{ gameId: '7701', stars: 4.5, updatedAt: Date.now() }] },
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(pushed.status).toBe(200);
+
+    // Rename detected: the old name no longer resolves -> username_key NULL.
+    await adminProfile({ username: oldName, canonical: oldName, notFound: true });
+    const stale = await bindDevice({ username: oldName, token: freshToken() });
+    expect(stale.verifyResponse.status).toBe(404);
+
+    // Re-verify under the new name with the SAME device: the user is
+    // re-attached instead of stranding its ratings under a dead account.
+    const newName = nextUsername('recoverNew');
+    const recovered = await bindDevice({
+      username: newName,
+      canonical: newName,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(recovered.verifyResponse.status).toBe(200);
+    expect(recovered.userId).toBe(bound.userId);
+
+    const user = await testEnv.DB
+      .prepare('SELECT username, username_key FROM users WHERE id = ?')
+      .bind(bound.userId)
+      .first();
+    expect(user.username_key).toBe(newName.toLowerCase());
+    expect(user.username).toBe(newName);
+
+    // No second, empty user was inserted for the new name.
+    const users = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE id = ? OR username_key = ?')
+      .bind(bound.userId, newName.toLowerCase())
+      .first();
+    expect(users.n).toBe(1);
+
+    // Pushes work again...
+    const pushAgain = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: { ratings: [{ gameId: '7702', stars: 2.5, updatedAt: Date.now() }] },
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(pushAgain.status).toBe(200);
+
+    // ...and reads under the new name return the restored corpus.
+    const read = await fetchWorker('GET', `/v1/users/${newName.toLowerCase()}/ratings`, {
+      headers: { 'cf-connecting-ip': '8.8.4.4' },
+    });
+    expect(read.status).toBe(200);
+    const data = await read.json();
+    expect(data.ratings.map((r) => r.gameId).sort()).toEqual(['7701', '7702']);
+  });
+
+  it('rename recovery rejects squatting a name held by another active user', async () => {
+    const oldName = nextUsername('squatOld');
+    const victim = await bindDevice({ username: oldName, canonical: oldName });
+    expect(victim.verifyResponse.status).toBe(200);
+
+    // Rename detected -> the victim's account is unverified.
+    await adminProfile({ username: oldName, canonical: oldName, notFound: true });
+    const stale = await bindDevice({ username: oldName, token: freshToken() });
+    expect(stale.verifyResponse.status).toBe(404);
+
+    // Another active user holds the target name.
+    const targetName = nextUsername('squatTarget');
+    const holder = await bindDevice({ username: targetName, canonical: targetName });
+    expect(holder.verifyResponse.status).toBe(200);
+
+    // The unverified device presents a valid challenge for the held name.
+    const attempt = await bindDevice({
+      username: targetName,
+      deviceId: victim.deviceId,
+      keyPair: victim.keyPair,
+    });
+    expect(attempt.verifyResponse.status).toBe(409);
+    expect((await attempt.verifyResponse.json()).error).toBe('username_taken');
+
+    // The holder keeps the name; the victim stays unverified; no token consumed.
+    const holderRow = await testEnv.DB
+      .prepare('SELECT username_key FROM users WHERE id = ?')
+      .bind(holder.userId)
+      .first();
+    expect(holderRow.username_key).toBe(targetName.toLowerCase());
+    const victimRow = await testEnv.DB
+      .prepare('SELECT username_key FROM users WHERE id = ?')
+      .bind(victim.userId)
+      .first();
+    expect(victimRow.username_key).toBeNull();
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(attempt.token)
+      .first();
+    expect(challenge.used_at).toBeNull();
+  });
+
+  it('a fresh device on a freed name still creates a genuinely new user', async () => {
+    const name = nextUsername('freed');
+    const original = await bindDevice({ username: name, canonical: name });
+    expect(original.verifyResponse.status).toBe(200);
+
+    // Rename detected -> the original account is unverified and keeps its data.
+    await adminProfile({ username: name, canonical: name, notFound: true });
+    const stale = await bindDevice({ username: name, token: freshToken() });
+    expect(stale.verifyResponse.status).toBe(404);
+
+    // The freed name resolves again; a fresh device binds it as a NEW user.
+    await adminProfile({ username: name, canonical: name, tokens: [] });
+    const fresh = await bindDevice({ username: name, canonical: name });
+    expect(fresh.verifyResponse.status).toBe(200);
+    expect(fresh.userId).not.toBe(original.userId);
+
+    const originalRow = await testEnv.DB
+      .prepare('SELECT username_key FROM users WHERE id = ?')
+      .bind(original.userId)
+      .first();
+    expect(originalRow.username_key).toBeNull();
+  });
+
+  it('rate-limits /v1/verify per IP in addition to the signature gate', async () => {
+    const ip = '5.5.5.5';
+    const hourStart = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+    await testEnv.DB.prepare(
+      `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
+       ON CONFLICT(bucket) DO UPDATE SET count = ?`,
+    )
+      .bind(
+        `vf:${ip}:${hourStart}`,
+        hourStart,
+        VERIFY_PER_IP_PER_HOUR,
+        VERIFY_PER_IP_PER_HOUR,
+      )
+      .run();
+
+    const res = await postJson(
+      '/v1/verify',
+      { token: freshToken(), deviceId: nextDeviceId(), signature: 'AAAA' },
+      { 'cf-connecting-ip': ip },
+    );
+    expect(res.status).toBe(429);
+    expect((await res.json()).error).toBe('rate_limited');
+    expect(res.headers.get('retry-after')).toBeTruthy();
   });
 });
