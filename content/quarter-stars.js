@@ -2916,16 +2916,23 @@
       const scopeNow = accountKey();
       if (scopeNow && scopeAtLastScan !== scopeNow) {
         scopeAtLastScan = scopeNow;
-        document.querySelectorAll('[data-qs-native]').forEach(f => {
-          const gid = f.dataset.qsNative;
-          if (!/^\d+$/.test(String(gid))) return;
-          const checked = f.querySelector('input.star-radio:checked');
-          const native = checked ? (parseFloat(checked.value) || 0) / 2 : 0;
-          Promise.resolve(initGame(gid, native)).catch(err => console.error(LOG, 're-init after scope resolve failed:', err));
-        });
+        // v1.13.35: migrate the unscoped keys BEFORE the re-init. The old order
+        // re-read the (still empty) scoped key and overwrote a just-restored exact
+        // value with the floored server value.
+        const reinitScoped = () => {
+          document.querySelectorAll('[data-qs-native]').forEach(f => {
+            const gid = f.dataset.qsNative;
+            if (!/^\d+$/.test(String(gid))) return;
+            const checked = f.querySelector('input.star-radio:checked');
+            const native = checked ? (parseFloat(checked.value) || 0) / 2 : 0;
+            Promise.resolve(initGame(gid, native)).catch(err => console.error(LOG, 're-init after scope resolve failed:', err));
+          });
+        };
         if (!migrationAttemptedWithAccount) {
           migrationAttemptedWithAccount = true;
-          migrateUnscopedStorage(() => {});
+          migrateUnscopedStorage(reinitScoped);
+        } else {
+          reinitScoped();
         }
       }
       // upgrade any new native widgets (Turbo navigation, modal opening, re-renders)
