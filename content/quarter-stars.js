@@ -2391,7 +2391,11 @@
         if (el.dataset.qsOrigCount == null) el.dataset.qsOrigCount = el.textContent;
         const orig = el.dataset.qsOrigCount;
         const n = parseInt((orig.match(/\d+/) || ['0'])[0], 10);
-        el.textContent = orig.replace(/\d+/, String(Math.max(0, n - hidden)));
+        // v1.13.32: write only on change - textContent assignment always queues a
+        // childList mutation, which would retrigger scan() through the document
+        // observer forever (one full scan per frame).
+        const next = orig.replace(/\d+/, String(Math.max(0, n - hidden)));
+        if (el.textContent !== next) el.textContent = next;
       });
     };
     const restoreShowingCount = () => {
