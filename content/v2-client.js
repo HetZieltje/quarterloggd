@@ -1,0 +1,166 @@
+/* Backloggd Quarter Stars — V2 thin client (content script, isolated world)
+ *
+ * Wave 2A: cross-user profile rendering.
+ * On /u/<username>/ pages this client asks the service worker for that
+ * username's exact quarter ratings (anonymous read tier; the SW owns the
+ * cache, the sharing checks and ALL server I/O — the content script never
+ * holds keys and never fetches the API directly) and paints the fetched
+ * values into the page's EXISTING star widgets through the shared geometry
+ * path (content/v2-geometry.js). No elements are added or removed; the site
+ * UI stays untouched.
+ *
+ * Failure semantics (binding): unregistered target, sharing off, show-others
+ * off, or an unreachable server all leave the page looking exactly like V1.
+ * Fetched star values are clamped to valid quarters before rendering (defense
+ * in depth — the SW already sanitizes). Non-profile pages: nothing happens.
+ *
+ * The own profile stays V1's territory: when quarter-stars.js's
+ * isOwnProfileSurface() gate is true, the V1 storage path owns the rows and
+ * this client deliberately does not paint server values over them.
+ */
+(() => {
+  'use strict';
+  if (window.__bgdQS2ClientLoaded) return;
+  window.__bgdQS2ClientLoaded = true;
+
+  const LOG = '[BQD]';
+  const EXT_VERSION = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest)
+    ? chrome.runtime.getManifest().version
+    : 'dev';
+  // Same charset the server enforces before any URL interpolation (5.1).
+  const USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+  // Same shape the read tier validates for game ids (section 7).
+  const GAME_ID_RE = /^\d{1,12}$/;
+
+  // The shared geometry path (content/v2-geometry.js, first file of the
+  // isolated-world array). A missing object means nothing to paint with:
+  // every render path degrades to "page looks exactly like V1".
+  const geom = window.__bgdQSGeometry;
+
+  // gameId -> clamped stars for the CURRENT profile; null until the SW answers.
+  let fetched = null;
+  // Monotonic request id: a Turbo navigation invalidates in-flight responses.
+  let reqSeq = 0;
+
+  // V1's own-surface gate (quarter-stars.js exposes it for live probing). The
+  // own profile is painted from local storage by V1; painting server values
+  // over it could fight the storage path, so the client stays out. When the
+  // gate cannot be evaluated the conservative answer is "own" (never paint).
+  function ownSurface() {
+    const dbg = window.__bgdQSDebug;
+    if (!dbg || typeof dbg.isOwnProfileSurface !== 'function') return true;
+    try { return !!dbg.isOwnProfileSurface(); } catch (_) { return true; }
+  }
+
+  // The /u/<username> segment of the current page, charset-validated; null on
+  // non-profile pages or invalid names (nothing is requested for those).
+  function profileUsername() {
+    const m = /^\/u\/([^/?#]+)/.exec(location.pathname);
+    if (!m) return null;
+    // Surface#3 parity: malformed percent-encoding must not throw out of the
+    // extraction — fall back to the raw segment instead.
+    let name;
+    try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; }
+    return USERNAME_RE.test(name) ? name : null;
+  }
+
+  // Defense in depth: clamp a fetched value to a valid quarter before it ever
+  // reaches the renderer. Any positive finite number snaps onto the 0.25 grid
+  // and into [0.25, 5]; anything else cannot represent a rating (null).
+  // Strict type gate first — same contract as V1's validStoredStars: Number()
+  // coercion would admit true, '4.25', ['4.25'] and render them as ratings.
+  function clampQuarter(value) {
+    const n = typeof value === 'number' ? value : NaN;
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const q = Math.round(n * 4) / 4;
+    return Math.min(5, Math.max(0.25, q));
+  }
+
+  // One SW round trip. Every failure mode (no worker, lastError, malformed
+  // response) resolves to null so the caller can leave the page at V1.
+  function requestRatings(username) {
+    return new Promise(resolve => {
+      let settled = false;
+      const done = v => { if (!settled) { settled = true; resolve(v); } };
+      try {
+        chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username }, resp => {
+          if (chrome.runtime.lastError) { done(null); return; }
+          done(resp && typeof resp === 'object' ? resp : null);
+        });
+      } catch (_) { done(null); }
+    });
+  }
+
+  // Paint every static row whose game resolves into the fetched map. Rows
+  // inside tippy poppers / the hidden template resolve to null and stay
+  // untouched; the geometry helper is idempotent, so re-painting is free.
+  function renderRows() {
+    if (!fetched || !fetched.size || !geom) return;
+    if (ownSurface()) return; // V1 storage path owns the own profile
+    document.querySelectorAll('.star-ratings-static').forEach(row => {
+      const gameId = geom.rowGameId(row);
+      if (gameId == null) return;
+      const stars = fetched.get(gameId);
+      if (stars != null) geom.fixStaticRow(row, stars);
+    });
+  }
+
+  async function load() {
+    const username = profileUsername();
+    if (!username) return; // non-profile page: nothing happens
+    const req = ++reqSeq;
+    const resp = await requestRatings(username);
+    if (req !== reqSeq) return; // a newer navigation owns the page now
+    // Failure (unregistered, sharing off, show-others off, server down) or a
+    // malformed response: the page keeps the V1 render untouched.
+    if (!resp || resp.ok !== true || !Array.isArray(resp.ratings)) return;
+    const map = new Map();
+    resp.ratings.forEach(rec => {
+      if (!rec || typeof rec !== 'object') return;
+      const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
+      if (!GAME_ID_RE.test(gameId)) return;
+      const stars = clampQuarter(rec.stars);
+      if (stars != null) map.set(gameId, stars);
+    });
+    fetched = map;
+    renderRows();
+    if (map.size) console.log(LOG, 'v2-client: rendered', map.size, 'fetched rating(s) for /u/' + username + '/');
+  }
+
+  // Turbo navigations swap the document under us: the fetched values belong to
+  // the OLD profile, so drop them and re-request for the new pathname.
+  document.addEventListener('turbo:load', () => { fetched = null; load(); });
+  // Lazy-rendered rows (pagination / infinite scroll) arrive as childList
+  // additions; re-paint only when a real static row actually appeared.
+  const rowMo = new MutationObserver(records => {
+    if (!fetched || !fetched.size || ownSurface()) return;
+    let relevant = false;
+    for (const rec of records) {
+      for (const node of rec.addedNodes) {
+        if (node.nodeType !== 1 || !node.querySelectorAll) continue;
+        if (node.classList && node.classList.contains('star-ratings-static')) { relevant = true; break; }
+        if (node.querySelector('.star-ratings-static')) { relevant = true; break; }
+      }
+      if (relevant) break;
+    }
+    if (relevant) renderRows();
+  });
+  rowMo.observe(document.documentElement, { childList: true, subtree: true });
+  // Pixel clip widths go stale on resize / font swap — re-measure (same rule
+  // as V1's scan-on-resize).
+  window.addEventListener('resize', () => renderRows());
+
+  // Debug hook for the V2 CDP section and live probing (isolated world;
+  // distinct name from the V1 __bgdQS / __bgdQSDebug hooks).
+  window.__bgdQS2Client = {
+    profileUsername: profileUsername,
+    clampQuarter: clampQuarter,
+    renderRows: renderRows,
+    load: load,
+    fetched: () => fetched,
+    ownSurface: ownSurface,
+  };
+
+  console.log(LOG, 'v2-client loaded v' + EXT_VERSION + ' on', location.pathname);
+  load();
+})();
