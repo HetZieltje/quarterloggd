@@ -29,6 +29,9 @@
   const PROFILE_CACHE_NEGATIVE_MS = 60 * 1000;
   const QUEUE_CAP = 5000;
   const profileCache = new Map();
+  // username (lowercased) -> resolved user id, so a later lookup can use the
+  // id-keyed cache entry before the request is made.
+  const profileIds = new Map();
 
   function http(serverUrl, path, opts) {
     return fetchJson(serverUrl, path, Object.assign({ fetchImpl: fetchImpl }, opts || {}));
@@ -145,6 +148,14 @@
 
   async function disconnect() {
     const account = await store.getActiveAccount();
+    const device = account ? await store.getDevice(account) : null;
+    if (device) {
+      // Best effort: revoke this device server-side too, but a local
+      // disconnect must still succeed when the server is unreachable.
+      try {
+        await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(device.deviceId));
+      } catch (_) { /* ignore: local disconnect proceeds */ }
+    }
     if (account) await store.clearDevice(account);
     await store.setActiveAccount(null);
     await store.clearPending();
@@ -265,17 +276,38 @@
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_username' };
     const settings = await store.getSettings();
     if (!settings.showOthers) return { ok: true, ratings: [], disabled: true };
-    const cacheKey = username.toLowerCase();
-    const cached = profileCache.get(cacheKey);
+    const usernameKey = username.toLowerCase();
+    // Fast path: once a lookup resolved a user id, key the cache on it so a
+    // renamed/reused username cannot inherit somebody else's cached ratings.
+    const knownId = profileIds.get(usernameKey);
+    const lookupKey = knownId ? 'user:' + knownId : 'username:' + usernameKey;
+    const cached = profileCache.get(lookupKey);
     if (cached && now() - cached.at < cached.ttl) {
       return { ok: true, ratings: cached.ratings, cached: true };
     }
-    const res = await http(settings.serverUrl, '/v1/users/' + encodeURIComponent(username) + '/ratings', { method: 'GET' });
+    const account = await store.getActiveAccount();
+    const device = account ? await store.getDevice(account) : null;
+    const path = '/v1/users/' + encodeURIComponent(username) + '/ratings';
+    // Bound installs use the signed read tier (higher server limits); only an
+    // unbound install falls back to the anonymous lookup.
+    const res = device
+      ? await engine.signedRequest(device, 'GET', path)
+      : await http(settings.serverUrl, path, { method: 'GET' });
     if (res.status === 404) {
-      profileCache.set(cacheKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
+      profileCache.set(lookupKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
       return { ok: true, ratings: [], cached: false };
     }
     if (!res.ok) return { ok: false, error: apiError(res, 'profile_lookup_failed') };
+    const userId = res.json && res.json.userId;
+    const hasUserId = userId !== undefined && userId !== null && String(userId) !== '';
+    if (hasUserId) profileIds.set(usernameKey, String(userId));
+    // Key on the resolved user id when the read-tier response provides one;
+    // otherwise fall back to the lowercased username.
+    const cacheKey = hasUserId ? 'user:' + String(userId) : 'username:' + usernameKey;
+    const resolved = profileCache.get(cacheKey);
+    if (resolved && now() - resolved.at < resolved.ttl) {
+      return { ok: true, ratings: resolved.ratings, cached: true };
+    }
     const raw = res.json && Array.isArray(res.json.ratings) ? res.json.ratings : [];
     const ratings = raw.map(sanitizeProfileRating).filter(function (r) { return !!r; });
     profileCache.set(cacheKey, { at: now(), ttl: PROFILE_CACHE_POSITIVE_MS, ratings: ratings });

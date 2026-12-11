@@ -147,3 +147,83 @@ test('qs2_getProfileRatings validates, clamps and caches', async function () {
     { ok: false, error: 'invalid_username' }
   );
 });
+
+test('profile cache keys on the resolved user id when the read tier returns one', async function () {
+  let calls = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        calls++;
+        return { status: 200, body: { userId: 42, ratings: [{ gameId: '111', stars: 4 }] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  const router = makeRouter(rig);
+  const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.equal(first.cached, false);
+  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterstar' });
+  assert.equal(second.cached, true);
+  assert.equal(calls, 1);
+});
+
+test('profile lookup uses the signed read tier when a device is bound', async function () {
+  const calls = [];
+  const rig = createRig({
+    fetch: async function (call) {
+      calls.push(call);
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  const lookup = calls.find(function (c) { return c.url.indexOf('/v1/users/') >= 0; });
+  assert.ok(lookup);
+  assert.equal(lookup.headers['X-QS-Device'], 'd1');
+  assert.ok(lookup.headers['X-QS-Signature']);
+});
+
+test('profile lookup stays anonymous when unbound', async function () {
+  const calls = [];
+  const rig = createRig({
+    fetch: async function (call) {
+      calls.push(call);
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  const router = makeRouter(rig);
+  await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  const lookup = calls.find(function (c) { return c.url.indexOf('/v1/users/') >= 0; });
+  assert.ok(lookup);
+  assert.equal(lookup.headers['X-QS-Device'], undefined);
+});
+
+test('qs2_disconnect best-effort revokes the server device before clearing locally', async function () {
+  const calls = [];
+  const rig = createRig({
+    fetch: async function (call) {
+      calls.push(call);
+      return { status: 200, body: { ok: true } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  assert.deepEqual(await router.handle({ type: 'qs2_disconnect' }), { ok: true });
+  const revoke = calls.find(function (c) { return c.method === 'DELETE'; });
+  assert.ok(revoke);
+  assert.ok(revoke.url.indexOf('/v1/devices/d1') >= 0);
+  assert.equal(await rig.store.getDevice('acct'), null);
+  assert.equal(await rig.store.getActiveAccount(), null);
+});
+
+test('qs2_disconnect still clears locally when the server is unreachable', async function () {
+  const rig = createRig({
+    fetch: async function () { throw new Error('network_down'); },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  assert.deepEqual(await router.handle({ type: 'qs2_disconnect' }), { ok: true });
+  assert.equal(await rig.store.getDevice('acct'), null);
+  assert.equal(await rig.store.getActiveAccount(), null);
+});
