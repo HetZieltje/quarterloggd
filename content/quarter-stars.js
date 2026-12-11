@@ -2308,8 +2308,16 @@
   }
   function writeAppliedMap(map) {
     try {
-      if (!Object.keys(map).length) sessionStorage.removeItem(APPLIED_INTENT_KEY);
-      else sessionStorage.setItem(APPLIED_INTENT_KEY, JSON.stringify(map));
+      // v1.13.26: TTL ownership lives here - never persist an expired entry, and
+      // drop the key entirely when nothing live remains.
+      const now = Date.now();
+      const live = {};
+      Object.keys(map).forEach(k => {
+        const e = map[k];
+        if (e && typeof e === 'object' && now - (e.at || 0) < APPLIED_TTL) live[k] = e;
+      });
+      if (!Object.keys(live).length) sessionStorage.removeItem(APPLIED_INTENT_KEY);
+      else sessionStorage.setItem(APPLIED_INTENT_KEY, JSON.stringify(live));
     } catch (_) {}
   }
   function setAppliedFilter(url, value) {
@@ -2329,7 +2337,6 @@
     const exact = map[location.pathname + location.search];
     return exact ? validStoredStars(exact.value) : null;
   }
-  function clearAppliedFilter() { try { sessionStorage.removeItem(APPLIED_INTENT_KEY); } catch (_) {} }
   // v1.13.23: one normalized comparison for every applied-record check: the
   // record always carries the ?qs URL it was written for, so ?qs is removed and
   // the remaining query is sorted before comparing.
