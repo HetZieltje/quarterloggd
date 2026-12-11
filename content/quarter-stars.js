@@ -2384,10 +2384,13 @@
     // keep counting the cards the exact filter hides. Only the existing text is
     // changed; the original is stored and put back when the filter is left.
     const showingCounts = () => [...document.querySelectorAll('p.subtitle-text')]
-      .filter(el => /Showing\s+\d+\s+games?/i.test(el.textContent || ''));
+      .filter(el => !el.closest('.modal') && /Showing\s+\d+\s+games?/i.test(el.textContent || ''));
     const updateShowingCount = () => {
       const hidden = document.querySelectorAll('#user_games .col-cus-user-games[data-qs-rating-hidden]').length;
       showingCounts().forEach(el => {
+        // v1.13.33: if the site rewrote the paragraph since our last write, its
+        // new text is the new original - never subtract from a stale one.
+        if (el.dataset.qsLastCount != null && el.textContent !== el.dataset.qsLastCount) el.dataset.qsOrigCount = el.textContent;
         if (el.dataset.qsOrigCount == null) el.dataset.qsOrigCount = el.textContent;
         const orig = el.dataset.qsOrigCount;
         const n = parseInt((orig.match(/\d+/) || ['0'])[0], 10);
@@ -2395,13 +2398,15 @@
         // childList mutation, which would retrigger scan() through the document
         // observer forever (one full scan per frame).
         const next = orig.replace(/\d+/, String(Math.max(0, n - hidden)));
-        if (el.textContent !== next) el.textContent = next;
+        if (el.textContent !== next) { el.textContent = next; el.dataset.qsLastCount = next; }
       });
     };
     const restoreShowingCount = () => {
       document.querySelectorAll('[data-qs-orig-count]').forEach(el => {
-        el.textContent = el.dataset.qsOrigCount;
+        // v1.13.33: only put the original back if our text is still displayed
+        if (el.dataset.qsLastCount == null || el.textContent === el.dataset.qsLastCount) el.textContent = el.dataset.qsOrigCount;
         delete el.dataset.qsOrigCount;
+        delete el.dataset.qsLastCount;
       });
     };
     // v1.9.2: restore DOCUMENT-wide (a retained/morphed node may have left

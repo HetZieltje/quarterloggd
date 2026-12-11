@@ -1,6 +1,8 @@
-// Generates the extension icons: a quarter-filled star, matching the original
-// palette (dark navy background #20222d, red star #e05c5c).
-// Pure Node (zlib only) so it runs anywhere: node dev/make-icons.js
+// Generates the extension icons from the ACTUAL Backloggd star glyph:
+// dev/star-mask.b64 is a 128x128 alpha mask of the site's FontAwesome U+F005
+// star, captured from the live rating widget. The logo is a rounded navy square
+// with the star's left quarter filled solid and the rest dimmed.
+// Pure Node (zlib only): node dev/make-icons.js
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -49,97 +51,65 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
-function starPoints(size, rFactor) {
-  const R = size * rFactor;
-  const inner = R * 0.45;
-  const cy = size / 2 + R * 0.0955;
-  const pts = [];
-  for (let i = 0; i < 10; i++) {
-    const ang = -Math.PI / 2 + i * Math.PI / 5;
-    const rad = i % 2 ? inner : R;
-    pts.push([size / 2 + rad * Math.cos(ang), cy + rad * Math.sin(ang)]);
-  }
-  return pts;
-}
-function inPolygon(px, py, pts) {
-  let inside = false;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const [xi, yi] = pts[i];
-    const [xj, yj] = pts[j];
-    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
-}
-function distToSegment(px, py, ax, ay, bx, by) {
-  const dx = bx - ax, dy = by - ay;
-  const len2 = dx * dx + dy * dy;
-  const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
-  const qx = ax + t * dx, qy = ay + t * dy;
-  return Math.hypot(px - qx, py - qy);
+const maskPath = path.join(__dirname, 'star-mask.b64');
+if (!fs.existsSync(maskPath)) throw new Error('dev/star-mask.b64 is missing');
+const MASK = Buffer.from(fs.readFileSync(maskPath, 'utf8').trim(), 'base64');
+if (MASK.length !== 128 * 128) throw new Error('star mask must be 128x128, got ' + MASK.length);
+
+function maskAt(u, v) {
+  const x = Math.min(127, Math.max(0, u * 127));
+  const y = Math.min(127, Math.max(0, v * 127));
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const x1 = Math.min(127, x0 + 1), y1 = Math.min(127, y0 + 1);
+  const fx = x - x0, fy = y - y0;
+  const a = MASK[y0 * 128 + x0] * (1 - fx) + MASK[y0 * 128 + x1] * fx;
+  const b = MASK[y1 * 128 + x0] * (1 - fx) + MASK[y1 * 128 + x1] * fx;
+  return (a * (1 - fy) + b * fy) / 255;
 }
 function inRoundRect(x, y, size, r) {
   if (x < 0 || y < 0 || x > size || y > size) return false;
   const cx = Math.min(Math.max(x, r), size - r);
   const cy = Math.min(Math.max(y, r), size - r);
-  return (x - cx) ** 2 + (y - cy) ** 2 <= r * r || (x >= r && x <= size - r) || (y >= r && y <= size - r);
+  return (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
 }
-function draw(size, SS) {
-  const W = size * SS;
-  // Small sizes trade the dim ratio for contrast and thin the outline: at 16 px
-  // a 1 px outline otherwise swallows the quarter fill entirely.
-  const small = size <= 16;
-  const rFactor = small ? 0.42 : 0.40;
-  const dim = small ? 0.45 : DIM_RATIO;
-  const pts = starPoints(W, rFactor);
-  const stroke = Math.max(0.6, size * (small ? 0.028 : 0.045)) * SS / 2;
-  const xmin = W / 2 - W * rFactor * Math.sin(2 * Math.PI / 5);
-  const width = 2 * W * rFactor * Math.sin(2 * Math.PI / 5);
-  const rr = W * 0.19;
-  const hi = Buffer.alloc(W * W * 4);
-  for (let y = 0; y < W; y++) {
-    for (let x = 0; x < W; x++) {
-      let col;
-      if (!inRoundRect(x + 0.5, y + 0.5, W, rr)) col = [0, 0, 0, 0];
-      else {
-        let r = BG[0], g = BG[1], b = BG[2];
-        const inside = inPolygon(x + 0.5, y + 0.5, pts);
-        if (inside) {
-          if (x + 0.5 < xmin + width * 0.25) { r = STAR[0]; g = STAR[1]; b = STAR[2]; }
-          else { r = Math.round(BG[0] * (1 - dim) + STAR[0] * dim); g = Math.round(BG[1] * (1 - dim) + STAR[1] * dim); b = Math.round(BG[2] * (1 - dim) + STAR[2] * dim); }
-        }
-        let edge = false;
-        for (let i = 0; i < pts.length && !edge; i++) {
-          const [ax, ay] = pts[i];
-          const [bx, by] = pts[(i + 1) % pts.length];
-          if (distToSegment(x + 0.5, y + 0.5, ax, ay, bx, by) <= stroke) edge = true;
-        }
-        if (edge) { r = STAR[0]; g = STAR[1]; b = STAR[2]; }
-        col = [r, g, b, 255];
-      }
-      const o = (y * W + x) * 4;
-      hi[o] = col[0]; hi[o + 1] = col[1]; hi[o + 2] = col[2]; hi[o + 3] = col[3];
-    }
-  }
-  // downsample
+function draw(size) {
+  const SS = size <= 16 ? 8 : 4;
+  const margin = size * 0.12;
+  const box = size - 2 * margin;
+  const dim = size <= 16 ? 0.40 : DIM_RATIO;
+  const rr = size * 0.19;
   const out = Buffer.alloc(size * size * 4);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       let r = 0, g = 0, b = 0, a = 0;
       for (let sy = 0; sy < SS; sy++) {
         for (let sx = 0; sx < SS; sx++) {
-          const o = ((y * SS + sy) * W + (x * SS + sx)) * 4;
-          const al = hi[o + 3] / 255;
-          r += hi[o] * al; g += hi[o + 1] * al; b += hi[o + 2] * al; a += hi[o + 3];
+          const px = x + (sx + 0.5) / SS;
+          const py = y + (sy + 0.5) / SS;
+          if (!inRoundRect(px, py, size, rr)) continue;
+          let cr = BG[0], cg = BG[1], cb = BG[2];
+          const u = (px - margin) / box;
+          const v = (py - margin) / box;
+          const cov = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? maskAt(u, v) : 0;
+          if (cov > 0) {
+            const k = u < 0.25 ? 1 : dim;
+            const sr = BG[0] * (1 - k) + STAR[0] * k;
+            const sg = BG[1] * (1 - k) + STAR[1] * k;
+            const sb = BG[2] * (1 - k) + STAR[2] * k;
+            cr = cr * (1 - cov) + sr * cov;
+            cg = cg * (1 - cov) + sg * cov;
+            cb = cb * (1 - cov) + sb * cov;
+          }
+          r += cr; g += cg; b += cb; a += 255;
         }
       }
-      const n = SS * SS;
-      const aa = a / n;
       const o = (y * size + x) * 4;
+      const n = SS * SS;
       const wsum = a / 255 || 1;
       out[o] = Math.round(r / wsum);
       out[o + 1] = Math.round(g / wsum);
       out[o + 2] = Math.round(b / wsum);
-      out[o + 3] = Math.round(aa);
+      out[o + 3] = Math.round(a / n);
     }
   }
   return encodePng(size, size, out);
@@ -147,8 +117,8 @@ function draw(size, SS) {
 
 const dest = path.join(__dirname, '..', 'icons');
 fs.mkdirSync(dest, { recursive: true });
-for (const [size, ss] of [[16, 8], [48, 6], [128, 4]]) {
-  const png = draw(size, ss);
+for (const size of [16, 48, 128]) {
+  const png = draw(size);
   fs.writeFileSync(path.join(dest, `icon${size}.png`), png);
   console.log(`icons/icon${size}.png  ${png.length} bytes`);
 }
