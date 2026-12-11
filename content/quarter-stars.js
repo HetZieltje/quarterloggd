@@ -2388,23 +2388,25 @@
     const updateShowingCount = () => {
       const hidden = document.querySelectorAll('#user_games .col-cus-user-games[data-qs-rating-hidden]').length;
       showingCounts().forEach(el => {
-        // v1.13.33: if the site rewrote the paragraph since our last write, its
-        // new text is the new original - never subtract from a stale one.
-        if (el.dataset.qsLastCount != null && el.textContent !== el.dataset.qsLastCount) el.dataset.qsOrigCount = el.textContent;
-        if (el.dataset.qsOrigCount == null) el.dataset.qsOrigCount = el.textContent;
+        const shown = el.textContent;
+        // v1.13.34: track the last SEEN text on every pass (not only on write), so a
+        // site rewrite is adopted even when nothing was hidden yet.
+        if (el.dataset.qsLastCount != null && shown !== el.dataset.qsLastCount) el.dataset.qsOrigCount = shown;
+        if (el.dataset.qsOrigCount == null) el.dataset.qsOrigCount = shown;
         const orig = el.dataset.qsOrigCount;
         const n = parseInt((orig.match(/\d+/) || ['0'])[0], 10);
         // v1.13.32: write only on change - textContent assignment always queues a
         // childList mutation, which would retrigger scan() through the document
         // observer forever (one full scan per frame).
         const next = orig.replace(/\d+/, String(Math.max(0, n - hidden)));
-        if (el.textContent !== next) { el.textContent = next; el.dataset.qsLastCount = next; }
+        if (shown !== next) el.textContent = next;
+        el.dataset.qsLastCount = next;
       });
     };
     const restoreShowingCount = () => {
       document.querySelectorAll('[data-qs-orig-count]').forEach(el => {
-        // v1.13.33: only put the original back if our text is still displayed
-        if (el.dataset.qsLastCount == null || el.textContent === el.dataset.qsLastCount) el.textContent = el.dataset.qsOrigCount;
+        // v1.13.33/34: only put the original back if our text is still displayed
+        if (el.dataset.qsLastCount != null && el.textContent === el.dataset.qsLastCount) el.textContent = el.dataset.qsOrigCount;
         delete el.dataset.qsOrigCount;
         delete el.dataset.qsLastCount;
       });
