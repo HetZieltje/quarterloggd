@@ -6,7 +6,6 @@
 name = "qs-sync"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
-migrations_dir = "migrations"
 
 [vars]
 # Profile fetcher base URL (section 5.1 / 9). Override per environment with
@@ -22,6 +21,7 @@ crons = ["0 3 * * *"]
 binding = "DB"
 database_name = "qs_sync_db"
 database_id = "your-d1-database-id"
+migrations_dir = "migrations"
 
 # ---------------------------------------------------------------------------
 # Dev environment: separate local database so dev and tests never collide.
@@ -36,3 +36,4 @@ QS_BACKLOGGD_BASE_URL = "https://backloggd.com"
 binding = "DB"
 database_name = "qs_sync_db_dev"
 database_id = "your-d1-database-id-dev"
+migrations_dir = "migrations"

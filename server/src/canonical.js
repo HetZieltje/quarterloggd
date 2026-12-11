@@ -1,0 +1,149 @@
+// Canonical request strings and ECDSA P-256 / SHA-256 signing helpers
+//.
+//
+// Pure logic only: WebCrypto + string handling, no worker-only APIs, so the
+// same module runs under node:test and inside workerd.
+
+const encoder = new TextEncoder();
+
+/** Hex-encode a Uint8Array. */
+export function bytesToHex(bytes) {
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+/** sha256hex of raw bytes, lowercase hex string. */
+export async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+/** sha256hex of a string (UTF-8). */
+export async function sha256HexOfString(str) {
+  return sha256Hex(encoder.encode(str));
+}
+
+/** sha256hex("") - the body hash used for bodyless requests (DELETE/GET). */
+export function emptyBodyHash() {
+  // Precomputed sha256 of the empty string; stable across runtimes.
+  return 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+}
+
+/** Normalize a body into bytes: null/undefined -> empty, string -> UTF-8. */
+export function bodyToBytes(body) {
+  if (body == null) return new Uint8Array(0);
+  if (typeof body === 'string') return encoder.encode(body);
+  return body;
+}
+
+/**
+ * Build the request-signing canonical string (section 5.2):
+ *
+ *   canonical = METHOD \n pathAndQuery \n bodyHash \n timestamp \n nonce \n deviceId
+ *   bodyHash  = sha256hex(rawBody); sha256hex("") for bodyless requests
+ *
+ * @param {object} parts
+ * @param {string} parts.method        HTTP method (uppercased here)
+ * @param {string} parts.pathAndQuery  path + query exactly as sent on the wire
+ * @param {Uint8Array|string|null} parts.body raw body (null for bodyless)
+ * @param {string|number} parts.timestamp epoch ms, as sent in X-QS-Timestamp
+ * @param {string} parts.nonce
+ * @param {string} parts.deviceId
+ * @returns {Promise<string>}
+ */
+export async function buildRequestCanonical(parts) {
+  const bodyHash = await sha256Hex(bodyToBytes(parts.body));
+  return [
+    String(parts.method).toUpperCase(),
+    parts.pathAndQuery,
+    bodyHash,
+    String(parts.timestamp),
+    parts.nonce,
+    parts.deviceId,
+  ].join('\n');
+}
+
+/**
+ * Build the verify-signing canonical string (section 5.1 step 4):
+ *
+ *   verifyCanonical = "QS-VERIFY" \n token \n deviceId \n serverOrigin
+ *
+ * @returns {string}
+ */
+export function buildVerifyCanonical(token, deviceId, serverOrigin) {
+  return ['QS-VERIFY', token, deviceId, serverOrigin].join('\n');
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+const ECDSA_ALG = { name: 'ECDSA', hash: 'SHA-256' };
+
+/** Import an EC P-256 public JWK for verification. Throws on malformed keys. */
+export async function importPublicKey(jwk) {
+  return crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
+    'verify',
+  ]);
+}
+
+/** Import an EC P-256 private JWK (or CryptoKey) for signing. */
+export async function importPrivateKey(jwk) {
+  return crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
+    'sign',
+  ]);
+}
+
+/**
+ * Verify base64(ECDSA-P256-SHA256(canonical)) against a public JWK.
+ * Returns false for any malformed input instead of throwing.
+ */
+export async function verifySignature(jwk, canonical, signatureB64) {
+  try {
+    if (typeof signatureB64 !== 'string' || signatureB64.length === 0) return false;
+    const key = await importPublicKey(jwk);
+    const sig = base64ToBytes(signatureB64);
+    const data = encoder.encode(canonical);
+    return await crypto.subtle.verify(ECDSA_ALG, key, sig, data);
+  } catch {
+    return false;
+  }
+}
+
+/** Sign a canonical string with a private key (or private JWK); returns base64. */
+export async function signCanonical(key, canonical) {
+  const k =
+    typeof key === 'object' && key.kty
+      ? await importPrivateKey(key)
+      : key;
+  const sig = await crypto.subtle.sign(ECDSA_ALG, k, encoder.encode(canonical));
+  return bytesToBase64(new Uint8Array(sig));
+}
+
+/** Generate a fresh non-extractable-exportable EC P-256 keypair (tests/clients). */
+export async function generateKeyPair() {
+  return crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+    'sign',
+    'verify',
+  ]);
+}
+
+/** Export a CryptoKey to a public JWK object. */
+export async function exportPublicJwk(key) {
+  return crypto.subtle.exportKey('jwk', key);
+}
+
+/** Export a CryptoKey to a private JWK object. */
+export async function exportPrivateJwk(key) {
+  return crypto.subtle.exportKey('jwk', key);
+}

@@ -1,0 +1,29 @@
+// Applies the D1 migrations to the per-test-file isolated local database
+// before each route test file runs. Miniflare (used by @cloudflare/vitest-plugin)
+// does not apply migrations itself; wrangler does, outside the test pool.
+//
+// D1 exec() statement splitting is not comment-safe, so strip comments and
+// run each statement individually via prepare().run(). None of the migration
+// statements contain semicolons inside string literals, so splitting on ';'
+// is safe here.
+import { beforeAll } from 'vitest';
+import { env } from 'cloudflare:workers';
+
+import schemaSql from '../../migrations/0001-schema.sql?raw';
+import rateLimitsSql from '../../migrations/0002-rate-limits.sql?raw';
+
+function splitStatements(sql) {
+  return sql
+    .replace(/--[^\n]*/g, '')
+    .split(';')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+beforeAll(async () => {
+  for (const sql of [schemaSql, rateLimitsSql]) {
+    for (const stmt of splitStatements(sql)) {
+      await env.DB.prepare(stmt).run();
+    }
+  }
+});
