@@ -1264,7 +1264,9 @@
     // one syncMirrorRadio last wrote is a takeover too (same checked radio,
     // re-set value).
     const sent = mirror ? mirror.dataset.qsMirrorSent : null;
-    const carrierChanged = !!(mirror && mirror.checked && sent != null && mirror.value !== sent);
+    // v1.13.22: an unchecked carrier with a recorded sent value means the group was
+    // cleared under us (syncMirrorRadio always leaves the carrier checked).
+    const carrierChanged = !!(mirror && sent != null && (mirror.value !== sent || !mirror.checked));
     const reowned = carrierChanged || !!(checkedNow && checkedNow !== mirror);
     if (reowned && field.dataset.qsRadioSnapshot != null) delete field.dataset.qsRadioSnapshot;
     field.querySelectorAll('input[data-qs-mirror]').forEach(el => {
@@ -2321,6 +2323,7 @@
       const norm = u => {
         const x = new URL(u, location.origin);
         x.searchParams.delete('qs');
+        x.searchParams.sort(); // v1.13.22: parameter order is not significant
         return x.pathname + x.search;
       };
       let same = false;
