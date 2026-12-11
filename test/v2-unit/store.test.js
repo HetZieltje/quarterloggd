@@ -29,8 +29,9 @@ test('settings patch merges and rejects junk', async function () {
   assert.equal(settings.shareEnabled, false);
   settings = await rig.store.setLastError('boom');
   assert.equal(settings.lastError, 'boom');
-  settings = await rig.store.setLastPullAt(12345);
-  assert.equal(settings.lastPullAt, 12345);
+  await rig.store.setLastPullAt('acct', 12345);
+  assert.equal(await rig.store.getLastPullAt('acct'), 12345);
+  assert.equal(await rig.store.getLastPullAt('other'), 0);
 });
 
 test('parseStarsKey handles unscoped, scoped and underscore usernames', function () {

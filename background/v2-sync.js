@@ -21,6 +21,12 @@
   const BACKOFF_MAX_MS = 5 * 60 * 1000;
   const QUEUE_CAP = 5000;
   const BATCH_MAX = 500;
+  // A rejected queue entry retries with exponential backoff this many times,
+  // then stays queued (block-never-drop) but is no longer pushed.
+  const PUSH_MAX_ATTEMPTS = 8;
+  // 200 pages x 500 = the server's 100k per-user rating cap; hitting this means
+  // the pull was truncated and must be surfaced, not silently accepted.
+  const PULL_MAX_PAGES = 200;
   // Server tombstones are retained at least 90 days; a device that has not
   // pulled since then must ignore `since=` so it cannot miss deletes.
   const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
@@ -140,6 +146,12 @@
       }, delayMs);
     }
 
+    // Per-entry push backoff: 1 s, 2 s, 4 s ... capped at BACKOFF_MAX_MS.
+    function entryBackoffMs(attempts) {
+      const exp = Math.min(Math.max(0, attempts - 1), 16);
+      return Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * Math.pow(2, exp));
+    }
+
     function scheduleDrain(delayMs) {
       if (state === 'disabled') return;
       if (debounceTimer) clearTimer(debounceTimer);
@@ -186,8 +198,14 @@
       const devices = await store.listDevices();
       if (!devices.length) { setState('unbound'); return; }
       const active = await store.getActiveAccount();
-      if (active) await migrateIfNeeded(active);
-      await pull();
+      let migratedNow = false;
+      if (active) {
+        const migration = await migrateIfNeeded(active);
+        migratedNow = !!(migration && migration.ok);
+      }
+      // migrateIfNeeded already did a full pull and merged it; pulling again
+      // immediately would just repeat the same request.
+      if (!migratedNow) await pull();
       scheduleDrain(0);
     }
 
@@ -219,22 +237,26 @@
         syncedAt: null,
       };
       // Provenance is stamped in EVERY mode: local-mode edits must push
-      // correctly when the user later enables sync.
-      await store.setMeta(account, gameId, meta);
-      const settings = await store.getSettings();
-      if (settings.storageMode !== 'sync') return;
-      const res = await store.upsertQueue(account, gameId, {
-        stars: stars,
-        updatedAt: meta.updatedAt,
-        deviceId: meta.deviceId,
-      }, QUEUE_CAP);
-      if (!res.ok) {
-        // Block-never-drop: the queue keeps its 5000 entries; new edits are
-        // refused until a drain succeeds.
-        await store.setLastError('queue_full');
-        return;
-      }
-      scheduleDrain(DEBOUNCE_MS);
+      // correctly when the user later enables sync. The shared per-account
+      // lock keeps this meta write + queue upsert atomic against a pull-apply.
+      const queued = await store.withAccountLock(account, async function () {
+        await store.setMeta(account, gameId, meta);
+        const settings = await store.getSettings();
+        if (settings.storageMode !== 'sync') return false;
+        const res = await store.upsertQueue(account, gameId, {
+          stars: stars,
+          updatedAt: meta.updatedAt,
+          deviceId: meta.deviceId,
+        }, QUEUE_CAP);
+        if (!res.ok) {
+          // Block-never-drop: the queue keeps its 5000 entries; new edits are
+          // refused until a drain succeeds.
+          await store.setLastError('queue_full');
+          return false;
+        }
+        return true;
+      });
+      if (queued) scheduleDrain(DEBOUNCE_MS);
     }
 
     async function processChanges(changes) {
@@ -251,6 +273,10 @@
         const parsed = store.parseStarsKey(key);
         if (!parsed) continue;
         const change = changes[key];
+        // V1 <= 1.13.35 stored stars unscoped (bgd_qs_stars_<gameId>) and then
+        // migrated them to the account-scoped key, so both events can arrive.
+        // The unscoped event is stamped and queued under the empty account,
+        // which has no bound device: harmless bookkeeping that is never pushed.
         await handleEdit(parsed.account, parsed.gameId, change.oldValue, change.newValue);
       }
     }
@@ -311,7 +337,10 @@
         if (Array.isArray(page.ratings)) records.push.apply(records, page.ratings);
         cursor = page.more ? page.cursor : null;
         guard++;
-      } while (cursor && guard < 200);
+      } while (cursor && guard < PULL_MAX_PAGES);
+      // A cursor still set at the guard means the pull was truncated (the
+      // server caps one user at 100k ratings); callers must surface it.
+      if (cursor) return { ok: false, reason: 'ratings_guard' };
       return { ok: true, records: records };
     }
 
@@ -327,31 +356,35 @@
       // the future and permanently override newer honest values.
       const updatedAt = Math.min(rawAt, now());
       const deviceId = typeof rec.deviceId === 'string' ? rec.deviceId : '';
-      const meta = await store.getMeta(dev.account, gameId);
-      if (isNewer({ updatedAt: updatedAt, deviceId: deviceId }, meta)) {
-        await store.apply(dev.account, gameId, stars, {
-          updatedAt: updatedAt,
-          deviceId: deviceId,
-          syncedAt: now(),
-        });
-        return { applied: true };
-      }
-      if (meta && isNewer(meta, { updatedAt: updatedAt, deviceId: deviceId })) {
-        // Local value is newer than the server copy: make sure it is queued.
-        const q = await store.getQueue(dev.account);
-        if (!q[gameId]) {
-          const raw = await store.getStars(dev.account, gameId);
-          const localStars = raw === undefined || raw === null ? 0 : validStars(raw);
-          if (localStars !== null) {
-            await store.upsertQueue(dev.account, gameId, {
-              stars: localStars,
-              updatedAt: meta.updatedAt,
-              deviceId: meta.deviceId || null,
-            }, QUEUE_CAP);
+      // Shared per-account lock with handleEdit: the read-decide-write below
+      // must not interleave with a user edit's meta write.
+      return store.withAccountLock(dev.account, async function () {
+        const meta = await store.getMeta(dev.account, gameId);
+        if (isNewer({ updatedAt: updatedAt, deviceId: deviceId }, meta)) {
+          await store.apply(dev.account, gameId, stars, {
+            updatedAt: updatedAt,
+            deviceId: deviceId,
+            syncedAt: now(),
+          });
+          return { applied: true };
+        }
+        if (meta && isNewer(meta, { updatedAt: updatedAt, deviceId: deviceId })) {
+          // Local value is newer than the server copy: make sure it is queued.
+          const q = await store.getQueue(dev.account);
+          if (!q[gameId]) {
+            const raw = await store.getStars(dev.account, gameId);
+            const localStars = raw === undefined || raw === null ? 0 : validStars(raw);
+            if (localStars !== null) {
+              await store.upsertQueue(dev.account, gameId, {
+                stars: localStars,
+                updatedAt: meta.updatedAt,
+                deviceId: meta.deviceId || null,
+              }, QUEUE_CAP);
+            }
           }
         }
-      }
-      return { applied: false };
+        return { applied: false };
+      });
     }
 
     async function pull() {
@@ -365,15 +398,26 @@
         for (const dev of devices) {
           setState('pulling');
           const startedAt = now();
-          const current = await store.getSettings();
-          const retentionGap = !current.lastPullAt ||
-            startedAt - current.lastPullAt > TOMBSTONE_RETENTION_MS;
-          const since = retentionGap ? null : Math.max(0, current.lastPullAt - CLOCK_SKEW_MS);
+          const lastPullAt = await store.getLastPullAt(dev.account);
+          const retentionGap = !lastPullAt ||
+            startedAt - lastPullAt > TOMBSTONE_RETENTION_MS;
+          const since = retentionGap ? null : Math.max(0, lastPullAt - CLOCK_SKEW_MS);
           const page = await fetchAllRatings(dev, since);
-          if (!page.ok) { await fail(page.res, 'pull_failed'); return { ok: false }; }
+          if (!page.ok) {
+            if (page.reason === 'ratings_guard') {
+              // Truncated pull: keep the old watermark so the next pull retries
+              // from a safe point, and surface the condition.
+              await store.setLastError('ratings_guard');
+              setState('error');
+              scheduleRetry(nextBackoff());
+            } else {
+              await fail(page.res, 'pull_failed');
+            }
+            return { ok: false };
+          }
           setState('merging');
           for (const rec of page.records) await mergeRecord(dev, rec);
-          await store.setLastPullAt(startedAt);
+          await store.setLastPullAt(dev.account, startedAt);
           await store.setLastError(null);
           attempt = 0;
         }
@@ -392,7 +436,9 @@
 
     // Runs once per account on first sync-mode enable, after the V1 account is
     // resolved: pull the server first, server wins for games it knows, local
-    // V1 values without a server record are kept with updatedAt = 0 and queued.
+    // V1 values without a server record are kept and queued with a real
+    // timestamp. Stamping now() is safe there because there is no server row
+    // to clobber; updatedAt = 0 would be rejected by the server forever.
     async function migrateIfNeeded(account) {
       if (!account) return { skipped: 'no_account' };
       if (await store.isMigrated(account)) return { skipped: 'migrated' };
@@ -417,10 +463,11 @@
         if (stars === null || stars === 0) continue;
         const meta = await store.getMeta(account, gameId);
         if (meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0) continue;
-        await store.setMeta(account, gameId, { updatedAt: 0, deviceId: dev.deviceId, syncedAt: null });
+        const stamp = now();
+        await store.setMeta(account, gameId, { updatedAt: stamp, deviceId: dev.deviceId, syncedAt: null });
         const res = await store.upsertQueue(account, gameId, {
           stars: stars,
-          updatedAt: 0,
+          updatedAt: stamp,
           deviceId: dev.deviceId,
         }, QUEUE_CAP);
         if (!res.ok) {
@@ -461,11 +508,23 @@
         if (settings.storageMode !== 'sync') return { skipped: 'local' };
         const devices = await store.listDevices();
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
+        let nextRetryAt = 0;
         for (;;) {
           let pushedAny = false;
           for (const dev of devices) {
             const q = await store.getQueue(dev.account);
-            const ids = Object.keys(q);
+            const nowMs = now();
+            // Per-entry backoff: entries waiting for their retry are skipped,
+            // but their earliest retry time is remembered for the timer.
+            Object.keys(q).forEach(function (id) {
+              const e = q[id];
+              if (e && !e.dead && e.retryAt && (!nextRetryAt || e.retryAt < nextRetryAt)) nextRetryAt = e.retryAt;
+            });
+            const ids = Object.keys(q).filter(function (id) {
+              const e = q[id];
+              if (!e || e.dead) return false;
+              return !e.retryAt || e.retryAt <= nowMs;
+            });
             if (!ids.length) continue;
             const batchIds = ids.slice(0, BATCH_MAX);
             const batch = batchIds.map(function (gameId) {
@@ -475,30 +534,65 @@
             setState('pushing');
             const res = await signedRequest(dev, 'POST', '/v1/ratings', { ratings: batch });
             if (!res.ok) { await fail(res, 'push_failed'); return { ok: false }; }
-            const rejected = res.json && Array.isArray(res.json.rejected)
-              ? res.json.rejected.map(String)
-              : [];
-            const rejectedSet = new Set(rejected);
-            const done = batchIds.filter(function (id) { return !rejectedSet.has(id); }).map(function (gameId) {
+            // The server rejects with [{gameId, reason}]; key retries by the
+            // actual game id, not String(object) -> "[object Object]".
+            const rejectedByGame = new Map();
+            const rejectedRaw = res.json && Array.isArray(res.json.rejected) ? res.json.rejected : [];
+            rejectedRaw.forEach(function (entry) {
+              if (entry && typeof entry === 'object') {
+                const gameId = entry.gameId === undefined || entry.gameId === null ? '' : String(entry.gameId);
+                rejectedByGame.set(gameId, String(entry.reason || 'rejected'));
+              } else {
+                rejectedByGame.set(String(entry), 'rejected');
+              }
+            });
+            const done = [];
+            const retries = [];
+            const reasons = new Set();
+            batchIds.forEach(function (gameId) {
               const e = q[gameId];
-              return {
-                gameId: gameId,
-                entry: { stars: e.stars, updatedAt: e.updatedAt, deviceId: e.deviceId },
-              };
+              const snapshot = { stars: e.stars, updatedAt: e.updatedAt, deviceId: e.deviceId };
+              const reason = rejectedByGame.get(gameId);
+              if (reason === undefined) {
+                done.push({ gameId: gameId, entry: snapshot });
+                return;
+              }
+              reasons.add(reason);
+              const attempts = (Number(e.attempts) || 0) + 1;
+              if (attempts >= PUSH_MAX_ATTEMPTS) {
+                // Bounded retries: keep the entry (block-never-drop) but stop
+                // pushing it; its reason stays recorded on the entry.
+                retries.push({ gameId: gameId, entry: snapshot, patch: { attempts: attempts, dead: true, retryAt: null, lastError: reason } });
+              } else {
+                const retryAt = now() + entryBackoffMs(attempts);
+                if (!nextRetryAt || retryAt < nextRetryAt) nextRetryAt = retryAt;
+                retries.push({ gameId: gameId, entry: snapshot, patch: { attempts: attempts, retryAt: retryAt, lastError: reason } });
+              }
             });
             const removed = await store.removeQueueEntries(dev.account, done);
-            attempt = 0;
-            await store.setLastError(rejectedSet.size ? 'push_rejected' : null);
+            if (retries.length) await store.updateQueueEntries(dev.account, retries);
+            if (reasons.size) {
+              await store.setLastError('push_rejected: ' + Array.from(reasons).join(', '));
+            } else {
+              attempt = 0;
+              await store.setLastError(null);
+            }
             if (removed.removed > 0) pushedAny = true;
           }
           if (!pushedAny) break;
           // Dirty-flag re-drain: edits that arrived while pushing are queued.
           let remaining = false;
           for (const dev of devices) {
-            if (await store.queueSize(dev.account) > 0) { remaining = true; break; }
+            const q = await store.getQueue(dev.account);
+            const has = Object.keys(q).some(function (id) {
+              const e = q[id];
+              return e && !e.dead && (!e.retryAt || e.retryAt <= now());
+            });
+            if (has) { remaining = true; break; }
           }
           if (!remaining) break;
         }
+        if (nextRetryAt) scheduleRetry(Math.max(0, nextRetryAt - now()));
         setState('idle');
         return { ok: true };
       } catch (err) {
@@ -534,11 +628,12 @@
       if (!device && devices.length) device = devices[0];
       let queued = 0;
       for (const d of devices) queued += await store.queueSize(d.account);
+      const lastPullAt = device ? await store.getLastPullAt(device.account) : settings.lastPullAt;
       return {
         state: state,
         mode: settings.storageMode,
         lastError: settings.lastError,
-        lastPullAt: settings.lastPullAt,
+        lastPullAt: lastPullAt,
         queued: queued,
         device: device ? {
           account: device.account,
@@ -575,6 +670,8 @@
     BACKOFF_MAX_MS: BACKOFF_MAX_MS,
     QUEUE_CAP: QUEUE_CAP,
     BATCH_MAX: BATCH_MAX,
+    PUSH_MAX_ATTEMPTS: PUSH_MAX_ATTEMPTS,
+    PULL_MAX_PAGES: PULL_MAX_PAGES,
     TOMBSTONE_RETENTION_MS: TOMBSTONE_RETENTION_MS,
     CLOCK_SKEW_MS: CLOCK_SKEW_MS,
     PULL_ALARM: PULL_ALARM,
