@@ -3155,12 +3155,37 @@
   // v1.13.27: the site's log save is the one event that can confirm a modal
   // quarter. Two independent observations feed noteLogSave(): a capture-phase
   // submit listener (covers jQuery/form submits) and the MAIN-world fetch/XHR
-  // stamp `data-qs-log-save` written by bridge-main.js.
-  function noteLogSave(gameId, ratingRaw, source) {
+  // stamps `data-qs-log-save` written by bridge-main.js. A FAILED request undoes
+  // an optimistic confirmation (v1.13.28).
+  const lastConfirm = new Map(); // gid -> {stars, prevStars, rid, at}
+  function noteLogSave(gameId, ratingRaw, phase, rid, source) {
     const gid = String(gameId);
+    if (ratingRaw == null || ratingRaw === '') return; // Number(null) would read as 0
     const r = Number(ratingRaw);
     if (!/^\d+$/.test(gid) || !Number.isFinite(r) || r < 0 || r > 10) return;
     const stars = r / 2;
+    if (phase === 'fail') {
+      const rec = lastConfirm.get(gid);
+      if (!rec || rec.stars !== stars) return;
+      if (Date.now() - rec.at > 15000) { lastConfirm.delete(gid); return; }
+      // A fail only undoes the request it belongs to; the submit channel has no id.
+      if (rec.rid != null && rid != null && rec.rid !== rid) return;
+      lastConfirm.delete(gid);
+      const s = state.get(gid);
+      if (!s || Number(s.stars) !== stars) return;
+      storageGet(starsKey(gid)).then(res => {
+        if (!res.ok || res.value !== stars) return;
+        const s2 = state.get(gid);
+        if (!s2 || Number(s2.stars) !== stars) return;
+        storageRemove(starsKey(gid));
+        setStateStars(gid, rec.prevStars);
+        const mo2 = modalOptimistic.get(gid);
+        if (mo2 && mo2.confirmed === stars) delete mo2.confirmed;
+      });
+      console.log(LOG, 'log save FAILED for game', gid + ', undoing exact', stars);
+      return;
+    }
+    if (phase === 'start') return;
     const inModal = [...document.querySelectorAll('.qs-field[data-qs-modal="1"]')]
       .some(w => w.getAttribute('data-game-id') === gid);
     if (!inModal) return; // no modal session for this game
@@ -3169,6 +3194,7 @@
     // observation only confirms that exact value (a later click wins).
     if (mo && Number(mo.clicked) === stars) {
       mo.confirmed = stars;
+      lastConfirm.set(gid, { stars, prevStars: mo.prevStars, rid: rid == null ? null : rid, at: Date.now() });
       // Persist now: the site may navigate before the modal's hidden reconcile.
       storageSet(starsKey(gid), stars);
       staticRowStars.set(gid, stars);
@@ -3183,7 +3209,7 @@
     if (!m) return;
     const field = document.getElementById('modal-rating');
     const checked = field && field.querySelector('input[name="rating_modal"]:checked');
-    if (checked) noteLogSave(m[1], checked.value, 'submit');
+    if (checked) noteLogSave(m[1], checked.value, 'ok', null, 'submit');
   }, true);
   const logSaveMo = new MutationObserver(records => {
     records.forEach(rec => {
@@ -3191,7 +3217,10 @@
       const raw = document.documentElement.getAttribute('data-qs-log-save');
       try { document.documentElement.removeAttribute('data-qs-log-save'); } catch (_) {}
       if (!raw) return;
-      try { const d = JSON.parse(raw); noteLogSave(d.gameId, d.rating, 'bridge'); } catch (_) {}
+      try {
+        const d = JSON.parse(raw);
+        noteLogSave(d.gameId, d.rating, d.phase || 'ok', d.rid != null ? d.rid : null, 'bridge');
+      } catch (_) {}
     });
   });
   logSaveMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-qs-log-save'] });

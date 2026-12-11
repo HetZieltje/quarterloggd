@@ -154,24 +154,37 @@
         try { return decodeURIComponent(m[1].replace(/\+/g, ' ')); } catch (_) { return m[1]; }
       } catch (_) { return null; }
     }
-    function stamp(url, body) {
+    function stamp(url, body, phase, rid) {
       try {
-        var m = /\/log\/(\d+)(?:[/?#]|$)/.exec(String(url || ''));
+        var m = /\/log\/(\d+)(?:[/?#.]|$)/.exec(String(url || ''));
         if (!m) return;
         document.documentElement.setAttribute('data-qs-log-save',
-          JSON.stringify({ gameId: m[1], rating: ratingOf(body), at: Date.now() }));
+          JSON.stringify({ gameId: m[1], rating: ratingOf(body), phase: phase, rid: rid, at: Date.now() }));
       } catch (_) {}
     }
+    var seq = 0;
     try {
       var origFetch = window.fetch;
       if (typeof origFetch === 'function') {
         window.fetch = function (input, init) {
+          var url = null, body = null, rid = null;
           try {
-            var url = typeof input === 'string' ? input : (input && input.url);
+            url = typeof input === 'string' ? input : (input && input.url);
+            body = init && init.body;
             var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-            if (method === 'POST' && /\/log\/\d+/.test(String(url))) stamp(url, init && init.body);
+            if (method === 'POST' && /\/log\/\d+/.test(String(url))) { rid = ++seq; stamp(url, body, 'start', rid); }
           } catch (_) {}
-          return origFetch.apply(this, arguments);
+          var p = origFetch.apply(this, arguments);
+          if (rid != null) {
+            try {
+              p.then(function (res) {
+                try { stamp(url, body, res && res.ok ? 'ok' : 'fail', rid); } catch (_) {}
+              }, function () {
+                try { stamp(url, body, 'fail', rid); } catch (_) {}
+              });
+            } catch (_) {}
+          }
+          return p;
         };
       }
     } catch (_) {}
@@ -183,9 +196,18 @@
         return origOpen.apply(this, arguments);
       };
       XMLHttpRequest.prototype.send = function (body) {
+        var rid = null, url = null;
         try {
-          if (this.__qsMethod === 'POST' && /\/log\/\d+/.test(String(this.__qsUrl || ''))) stamp(this.__qsUrl, body);
+          url = this.__qsUrl;
+          if (this.__qsMethod === 'POST' && /\/log\/\d+/.test(String(url || ''))) { rid = ++seq; stamp(url, body, 'start', rid); }
         } catch (_) {}
+        if (rid != null) {
+          try {
+            this.addEventListener('loadend', function () {
+              try { stamp(url, body, this.status >= 200 && this.status < 400 ? 'ok' : 'fail', rid); } catch (_) {}
+            });
+          } catch (_) {}
+        }
         return origSend.apply(this, arguments);
       };
     } catch (_) {}
