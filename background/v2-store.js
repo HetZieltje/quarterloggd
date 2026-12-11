@@ -1,0 +1,420 @@
+// V2 storage layer.
+//
+// V1 stars keys (`bgd_qs_stars_<acct>_<gameId>`) stay the display source of
+// truth so V1 code is untouched. This module owns every V2-namespaced key and
+// the ONE apply() helper through which all v2-originated writes to V1 stars
+// keys go: a single chrome.storage.local.set of {starsKey, metaKey, applyMarker}
+// (a tombstone writes the marker first, then removes the stars key, so the
+// change event always finds a marker).
+//
+// No bundler: the file is a plain script that also works under Node's CommonJS
+// require for the unit tests.
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.QS2Store = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const PREFIX = 'bgd_qs2_';
+  const SETTINGS_KEY = PREFIX + 'settings';
+  const PENDING_KEY = PREFIX + 'pending_challenge';
+  const ACTIVE_KEY = PREFIX + 'active_account';
+  const DEFAULT_SERVER_URL = 'http://localhost:8787';
+  // Apply markers are short-lived: a storage event is delivered promptly after
+  // the write, so anything older than this is stale bookkeeping, not an echo.
+  const ECHO_TTL_MS = 30000;
+
+  const DEFAULT_SETTINGS = Object.freeze({
+    storageMode: 'local', // 'local' | 'sync'
+    showOthers: true,
+    shareEnabled: true,
+    lastPullAt: 0,
+    lastError: null,
+    // The API origin is deploy-time configuration; localhost is the dev default
+    // (manifest host_permissions documents the same value).
+    serverUrl: DEFAULT_SERVER_URL,
+  });
+
+  function normalizeSettings(raw) {
+    const s = Object.assign({}, DEFAULT_SETTINGS);
+    if (!raw || typeof raw !== 'object') return s;
+    if (raw.storageMode === 'sync' || raw.storageMode === 'local') s.storageMode = raw.storageMode;
+    if (typeof raw.showOthers === 'boolean') s.showOthers = raw.showOthers;
+    if (typeof raw.shareEnabled === 'boolean') s.shareEnabled = raw.shareEnabled;
+    if (Number.isFinite(raw.lastPullAt) && raw.lastPullAt > 0) s.lastPullAt = raw.lastPullAt;
+    if (raw.lastError === null || typeof raw.lastError === 'string') s.lastError = raw.lastError;
+    if (typeof raw.serverUrl === 'string' && /^https?:\/\//.test(raw.serverUrl)) {
+      s.serverUrl = raw.serverUrl.replace(/\/+$/, '');
+    }
+    return s;
+  }
+
+  // V1 key shapes (content/quarter-stars.js): the account scope is
+  // encodeURIComponent(username) and is empty before identity resolution /
+  // in the harness. The game id is always numeric, so splitting at the LAST
+  // underscore is unambiguous even when the username contains '_'.
+  function starsKey(account, gameId) {
+    return 'bgd_qs_stars_' + (account ? account + '_' : '') + gameId;
+  }
+  function logKey(account, gameId) {
+    return 'bgd_qs_log_' + (account ? account + '_' : '') + gameId;
+  }
+  function metaKey(account, gameId) { return PREFIX + 'meta_' + account + '_' + gameId; }
+  function queueKey(account) { return PREFIX + 'queue_' + account; }
+  function devKey(account) { return PREFIX + 'dev_' + account; }
+  function migratedKey(account) { return PREFIX + 'migrated_' + account; }
+  function applyKey(account) { return PREFIX + 'apply_' + account; }
+
+  function parseStarsKey(key) {
+    if (typeof key !== 'string' || key.indexOf('bgd_qs_stars_') !== 0) return null;
+    const rest = key.slice('bgd_qs_stars_'.length);
+    let m = /^(.+)_(\d+)$/.exec(rest);
+    if (m) return { account: m[1], gameId: m[2] };
+    m = /^(\d+)$/.exec(rest);
+    if (m) return { account: '', gameId: m[1] };
+    return null;
+  }
+
+  function createStore(options) {
+    const opts = options || {};
+    const chromeApi = opts.chrome || (typeof chrome !== 'undefined' ? chrome : null);
+    const now = opts.now || function () { return Date.now(); };
+    if (!chromeApi || !chromeApi.storage || !chromeApi.storage.local) {
+      throw new Error('chrome.storage.local unavailable');
+    }
+    const local = chromeApi.storage.local;
+    const runtimeError = function () {
+      return chromeApi.runtime && chromeApi.runtime.lastError ? chromeApi.runtime.lastError : null;
+    };
+
+    function get(keys) {
+      return new Promise(function (resolve, reject) {
+        local.get(keys, function (items) {
+          const err = runtimeError();
+          if (err) reject(new Error(err.message));
+          else resolve(items || {});
+        });
+      });
+    }
+    function set(items) {
+      return new Promise(function (resolve, reject) {
+        local.set(items, function () {
+          const err = runtimeError();
+          if (err) reject(new Error(err.message));
+          else resolve();
+        });
+      });
+    }
+    function remove(keys) {
+      return new Promise(function (resolve, reject) {
+        local.remove(keys, function () {
+          const err = runtimeError();
+          if (err) reject(new Error(err.message));
+          else resolve();
+        });
+      });
+    }
+
+    // Storage read-modify-write operations from different events can interleave
+    // at await points inside one service worker; a per-key promise chain keeps
+    // each logical update atomic.
+    const locks = new Map();
+    function withLock(name, fn) {
+      const prev = locks.get(name) || Promise.resolve();
+      const next = prev.then(fn, fn);
+      locks.set(name, next.then(function () {}, function () {}));
+      return next;
+    }
+
+    /* ---------------- settings ---------------- */
+
+    async function getSettings() {
+      const items = await get(SETTINGS_KEY);
+      return normalizeSettings(items[SETTINGS_KEY]);
+    }
+
+    function patchSettings(fields) {
+      return withLock('settings', async function () {
+        const cur = await getSettings();
+        const next = normalizeSettings(Object.assign(cur, fields || {}));
+        await set({ [SETTINGS_KEY]: next });
+        return next;
+      });
+    }
+
+    // User-facing patch: only the three options (plus serverUrl for tests /
+    // deploy-time configuration). Engine bookkeeping is not user writable.
+    function updateSettings(patch) {
+      const p = patch || {};
+      const clean = {};
+      if (p.storageMode === 'local' || p.storageMode === 'sync') clean.storageMode = p.storageMode;
+      if (typeof p.showOthers === 'boolean') clean.showOthers = p.showOthers;
+      if (typeof p.shareEnabled === 'boolean') clean.shareEnabled = p.shareEnabled;
+      if (typeof p.serverUrl === 'string' && /^https?:\/\//.test(p.serverUrl)) {
+        clean.serverUrl = p.serverUrl.replace(/\/+$/, '');
+      }
+      return patchSettings(clean);
+    }
+    function setLastPullAt(at) {
+      if (!Number.isFinite(at)) return getSettings();
+      return patchSettings({ lastPullAt: at });
+    }
+    function setLastError(error) {
+      const value = error === null || error === undefined ? null : String(error);
+      return patchSettings({ lastError: value });
+    }
+
+    /* ---------------- device records ---------------- */
+
+    async function getDevice(account) {
+      if (!account) return null;
+      const k = devKey(account);
+      const items = await get(k);
+      return items[k] || null;
+    }
+    async function setDevice(account, record) {
+      await set({ [devKey(account)]: record });
+      return record;
+    }
+    async function clearDevice(account) {
+      if (!account) return;
+      await remove(devKey(account));
+    }
+    async function listDevices() {
+      const all = await get(null);
+      const prefix = PREFIX + 'dev_';
+      const out = [];
+      Object.keys(all).forEach(function (k) {
+        if (k.indexOf(prefix) !== 0) return;
+        const rec = all[k];
+        if (!rec || typeof rec !== 'object') return;
+        out.push(Object.assign({ account: k.slice(prefix.length) }, rec));
+      });
+      return out;
+    }
+
+    async function getActiveAccount() {
+      const items = await get(ACTIVE_KEY);
+      return items[ACTIVE_KEY] || null;
+    }
+    async function setActiveAccount(account) {
+      if (account) await set({ [ACTIVE_KEY]: account });
+      else await remove(ACTIVE_KEY);
+    }
+
+    /* ---------------- pending challenge (no secrets) ---------------- */
+
+    async function getPending() {
+      const items = await get(PENDING_KEY);
+      return items[PENDING_KEY] || null;
+    }
+    async function setPending(pending) {
+      await set({ [PENDING_KEY]: pending });
+    }
+    async function clearPending() {
+      await remove(PENDING_KEY);
+    }
+
+    /* ---------------- per-game meta ---------------- */
+
+    async function getMeta(account, gameId) {
+      const k = metaKey(account, gameId);
+      const items = await get(k);
+      return items[k] || null;
+    }
+    async function setMeta(account, gameId, meta) {
+      await set({ [metaKey(account, gameId)]: meta });
+    }
+    async function listMeta(account) {
+      const all = await get(null);
+      const prefix = PREFIX + 'meta_' + account + '_';
+      const out = {};
+      Object.keys(all).forEach(function (k) {
+        if (k.indexOf(prefix) !== 0) return;
+        out[k.slice(prefix.length)] = all[k];
+      });
+      return out;
+    }
+
+    /* ---------------- queue (one entry per game) ---------------- */
+
+    async function getQueue(account) {
+      const k = queueKey(account);
+      const items = await get(k);
+      const q = items[k];
+      return q && typeof q === 'object' ? q : {};
+    }
+    function upsertQueue(account, gameId, entry, cap) {
+      return withLock('queue:' + account, async function () {
+        const q = await getQueue(account);
+        const exists = Object.prototype.hasOwnProperty.call(q, gameId);
+        const size = Object.keys(q).length;
+        if (!exists && size >= cap) return { ok: false, reason: 'queue_full', size: size };
+        q[gameId] = entry;
+        await set({ [queueKey(account)]: q });
+        return { ok: true, size: exists ? size : size + 1 };
+      });
+    }
+    // Removes only entries that are still exactly the pushed snapshot (a newer
+    // edit to the same game during an in-flight push must survive).
+    function removeQueueEntries(account, entries) {
+      return withLock('queue:' + account, async function () {
+        const q = await getQueue(account);
+        let removed = 0;
+        (entries || []).forEach(function (item) {
+          const cur = q[item.gameId];
+          const e = item.entry;
+          if (cur && e && cur.stars === e.stars && cur.updatedAt === e.updatedAt &&
+              (cur.deviceId || null) === (e.deviceId || null)) {
+            delete q[item.gameId];
+            removed++;
+          }
+        });
+        if (removed) await set({ [queueKey(account)]: q });
+        return { removed: removed, size: Object.keys(q).length };
+      });
+    }
+    async function queueSize(account) {
+      return Object.keys(await getQueue(account)).length;
+    }
+
+    /* ---------------- migration flag ---------------- */
+
+    async function isMigrated(account) {
+      const items = await get(migratedKey(account));
+      return items[migratedKey(account)] === true;
+    }
+    async function setMigrated(account) {
+      await set({ [migratedKey(account)]: true });
+    }
+
+    /* ---------------- apply + echo markers ---------------- */
+
+    // In-memory mirror of recent applies: chrome.storage.onChanged may be
+    // delivered after a newer apply has replaced the persisted marker, so the
+    // event handler consults this ring first and the persisted marker second
+    // (the latter covers service-worker restarts).
+    const recentApplies = new Map();
+
+    function apply(account, gameId, stars, meta) {
+      const sk = starsKey(account, gameId);
+      const marker = { key: sk, stars: stars, at: now() };
+      recentApplies.set(sk, marker);
+      return withLock('apply:' + account, async function () {
+        if (stars === 0) {
+          // Tombstone: marker first so the removal event can never arrive
+          // before its marker; V1 treats an absent key as "no rating".
+          await set({ [metaKey(account, gameId)]: meta, [applyKey(account)]: marker });
+          await remove(sk);
+        } else {
+          await set({
+            [sk]: stars,
+            [metaKey(account, gameId)]: meta,
+            [applyKey(account)]: marker,
+          });
+        }
+      });
+    }
+
+    function normalizeStars(value) {
+      if (value === undefined || value === null) return 0;
+      const n = Number(value);
+      return Number.isFinite(n) ? n : NaN;
+    }
+
+    async function isEcho(account, key, newValue) {
+      const value = normalizeStars(newValue);
+      if (!Number.isFinite(value)) return false;
+      const mem = recentApplies.get(key);
+      if (mem && now() - mem.at <= ECHO_TTL_MS && mem.stars === value) {
+        recentApplies.delete(key);
+        return true;
+      }
+      const k = applyKey(account);
+      const items = await get(k);
+      const marker = items[k];
+      if (marker && marker.key === key && marker.stars === value &&
+          now() - marker.at <= ECHO_TTL_MS) {
+        return true;
+      }
+      return false;
+    }
+
+    /* ---------------- V1 stars keys ---------------- */
+
+    async function getStars(account, gameId) {
+      const k = starsKey(account, gameId);
+      const items = await get(k);
+      return items[k];
+    }
+    async function listStars(account) {
+      const all = await get(null);
+      const prefix = 'bgd_qs_stars_' + (account ? account + '_' : '');
+      const out = {};
+      Object.keys(all).forEach(function (k) {
+        if (k.indexOf(prefix) !== 0) return;
+        const gameId = k.slice(prefix.length);
+        if (!/^\d+$/.test(gameId)) return;
+        out[gameId] = all[k];
+      });
+      return out;
+    }
+
+    return {
+      chrome: chromeApi,
+      settingsKey: SETTINGS_KEY,
+      starsKey: starsKey,
+      parseStarsKey: parseStarsKey,
+      get: get,
+      set: set,
+      remove: remove,
+      getSettings: getSettings,
+      updateSettings: updateSettings,
+      setLastPullAt: setLastPullAt,
+      setLastError: setLastError,
+      getDevice: getDevice,
+      setDevice: setDevice,
+      clearDevice: clearDevice,
+      listDevices: listDevices,
+      getActiveAccount: getActiveAccount,
+      setActiveAccount: setActiveAccount,
+      getPending: getPending,
+      setPending: setPending,
+      clearPending: clearPending,
+      getMeta: getMeta,
+      setMeta: setMeta,
+      listMeta: listMeta,
+      getQueue: getQueue,
+      upsertQueue: upsertQueue,
+      removeQueueEntries: removeQueueEntries,
+      queueSize: queueSize,
+      isMigrated: isMigrated,
+      setMigrated: setMigrated,
+      apply: apply,
+      isEcho: isEcho,
+      getStars: getStars,
+      listStars: listStars,
+    };
+  }
+
+  return {
+    PREFIX: PREFIX,
+    SETTINGS_KEY: SETTINGS_KEY,
+    PENDING_KEY: PENDING_KEY,
+    ACTIVE_KEY: ACTIVE_KEY,
+    DEFAULT_SERVER_URL: DEFAULT_SERVER_URL,
+    DEFAULT_SETTINGS: DEFAULT_SETTINGS,
+    ECHO_TTL_MS: ECHO_TTL_MS,
+    normalizeSettings: normalizeSettings,
+    starsKey: starsKey,
+    logKey: logKey,
+    metaKey: metaKey,
+    queueKey: queueKey,
+    devKey: devKey,
+    migratedKey: migratedKey,
+    applyKey: applyKey,
+    parseStarsKey: parseStarsKey,
+    createStore: createStore,
+  };
+});
