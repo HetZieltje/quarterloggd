@@ -11,12 +11,28 @@
 // the challenge atomically (UPDATE ... WHERE used_at IS NULL, zero rows ->
 // 409) and upserts user + device. The canonical display case of the username
 // is taken from the fetched profile, not from client input.
+//
+// Rename recovery (section 5.1): when the challenge name has no current
+// holder and the presenting device belongs to an existing unverified user
+// (username_key NULL after rename detection), the user is re-attached to the
+// new name instead of stranding its ratings under an unreachable account. A
+// name already held by another active user is a squat and stays a 409. A
+// genuinely new user is created only when the device is not bound to anyone.
+//
+// A cheap per-IP counter runs in addition to the signature gate: verify is
+// unauthenticated until the challenge signature checks out, and even a valid
+// signature triggers a profile fetch.
 
-import { json, jsonError } from '../http.js';
+import { json, jsonError, clientIp } from '../http.js';
 import { isValidToken } from '../token.js';
 import { isValidDeviceId } from '../validation.js';
 import { buildVerifyCanonical, verifySignature } from '../canonical.js';
 import { fetchProfileForToken } from '../fetcher.js';
+import {
+  checkAndIncrement,
+  VERIFY_PER_IP_PER_HOUR,
+  windowStart,
+} from '../ratelimit.js';
 
 /** The origin the client must sign against (overridable for proxies/tests). */
 export function serverOriginOf(request, env) {
@@ -34,6 +50,21 @@ async function unverifyUsernameKey(db, usernameKey) {
 
 export async function handleVerify(request, env, now) {
   const db = env.DB;
+
+  // Cheap per-IP counter in addition to the signature gate (before any body
+  // parsing or D1 challenge lookup).
+  const ip = clientIp(request);
+  const perIp = await checkAndIncrement(
+    db,
+    `vf:${ip}:${windowStart(now)}`,
+    now,
+    VERIFY_PER_IP_PER_HOUR,
+  );
+  if (!perIp.allowed) {
+    return jsonError('rate_limited', request, env, 429, {}, {
+      'retry-after': String(perIp.retryAfter),
+    });
+  }
 
   let body;
   try {
@@ -98,8 +129,10 @@ export async function handleVerify(request, env, now) {
   const usernameKey = challenge.username_key;
 
   // Device conflict pre-check (before consuming the token): device_id is
-  // globally unique, so an existing device bound to another user - or bound
-  // while no user exists for this username_key - cannot be re-bound here.
+  // globally unique, so an existing device can only verify for its own user.
+  // The one exception is rename recovery: the device's user is unverified
+  // (username_key NULL) and the challenge name is free, so it is re-attached
+  // after the token check below.
   const existingDevice = await db
     .prepare('SELECT id, user_id FROM devices WHERE device_id = ?')
     .bind(deviceId)
@@ -108,8 +141,23 @@ export async function handleVerify(request, env, now) {
     .prepare('SELECT id, username, username_key FROM users WHERE username_key = ?')
     .bind(usernameKey)
     .first();
+  let deviceUser = null;
   if (existingDevice) {
-    if (!existingUser || existingDevice.user_id !== existingUser.id) {
+    deviceUser = await db
+      .prepare('SELECT id, username, username_key FROM users WHERE id = ?')
+      .bind(existingDevice.user_id)
+      .first();
+    if (existingUser) {
+      if (existingDevice.user_id !== existingUser.id) {
+        // A name held by another active user is a squat for an unverified
+        // device; a verified device pointing elsewhere stays a conflict.
+        const error =
+          deviceUser && deviceUser.username_key == null
+            ? 'username_taken'
+            : 'device_conflict';
+        return jsonError(error, request, env, 409);
+      }
+    } else if (!deviceUser || deviceUser.username_key != null) {
       return jsonError('device_conflict', request, env, 409);
     }
   }
@@ -156,6 +204,27 @@ export async function handleVerify(request, env, now) {
     });
   }
 
+  // Rename recovery (section 5.1): the challenge name has no current holder
+  // and the presenting device belongs to an unverified user (username_key
+  // NULL after rename detection). Re-attach that user to the new name. The
+  // conditional update loses to a concurrent squat: zero rows changed means
+  // another active user took the name first -> 409, token left unconsumed.
+  let recoveredUserId = null;
+  if (!existingUser && existingDevice && deviceUser && deviceUser.username_key == null) {
+    const recovered = await db
+      .prepare(
+        `UPDATE users SET username_key = ?, username = ?
+         WHERE id = ? AND username_key IS NULL
+           AND NOT EXISTS (SELECT 1 FROM users WHERE username_key = ? AND id != ?)`,
+      )
+      .bind(usernameKey, canonicalUsername, deviceUser.id, usernameKey, deviceUser.id)
+      .run();
+    if (!recovered.meta || recovered.meta.changes === 0) {
+      return jsonError('username_taken', request, env, 409);
+    }
+    recoveredUserId = deviceUser.id;
+  }
+
   // Atomic single-use consumption: zero rows updated means a concurrent
   // verify won the race.
   const consumed = await db
@@ -166,7 +235,8 @@ export async function handleVerify(request, env, now) {
     return jsonError('token_used', request, env, 409);
   }
 
-  // Upsert user (canonical case from the profile).
+  // Upsert user (canonical case from the profile). A recovered user was
+  // already re-attached above.
   let userId;
   if (existingUser) {
     userId = existingUser.id;
@@ -174,6 +244,8 @@ export async function handleVerify(request, env, now) {
       .prepare('UPDATE users SET username = ? WHERE id = ?')
       .bind(canonicalUsername, userId)
       .run();
+  } else if (recoveredUserId != null) {
+    userId = recoveredUserId;
   } else {
     const inserted = await db
       .prepare(

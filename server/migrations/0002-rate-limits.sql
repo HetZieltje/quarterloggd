@@ -2,6 +2,7 @@
 -- bucket identifies the counter and its fixed window, e.g.:
 --   ch:<ip>            challenge requests per IP per hour
 --   ch-user:<key>      challenge requests per username per hour
+--   vf:<ip>            verify attempts per IP per hour
 --   r:<key>            read-tier reads per hour (key = ip or device id)
 --   ru:<key>           read-tier distinct usernames per hour (key = ip or device id)
 --   d:<device>         signed requests per device per hour

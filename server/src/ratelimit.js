@@ -16,6 +16,7 @@ export const READ_ANON_USERNAMES_PER_HOUR = 10;
 export const READ_SIGNED_PER_HOUR = 120;
 export const READ_SIGNED_USERNAMES_PER_HOUR = 30;
 export const DEVICE_REQUESTS_PER_HOUR = 600; // section 5.2 "per-device rate limits"
+export const VERIFY_PER_IP_PER_HOUR = 60; // cheap per-IP cap on /v1/verify attempts
 
 /** Start of the fixed window containing `now`. */
 export function windowStart(now, windowMs = HOUR_MS) {
