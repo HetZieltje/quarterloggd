@@ -1770,63 +1770,13 @@
   // value is right. Rewrite the clip width pixel-exact from our storage layer via
   // bgdFixStaticRow below. Rows inside tippy poppers are skipped here — the
   // tipMo observer further down owns those (same helper, same world).
-  // Pixel-exact clip rewrite for the site's STATIC star rows (.star-ratings-static):
-  // a gray base row (.stars-bottom) plus an absolutely-positioned pink clip layer
-  // (.stars-top) whose inline width is a percentage — server-floored on listing pages
-  // (3.75 stars -> "width:70%"), or set by tippy's onShow from data-rating as raw
-  // "10*e" percent. Even with a correct value two failure modes render the fill thin/
-  // misaligned: (1) the % resolves against a box wider than the glyph row, (2) .stars-top
-  // is flex and its spans shrink when the width is set. This helper pins each pink span
-  // to its gray twin's box and sets the clip width in PIXELS at the exact quarter
-  // boundary — same math as paintWidget, so 0.25 stars looks like a quarter everywhere.
-  // Idempotent: unchanged geometry performs no writes (no mutation churn).
+  // v2 wave 2A: the pixel-exact clip rewrite itself now lives in
+  // content/v2-geometry.js (first file of the isolated-world content_scripts
+  // array) so v2-client.js can call the SAME renderer for foreign profiles.
+  // This thin delegate keeps every V1 call site — and the __bgdQSDebug hook —
+  // behavior-identical; the geometry function is pure DOM over its arguments.
   function bgdFixStaticRow(rowEl, stars) {
-    const v = Number(stars);
-    // 0 is valid (clearing a rating zeroes the clip layer like the site does).
-    if (!rowEl || !Number.isFinite(v) || v < 0) return false;
-    const bottom = rowEl.querySelector('.stars-bottom');
-    if (!bottom) return false;
-    const baseSpans = [...bottom.querySelectorAll('.star')];
-    if (baseSpans.length < 5) return false;
-    const top = rowEl.querySelector('.stars-top');
-    if (!top) return false;
-    // Force border-box so the width we compute below maps 1:1 onto the clip box
-    // regardless of the page's default sizing (the site resets to border-box, but
-    // tippy clones / other contexts may not).
-    top.style.boxSizing = 'border-box';
-    const topSpans = [...top.querySelectorAll('.star')];
-    for (let i = 0; i < topSpans.length && i < baseSpans.length; i++) {
-      const bw = baseSpans[i].getBoundingClientRect().width;
-      if (bw > 0) {
-        // border-box so the pinned width equals the gray twin's FULL box: with
-        // content-box the padding would make the pink glyph sit ~padding narrower
-        // than its twin, misaligning the clip boundary in flex layouts.
-        topSpans[i].style.boxSizing = 'border-box';
-        topSpans[i].style.width = bw + 'px';
-        topSpans[i].style.flexShrink = '0';
-      }
-    }
-    // Measure the pink row AFTER pinning so the clip boundary follows where the
-    // glyphs actually render (origin offsets and prior compression included).
-    const rects = topSpans.map(s => s.getBoundingClientRect());
-    if (!rects.length || rects.some(r => r.width <= 0)) return false;
-    const k = Math.min(4, Math.floor(v));
-    const frac = Math.max(0, Math.min(1, v - k));
-    // CLIP ORIGIN: .stars-top clips at its padding box (overflow), and with the
-    // border-box width set above the visible right edge sits at topRect.left + W
-    // minus any right border. The boundary MUST be measured from .stars-top's own
-    // left edge — NOT from the first span's left: listing rows give every .star a
-    // margin (site CSS `margin: 0 var(--star-padding)` ≈ 2px), so measuring from
-    // rects[0] loses that inset and swallows whole quarter slices. That was the
-    // user-reported 2026-12-07 bug: on a 10.4px star a 25% fill (2.6px) rendered
-    // as ~0.6px (~6%), 50% as ~31%, 75% as ~56%.
-    const tr = top.getBoundingClientRect();
-    const borderR = parseFloat(getComputedStyle(top).borderRightWidth) || 0;
-    const x = v <= 0 ? 0 : rects[k].left + frac * rects[k].width - tr.left + borderR;
-    const px = Math.max(0, x).toFixed(2) + 'px';
-    if (top.style.width === px) return true; // already exact: no write, no mutation record
-    top.style.width = px;
-    return true;
+    return window.__bgdQSGeometry.fixStaticRow(rowEl, stars);
   }
 
   // Tippy rating tooltips: popper clones live in the shared page DOM, so this
@@ -1946,32 +1896,12 @@
     return name === self;
   }
 
-  // Which game owns a .star-ratings-static row? On game pages the row lives
-  // inside a [game_id] element, but on listing/sorted views there is NO
-  // game_id on any ancestor: the row is a sibling of the cover card inside a
-  // per-game column (.col-cus-user-games). Walk up a bounded number of levels
-  // and accept a scope that contains exactly one game card; ambiguous or
-  // game-less scopes are left untouched (server truth). The hidden
-  // #tippy-ratings-display template and tippy poppers are never real rows.
+  // Which game owns a .star-ratings-static row? v2 wave 2A: the resolver moved
+  // to content/v2-geometry.js together with the painter (v2-client.js renders
+  // foreign profile rows through the same path). This delegate keeps every V1
+  // call site — and the __bgdQSDebug hook — behavior-identical.
   function rowGameId(row) {
-    if (!row || row.closest('.tippy-box, [data-tippy-root], #tippy-ratings-display')) return null;
-    const direct = row.closest('[game_id]');
-    if (direct) {
-      const id = direct.getAttribute('game_id');
-      if (id) return id;
-    }
-    let node = row.parentElement;
-    for (let depth = 0; node && depth < 7; depth++, node = node.parentElement) {
-      const ids = new Set();
-      node.querySelectorAll('.game-cover[game_id], .quick-access-bar[game_id], .card[game_id], .user-rating[game_id]')
-        .forEach(el => {
-          const v = el.getAttribute('game_id');
-          if (v) ids.add(v);
-        });
-      if (ids.size === 1) return [...ids][0];
-      if (ids.size > 1) return null;
-    }
-    return null;
+    return window.__bgdQSGeometry.rowGameId(row);
   }
 
   function fixStaticRows() {

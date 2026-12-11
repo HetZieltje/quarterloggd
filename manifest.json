@@ -28,6 +28,7 @@
         "https://backloggd.com/*"
       ],
       "js": [
+        "content/v2-geometry.js",
         "content/quarter-stars.js"
       ],
       "css": [
