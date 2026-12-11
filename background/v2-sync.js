@@ -123,6 +123,11 @@
     let pulling = false;
     let drainRequested = false;
     let chain = Promise.resolve();
+    // Bumped by disableSync(): in-flight pull/drain loops capture the epoch
+    // when they start and abort at their next checkpoint when it moved, so
+    // switching to local mode stops not only future but also pending work
+    // (architecture section 8: in local mode the engine stays disabled).
+    let syncEpoch = 0;
 
     function setState(next) { state = next; }
 
@@ -165,6 +170,26 @@
 
     function ensureAlarm() {
       if (!chromeApi || !chromeApi.alarms || typeof chromeApi.alarms.create !== 'function') return;
+      // chrome.alarms.create replaces a same-named alarm and restarts its
+      // period, so every SW wake would keep pushing the next fire further
+      // away. Only create the alarm when it is absent.
+      if (typeof chromeApi.alarms.get === 'function') {
+        try {
+          const maybe = chromeApi.alarms.get(PULL_ALARM);
+          if (maybe && typeof maybe.then === 'function') {
+            maybe.then(function (existing) {
+              if (!existing) chromeApi.alarms.create(PULL_ALARM, { periodInMinutes: PULL_PERIOD_MINUTES });
+            }, function () {});
+            return;
+          }
+          if (typeof chromeApi.alarms.create === 'function') {
+            chromeApi.alarms.get(PULL_ALARM, function (existing) {
+              if (!existing) chromeApi.alarms.create(PULL_ALARM, { periodInMinutes: PULL_PERIOD_MINUTES });
+            });
+            return;
+          }
+        } catch (_) { /* fall through to unconditional create */ }
+      }
       chromeApi.alarms.create(PULL_ALARM, { periodInMinutes: PULL_PERIOD_MINUTES });
     }
     function clearAlarm() {
@@ -172,9 +197,30 @@
       chromeApi.alarms.clear(PULL_ALARM);
     }
 
+    /* ---------------- terminal auth failures ---------------- */
+
+    // The device is gone server-side (revoked by the user elsewhere, or
+    // unknown after server-side cleanup). The local binding must clear so
+    // the install degrades to anonymous reads instead of retrying 401s
+    // until the end of time.
+    function isRevokedAuth(res) {
+      return !!res && res.status === 401 && !!res.json &&
+        (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
+    }
+
+    async function handleRevokedDevice(dev) {
+      if (!dev || !dev.account) return;
+      await store.clearDevice(dev.account);
+      const active = await store.getActiveAccount();
+      if (active === dev.account) await store.setActiveAccount(null);
+      await store.setLastError('device_revoked');
+      await refreshMode();
+    }
+
     /* ---------------- mode ---------------- */
 
     function disableSync() {
+      syncEpoch++; // in-flight pull/drain loops see this and abort
       if (debounceTimer) { clearTimer(debounceTimer); debounceTimer = null; }
       if (retryTimer) { clearTimer(retryTimer); retryTimer = null; }
       drainRequested = false;
@@ -326,6 +372,7 @@
       const records = [];
       let cursor = null;
       let guard = 0;
+      let serverNow = null;
       do {
         const qs = [];
         if (since !== null && since !== undefined) qs.push('since=' + encodeURIComponent(String(since)));
@@ -335,16 +382,20 @@
         if (!res.ok) return { ok: false, res: res };
         const page = res.json || {};
         if (Array.isArray(page.ratings)) records.push.apply(records, page.ratings);
+        // serverNow anchors the next since= and the clock-skew correction on
+        // the SERVER clock; the client clock must never mix into either.
+        const pageNow = Number(page.serverNow);
+        if (Number.isFinite(pageNow) && pageNow > 0) serverNow = pageNow;
         cursor = page.more ? page.cursor : null;
         guard++;
       } while (cursor && guard < PULL_MAX_PAGES);
       // A cursor still set at the guard means the pull was truncated (the
       // server caps one user at 100k ratings); callers must surface it.
       if (cursor) return { ok: false, reason: 'ratings_guard' };
-      return { ok: true, records: records };
+      return { ok: true, records: records, serverNow: serverNow };
     }
 
-    async function mergeRecord(dev, rec) {
+    async function mergeRecord(dev, rec, skewMs) {
       if (!rec || typeof rec !== 'object') return { applied: false };
       const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
       if (!/^\d{1,12}$/.test(gameId)) return { applied: false };
@@ -352,9 +403,13 @@
       if (stars === null) return { applied: false };
       const rawAt = Number(rec.updatedAt);
       if (!Number.isFinite(rawAt) || rawAt < 0) return { applied: false };
-      // Clamp to receive time: a skewed or malicious device cannot stamp into
-      // the future and permanently override newer honest values.
-      const updatedAt = Math.min(rawAt, now());
+      // rawAt is stamped by the SERVER clock; local meta is stamped by the
+      // client clock. Convert the record into the client frame first, or a
+      // skewed client would misjudge "local newer" and re-queue + re-push
+      // the same game on every pull (the clock-skew storm). The clamp then
+      // keeps a hostile record from stamping into the future of that frame.
+      const skew = Number.isFinite(skewMs) ? skewMs : 0;
+      const updatedAt = Math.min(rawAt + skew, now());
       const deviceId = typeof rec.deviceId === 'string' ? rec.deviceId : '';
       // Shared per-account lock with handleEdit: the read-decide-write below
       // must not interleave with a user edit's meta write.
@@ -394,15 +449,21 @@
       const devices = await store.listDevices();
       if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
       pulling = true;
+      const epoch = syncEpoch;
       try {
         for (const dev of devices) {
           setState('pulling');
           const startedAt = now();
-          const lastPullAt = await store.getLastPullAt(dev.account);
-          const retentionGap = !lastPullAt ||
-            startedAt - lastPullAt > TOMBSTONE_RETENTION_MS;
-          const since = retentionGap ? null : Math.max(0, lastPullAt - CLOCK_SKEW_MS);
+          const lastPull = await store.getLastPullMeta(dev.account);
+          // Retention compares elapsed client wall time only. `since` anchors
+          // on the SERVER clock (serverNow from the previous pull): a client
+          // clock ahead of the server must not advance the watermark past
+          // records the server still has to deliver (the S1 bug).
+          const retentionGap = !lastPull.serverAt ||
+            startedAt - lastPull.wallAt > TOMBSTONE_RETENTION_MS;
+          const since = retentionGap ? null : Math.max(0, lastPull.serverAt - CLOCK_SKEW_MS);
           const page = await fetchAllRatings(dev, since);
+          if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           if (!page.ok) {
             if (page.reason === 'ratings_guard') {
               // Truncated pull: keep the old watermark so the next pull retries
@@ -410,14 +471,30 @@
               await store.setLastError('ratings_guard');
               setState('error');
               scheduleRetry(nextBackoff());
+            } else if (isRevokedAuth(page.res)) {
+              // Dead device: clear the binding, degrade, and stop pulling
+              // for this account instead of backing off forever.
+              await handleRevokedDevice(dev);
             } else {
               await fail(page.res, 'pull_failed');
             }
             return { ok: false };
           }
+          // Positive when the client clock is ahead of the server clock.
+          // Responses without serverNow (old servers, test fakes) keep the
+          // previous behavior: skew 0, watermark anchored on the client.
+          const serverNow = Number(page.serverNow);
+          const skewMs = Number.isFinite(serverNow) && serverNow > 0
+            ? startedAt - serverNow
+            : 0;
           setState('merging');
-          for (const rec of page.records) await mergeRecord(dev, rec);
-          await store.setLastPullAt(dev.account, startedAt);
+          for (const rec of page.records) await mergeRecord(dev, rec, skewMs);
+          if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
+          await store.setLastPullMeta(
+            dev.account,
+            Number.isFinite(serverNow) && serverNow > 0 ? serverNow : startedAt,
+            now(),
+          );
           await store.setLastError(null);
           attempt = 0;
         }
@@ -455,27 +532,42 @@
         const gameId = String(rec.gameId);
         if (/^\d{1,12}$/.test(gameId)) byGame.set(gameId, rec);
       });
-      for (const rec of byGame.values()) await mergeRecord(dev, rec);
-      const local = await store.listStars(account);
-      for (const gameId of Object.keys(local)) {
-        if (byGame.has(gameId)) continue;
-        const stars = validStars(local[gameId]);
-        if (stars === null || stars === 0) continue;
-        const meta = await store.getMeta(account, gameId);
-        if (meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0) continue;
-        const stamp = now();
-        await store.setMeta(account, gameId, { updatedAt: stamp, deviceId: dev.deviceId, syncedAt: null });
-        const res = await store.upsertQueue(account, gameId, {
-          stars: stars,
-          updatedAt: stamp,
-          deviceId: dev.deviceId,
-        }, QUEUE_CAP);
-        if (!res.ok) {
-          await store.setLastError('queue_full');
-          return { ok: false, reason: 'queue_full' };
+      const serverNow = Number(server.serverNow);
+      const skewMs = Number.isFinite(serverNow) && serverNow > 0
+        ? now() - serverNow
+        : 0;
+      // mergeRecord takes the per-account lock itself; it must stay OUTSIDE
+      // the lock held below (the lock is not reentrant).
+      for (const rec of byGame.values()) await mergeRecord(dev, rec, skewMs);
+      // Stamp + queue + setMigrated under the shared per-account lock so a
+      // concurrent handleEdit cannot interleave its meta write between ours.
+      // The queue upsert comes BEFORE the meta stamp: on queue_full nothing
+      // is stamped, so the next attempt retries these games instead of
+      // skipping them forever (the "never backs up" bug).
+      const completed = await store.withAccountLock(account, async function () {
+        const local = await store.listStars(account);
+        for (const gameId of Object.keys(local)) {
+          if (byGame.has(gameId)) continue;
+          const stars = validStars(local[gameId]);
+          if (stars === null || stars === 0) continue;
+          const meta = await store.getMeta(account, gameId);
+          if (meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0) continue;
+          const stamp = now();
+          const res = await store.upsertQueue(account, gameId, {
+            stars: stars,
+            updatedAt: stamp,
+            deviceId: dev.deviceId,
+          }, QUEUE_CAP);
+          if (!res.ok) return false;
+          await store.setMeta(account, gameId, { updatedAt: stamp, deviceId: dev.deviceId, syncedAt: null });
         }
+        await store.setMigrated(account);
+        return true;
+      });
+      if (!completed) {
+        await store.setLastError('queue_full');
+        return { ok: false, reason: 'queue_full' };
       }
-      await store.setMigrated(account);
       scheduleDrain(0);
       return { ok: true };
     }
@@ -503,15 +595,25 @@
       if (state === 'disabled') return { skipped: 'disabled' };
       if (draining || pulling) { drainRequested = true; return { skipped: 'busy' }; }
       draining = true;
+      const epoch = syncEpoch;
       try {
         const settings = await store.getSettings();
         if (settings.storageMode !== 'sync') return { skipped: 'local' };
         const devices = await store.listDevices();
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let nextRetryAt = 0;
+        const revokedAccounts = new Set();
         for (;;) {
+          // Mode re-checks INSIDE the loop: disableSync() while a POST is in
+          // flight must stop the NEXT POST from going out (the in-flight
+          // response is still processed: the server accepted those entries).
+          if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
+          if ((await store.getSettings()).storageMode !== 'sync') {
+            return { ok: false, skipped: 'local' };
+          }
           let pushedAny = false;
           for (const dev of devices) {
+            if (revokedAccounts.has(dev.account)) continue;
             const q = await store.getQueue(dev.account);
             const nowMs = now();
             // Per-entry backoff: entries waiting for their retry are skipped,
@@ -533,7 +635,18 @@
             });
             setState('pushing');
             const res = await signedRequest(dev, 'POST', '/v1/ratings', { ratings: batch });
-            if (!res.ok) { await fail(res, 'push_failed'); return { ok: false }; }
+            if (!res.ok) {
+              if (isRevokedAuth(res)) {
+                // Dead device: clear its binding and drop it from this run;
+                // its queue entries survive (block-never-drop) until a
+                // re-verify binds a live device again.
+                revokedAccounts.add(dev.account);
+                await handleRevokedDevice(dev);
+                continue;
+              }
+              await fail(res, 'push_failed');
+              return { ok: false };
+            }
             // The server rejects with [{gameId, reason}]; key retries by the
             // actual game id, not String(object) -> "[object Object]".
             const rejectedByGame = new Map();
@@ -593,8 +706,15 @@
           if (!remaining) break;
         }
         if (nextRetryAt) scheduleRetry(Math.max(0, nextRetryAt - now()));
-        setState('idle');
-        return { ok: true };
+        if (revokedAccounts.size) {
+          // handleRevokedDevice + refreshMode left the engine unbound; do
+          // not overwrite that with idle. The drain itself succeeded in the
+          // degraded sense: nothing more can be pushed for those accounts.
+          await refreshMode();
+        } else {
+          setState('idle');
+        }
+        return { ok: true, revoked: revokedAccounts.size > 0 };
       } catch (err) {
         await failError(err);
         return { ok: false };
@@ -611,8 +731,33 @@
       await drain();
     }
 
+    // Share-flag reconciliation (GET/PATCH /v1/me): the local checkbox is the
+    // user's intent. A pending push (the toggle failed while offline) is
+    // retried; otherwise the server value - possibly changed on another
+    // device - is adopted. Runs on the pull alarm only, so SW wakes and
+    // content-script messages never spend the per-device request budget on
+    // reconciliation.
+    async function reconcileShare(dev) {
+      if (!dev) return;
+      const settings = await store.getSettings();
+      try {
+        if (await store.getSharePushPending()) {
+          const res = await signedRequest(dev, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
+          if (res.ok) await store.setSharePushPending(false);
+          return;
+        }
+        const res = await signedRequest(dev, 'GET', '/v1/me');
+        if (res.ok && res.json && typeof res.json.shareEnabled === 'boolean' &&
+            res.json.shareEnabled !== settings.shareEnabled) {
+          await store.updateSettings({ shareEnabled: res.json.shareEnabled });
+        }
+      } catch (_) { /* reconciliation is best-effort */ }
+    }
+
     async function handleAlarm(alarm) {
       if (!alarm || alarm.name !== PULL_ALARM) return;
+      const devices = await store.listDevices();
+      if (devices.length) await reconcileShare(devices[0]);
       await pull();
       await drain();
     }
@@ -635,6 +780,9 @@
         lastError: settings.lastError,
         lastPullAt: lastPullAt,
         queued: queued,
+        // The options page reads queueDepth/queue/pending; `queued` alone
+        // left the queue counter permanently at zero in the UI.
+        queueDepth: queued,
         // v2-e2e finding (stub): the device list renders from this array;
         // without it the options page always showed "No devices bound."
         devices: devices.map(function (d) {

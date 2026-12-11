@@ -276,6 +276,15 @@
         keyStorageKind = 'error';
         throw new Error('identity_record_invalid');
       }
+      // A stored fallback JWK is a bound identity (the server has seen its
+      // public half - e.g. an earlier transient IDB write failure landed us
+      // there). Consult it BEFORE generating a fresh key: the fresh key would
+      // orphan the bound server identity on the next successful IDB write.
+      const fallbackItems = await storageGet(FALLBACK_JWK_KEY);
+      const storedJwk = fallbackItems[FALLBACK_JWK_KEY];
+      if (storedJwk && storedJwk.kty === 'EC' && storedJwk.d) {
+        return loadFallback();
+      }
       let pair = null;
       try {
         // extractable=false: the private key can never be exported. The public

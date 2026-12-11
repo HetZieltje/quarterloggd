@@ -20,6 +20,7 @@
   const SETTINGS_KEY = PREFIX + 'settings';
   const PENDING_KEY = PREFIX + 'pending_challenge';
   const ACTIVE_KEY = PREFIX + 'active_account';
+  const SHARE_PUSH_PENDING_KEY = PREFIX + 'share_push_pending';
   const DEFAULT_SERVER_URL = 'http://localhost:8787';
   // Apply markers are short-lived: a storage event is delivered promptly after
   // the write, so anything older than this is stale bookkeeping, not an echo.
@@ -164,12 +165,36 @@
       return patchSettings(clean);
     }
     // Pull watermarks are per account: one bound account's pull must not hide
-    // another account's tombstones from a later pull.
-    async function getLastPullAt(account) {
+    // another account's tombstones from a later pull. Two anchors are stored:
+    // serverAt (the server clock's serverNow at pull time - `since=` filters
+    // on received_at in the server frame) and wallAt (the client clock at the
+    // same pull - only ever used for elapsed-time retention checks and
+    // display, never compared against a server timestamp).
+    async function getLastPullMeta(account) {
       const k = lastPullKey(account);
       const items = await get(k);
-      const value = Number(items[k]);
-      return Number.isFinite(value) && value > 0 ? value : 0;
+      const value = items[k];
+      if (value && typeof value === 'object') {
+        const serverAt = Number(value.serverAt);
+        const wallAt = Number(value.wallAt);
+        return {
+          serverAt: Number.isFinite(serverAt) && serverAt > 0 ? serverAt : 0,
+          wallAt: Number.isFinite(wallAt) && wallAt > 0 ? wallAt : 0,
+        };
+      }
+      // Legacy shape (a plain client-clock stamp): usable as wallAt only; the
+      // missing server anchor makes the next pull a safe full pull.
+      const n = Number(value);
+      return { serverAt: 0, wallAt: Number.isFinite(n) && n > 0 ? n : 0 };
+    }
+    function setLastPullMeta(account, serverAt, wallAt) {
+      if (!account || !Number.isFinite(serverAt) || serverAt <= 0 ||
+          !Number.isFinite(wallAt) || wallAt <= 0) return Promise.resolve();
+      return set({ [lastPullKey(account)]: { serverAt: serverAt, wallAt: wallAt } });
+    }
+    async function getLastPullAt(account) {
+      const meta = await getLastPullMeta(account);
+      return meta.wallAt;
     }
     function setLastPullAt(account, at) {
       if (!account || !Number.isFinite(at) || at <= 0) return Promise.resolve();
@@ -178,6 +203,18 @@
     function setLastError(error) {
       const value = error === null || error === undefined ? null : String(error);
       return patchSettings({ lastError: value });
+    }
+
+    // Set when a shareEnabled PATCH to /v1/me failed (offline, server down):
+    // the next pull alarm re-pushes the local value instead of adopting the
+    // server's stale one, and the flag clears on success.
+    async function getSharePushPending() {
+      const items = await get(SHARE_PUSH_PENDING_KEY);
+      return items[SHARE_PUSH_PENDING_KEY] === true;
+    }
+    function setSharePushPending(value) {
+      if (value) return set({ [SHARE_PUSH_PENDING_KEY]: true });
+      return remove(SHARE_PUSH_PENDING_KEY);
     }
 
     /* ---------------- device records ---------------- */
@@ -405,9 +442,13 @@
       remove: remove,
       getSettings: getSettings,
       updateSettings: updateSettings,
+      getLastPullMeta: getLastPullMeta,
+      setLastPullMeta: setLastPullMeta,
       getLastPullAt: getLastPullAt,
       setLastPullAt: setLastPullAt,
       setLastError: setLastError,
+      getSharePushPending: getSharePushPending,
+      setSharePushPending: setSharePushPending,
       getDevice: getDevice,
       setDevice: setDevice,
       clearDevice: clearDevice,

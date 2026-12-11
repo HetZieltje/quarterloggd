@@ -71,7 +71,13 @@
       const device = account ? await store.getDevice(account) : null;
       if (device) {
         const res = await engine.signedRequest(device, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
-        if (!res.ok) return { ok: false, error: apiError(res, 'share_push_failed') };
+        if (!res.ok) {
+          // Remember the failed push: the next pull alarm re-pushes the
+          // local value instead of adopting the server's stale one.
+          await store.setSharePushPending(true);
+          return { ok: false, error: apiError(res, 'share_push_failed') };
+        }
+        await store.setSharePushPending(false);
       }
     }
     return { ok: true, settings: settings };
@@ -142,6 +148,21 @@
     });
     await store.setActiveAccount(account);
     await store.clearPending();
+    // Apply this install's sharing preference at bind time: the server
+    // defaults to shared, and a user who turned sharing off before
+    // connecting must not be shared until they say so. Best-effort - a
+    // failed push is retried by the alarm reconciliation (pending flag).
+    try {
+      const shareRes = await engine.signedRequest(
+        { account: account, deviceId: pending.deviceId, serverUrl: serverUrl },
+        'PATCH',
+        '/v1/me',
+        { shareEnabled: settings.shareEnabled },
+      );
+      await store.setSharePushPending(!shareRes.ok);
+    } catch (_) {
+      await store.setSharePushPending(true);
+    }
     if (settings.storageMode === 'sync') await engine.enableSync();
     return { ok: true, username: username, userId: userId, account: account };
   }
@@ -182,21 +203,49 @@
   }
 
   async function exportRatings() {
+    // Export works in every storage mode (architecture section 6.2): the
+    // active account when bound, otherwise every known account (bound
+    // devices plus unscoped V1 entries) merged LWW per game.
     const account = await store.getActiveAccount();
-    if (!account) return { ok: false, error: 'no_account' };
-    const device = await store.getDevice(account);
-    const stars = await store.listStars(account);
-    const ratings = [];
-    for (const gameId of Object.keys(stars)) {
-      const value = Number(stars[gameId]);
-      if (!Number.isFinite(value) || value <= 0 || value > 5) continue;
-      const meta = await store.getMeta(account, gameId);
-      ratings.push({
-        gameId: gameId,
-        stars: value,
-        updatedAt: meta && Number.isFinite(meta.updatedAt) ? meta.updatedAt : 0,
+    const accounts = [];
+    if (account) {
+      accounts.push(account);
+    } else {
+      // Every account that has stars on this install: bound devices, other
+      // lingering account scopes, and the unscoped V1 entries.
+      const all = await store.get(null);
+      Object.keys(all).forEach(function (k) {
+        const parsed = store.parseStarsKey(k);
+        if (!parsed) return;
+        if (accounts.indexOf(parsed.account) === -1) accounts.push(parsed.account);
       });
     }
+    const best = new Map();
+    let skippedNoTimestamp = 0;
+    for (const acct of accounts) {
+      const stars = await store.listStars(acct);
+      for (const gameId of Object.keys(stars)) {
+        const value = Number(stars[gameId]);
+        if (!Number.isFinite(value) || value <= 0 || value > 5) continue;
+        const meta = await store.getMeta(acct, gameId);
+        const updatedAt = meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0
+          ? meta.updatedAt
+          : 0;
+        if (updatedAt <= 0) {
+          // Without a provenance stamp the server and stricter importers
+          // reject the record; exporting a fabricated 0 would bake the
+          // problem into the file. Surface the skip instead.
+          skippedNoTimestamp++;
+          continue;
+        }
+        const prev = best.get(gameId);
+        if (!prev || updatedAt > prev.updatedAt) {
+          best.set(gameId, { gameId: gameId, stars: value, updatedAt: updatedAt });
+        }
+      }
+    }
+    const ratings = Array.from(best.values());
+    const device = account ? await store.getDevice(account) : null;
     const extensionVersion = chromeApi && chromeApi.runtime && chromeApi.runtime.getManifest
       ? chromeApi.runtime.getManifest().version
       : null;
@@ -211,7 +260,7 @@
     // v2-e2e finding (stub): the options page reads response.text / response.ratings
     // (see options.js), not {data,json} - expose both shapes.
     const json = JSON.stringify(data, null, 2);
-    return { ok: true, data: data, json: json, text: json, ratings: ratings };
+    return { ok: true, data: data, json: json, text: json, ratings: ratings, skippedNoTimestamp: skippedNoTimestamp };
   }
 
   function validImportStars(value) {
@@ -232,9 +281,11 @@
     if (!data || data.format !== 'bgd-qs-ratings' || data.version !== 1 || !Array.isArray(data.ratings)) {
       return { ok: false, error: 'invalid_format' };
     }
-    const account = await store.getActiveAccount();
-    if (!account) return { ok: false, error: 'no_account' };
-    const device = await store.getDevice(account);
+    // Import works without a bound account too (local mode): unscoped V1
+    // stars are the target then. Values imported in local mode are pushed
+    // later by the pull's re-queue path once sync is enabled again.
+    const account = (await store.getActiveAccount()) || '';
+    const device = account ? await store.getDevice(account) : null;
     const deviceId = device ? device.deviceId : 'import';
     const settings = await store.getSettings();
     let imported = 0;
@@ -243,7 +294,9 @@
       const gameId = rec && rec.gameId !== undefined && rec.gameId !== null ? String(rec.gameId) : '';
       const stars = rec ? validImportStars(rec.stars) : null;
       const rawAt = rec ? Number(rec.updatedAt) : NaN;
-      if (!/^\d{1,12}$/.test(gameId) || stars === null || !Number.isFinite(rawAt) || rawAt < 0) {
+      // updatedAt must be a positive stamp: the server rejects 0, so
+      // accepting it here would create a queue entry that can never push.
+      if (!/^\d{1,12}$/.test(gameId) || stars === null || !Number.isFinite(rawAt) || rawAt <= 0) {
         skipped++;
         continue;
       }
@@ -293,9 +346,20 @@
     const path = '/v1/users/' + encodeURIComponent(username) + '/ratings';
     // Bound installs use the signed read tier (higher server limits); only an
     // unbound install falls back to the anonymous lookup.
-    const res = device
+    let res = device
       ? await engine.signedRequest(device, 'GET', path)
       : await http(settings.serverUrl, path, { method: 'GET' });
+    if (device && res.status === 401 && res.json &&
+        (res.json.error === 'revoked_device' || res.json.error === 'unknown_device')) {
+      // The device died server-side (revoked elsewhere, cleaned up).
+      // Degrade to the anonymous lookup instead of failing hard, and clear
+      // the stale binding so the engine stops retrying 401s.
+      await store.clearDevice(account);
+      const activeNow = await store.getActiveAccount();
+      if (activeNow === account) await store.setActiveAccount(null);
+      await engine.refreshMode();
+      res = await http(settings.serverUrl, path, { method: 'GET' });
+    }
     if (res.status === 404) {
       profileCache.set(lookupKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
       return { ok: true, ratings: [], cached: false };
