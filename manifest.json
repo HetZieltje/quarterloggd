@@ -29,7 +29,8 @@
       ],
       "js": [
         "content/v2-geometry.js",
-        "content/quarter-stars.js"
+        "content/quarter-stars.js",
+        "content/v2-client.js"
       ],
       "css": [
         "content/quarter-stars.css"
