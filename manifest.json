@@ -4,7 +4,8 @@
   "version": "1.13.35",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": [
-    "storage"
+    "storage",
+    "alarms"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -34,5 +35,16 @@
       ],
       "run_at": "document_idle"
     }
-  ]
+  ],
+  "background": {
+    "service_worker": "background/sw.js"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "host_permissions": [
+    "http://localhost:8787/*"
+  ],
+  "//_host_permissions": "http://localhost:8787 is the local dev API origin. The production API origin is a deploy-time value: replace/add it here when deploying (JSON has no comment syntax, so this adjacent key carries the note; Chrome ignores unknown keys)."
 }
