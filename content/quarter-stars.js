@@ -2284,23 +2284,50 @@
 
   // v1.11.8: the exact filter that was APPLIED for a URL survives reloads
   // (F5 must not silently swap the quarter view for the half-star default).
+  // v1.13.25: it is a per-URL MAP, not one shared slot - clearing page A can no
+  // longer touch page B's record at all, which removes the whole scoping class.
   const APPLIED_INTENT_KEY = 'bgd_qs_filter_applied';
-  function setAppliedFilter(url, value) {
+  const APPLIED_TTL = 30 * 60 * 1000;
+  function readAppliedMap() {
     try {
-      // v1.13.4: only write when the record actually changes - rewriting on
-      // every scan slid its 30-minute window indefinitely.
-      const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
-      if (cur && cur.url === url && cur.value === value) return;
-      sessionStorage.setItem(APPLIED_INTENT_KEY, JSON.stringify({ url, value, at: Date.now() }));
+      const raw = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
+      if (!raw || typeof raw !== 'object') return {};
+      // migrate the pre-1.13.25 single-slot shape {url, value, at}
+      if (typeof raw.url === 'string') {
+        return (Date.now() - (raw.at || 0) < APPLIED_TTL) ? { [raw.url]: { value: raw.value, at: raw.at } } : {};
+      }
+      const out = {};
+      Object.keys(raw).forEach(k => {
+        const e = raw[k];
+        if (!e || typeof e !== 'object') return;
+        if (!(Date.now() - (e.at || 0) < APPLIED_TTL)) return; // TTL = pruning, not semantics
+        out[k] = { value: e.value, at: e.at };
+      });
+      return out;
+    } catch (_) { return {}; }
+  }
+  function writeAppliedMap(map) {
+    try {
+      if (!Object.keys(map).length) sessionStorage.removeItem(APPLIED_INTENT_KEY);
+      else sessionStorage.setItem(APPLIED_INTENT_KEY, JSON.stringify(map));
     } catch (_) {}
   }
+  function setAppliedFilter(url, value) {
+    const map = readAppliedMap();
+    const key = String(url);
+    // v1.13.4: only write when the record actually changes - rewriting on
+    // every scan slid its 30-minute window indefinitely.
+    if (map[key] && map[key].value === value) return;
+    map[key] = { value, at: Date.now() };
+    writeAppliedMap(map);
+  }
   function readAppliedFilter() {
-    try {
-      const j = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
-      if (!j || j.url !== location.pathname + location.search) return null;
-      if (!(Date.now() - (j.at || 0) < 30 * 60 * 1000)) return null;
-      return validStoredStars(j.value);
-    } catch (_) { return null; }
+    const map = readAppliedMap();
+    // Exact URL on purpose: a record written for /rating:7/?qs=3.75 must not
+    // narrow a plain /rating:7/ visit (the v1.13.5 rule; the filter review
+    // explicitly confirmed this must stay exact).
+    const exact = map[location.pathname + location.search];
+    return exact ? validStoredStars(exact.value) : null;
   }
   function clearAppliedFilter() { try { sessionStorage.removeItem(APPLIED_INTENT_KEY); } catch (_) {} }
   // v1.13.23: one normalized comparison for every applied-record check: the
@@ -2315,10 +2342,14 @@
     } catch (_) { return String(u || ''); }
   }
   function clearAppliedFilterFor(url) {
-    try {
-      const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
-      if (cur && normUrl(cur.url) === normUrl(url)) clearAppliedFilter();
-    } catch (_) {}
+    const map = readAppliedMap();
+    let changed = false;
+    Object.keys(map).forEach(k => {
+      if (normUrl(k) !== normUrl(url)) return;
+      delete map[k];
+      changed = true;
+    });
+    if (changed) writeAppliedMap(map);
   }
   // v1.13.19/20/23: the honoured-clear branch runs on the CLEANED URL; forget
   // this page's exact filter only, never another page's record.
@@ -2362,15 +2393,18 @@
       filterIntended = null;
       // v1.13.5: leaving the rating page (native chip ×, site cancel, back...)
       // retires the applied record so a later plain visit is not narrowed.
-      // v1.13.23: only the record of the rating page THIS tab was on - the
-      // applied slot is shared, so another rating page must not be forgotten.
-      // v1.13.24: after an actual clear the marker has served its purpose and is
-      // dropped; it is kept only while it is sparing another page's record.
+      // v1.13.23: only the record of the rating page THIS tab was on.
+      // v1.13.25: with no marker there is nothing to attribute - leave the
+      // per-URL map alone (it is TTL-pruned) instead of clearing every entry.
       try {
-        const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
+        const map = readAppliedMap();
         const last = sessionStorage.getItem(LAST_REFINED_KEY);
-        if (cur && /\/rating:/.test(cur.url || '') && (!last || normUrl(cur.url) === normUrl(last))) {
-          clearAppliedFilter();
+        const keys = last
+          ? Object.keys(map).filter(k => /\/rating:/.test(k) && normUrl(k) === normUrl(last))
+          : [];
+        if (keys.length) {
+          keys.forEach(k => { delete map[k]; });
+          writeAppliedMap(map);
           sessionStorage.removeItem(LAST_REFINED_KEY);
         }
       } catch (_) {}
