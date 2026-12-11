@@ -1,0 +1,179 @@
+// Signed-request auth middleware.
+//
+// Headers:
+//   X-QS-Device: <deviceId>
+//   X-QS-Timestamp: <epoch ms>
+//   X-QS-Nonce: <random 128-bit hex>
+//   X-QS-Signature: base64(ECDSA-P256-SHA256(canonical))
+//
+//   canonical = METHOD \n pathAndQuery \n bodyHash \n timestamp \n nonce \n deviceId
+//   bodyHash  = sha256hex(rawBody); sha256hex("") for bodyless requests
+//
+// Server checks, in order: device exists and is not revoked (device_id is
+// globally unique); signature valid; |now - timestamp| <= 5 min; nonce unseen
+// (insert; purge entries older than 15 min); per-device rate limits.
+
+import { buildRequestCanonical, verifySignature, sha256Hex, bodyToBytes } from './canonical.js';
+import {
+  isValidDeviceId,
+  isValidNonce,
+} from './validation.js';
+import { CLOCK_WINDOW_MS, NONCE_PURGE_MS } from './lww.js';
+import {
+  checkAndIncrement,
+  DEVICE_REQUESTS_PER_HOUR,
+  HOUR_MS,
+  retryAfterSeconds,
+  windowStart,
+} from './ratelimit.js';
+import { jsonError } from './http.js';
+
+export const DEVICE_HEADERS = {
+  device: 'x-qs-device',
+  timestamp: 'x-qs-timestamp',
+  nonce: 'x-qs-nonce',
+  signature: 'x-qs-signature',
+};
+
+/** True when the request carries any signing header (read-tier auth probe). */
+export function hasSigningHeaders(request) {
+  return (
+    request.headers.get(DEVICE_HEADERS.device) !== null ||
+    request.headers.get(DEVICE_HEADERS.timestamp) !== null ||
+    request.headers.get(DEVICE_HEADERS.nonce) !== null ||
+    request.headers.get(DEVICE_HEADERS.signature) !== null
+  );
+}
+
+/** The path+query exactly as the client must sign it. */
+export function pathAndQueryOf(url) {
+  return url.pathname + url.search;
+}
+
+/**
+ * Authenticate a signed request. Returns:
+ *   { ok: true, device, bodyBytes, rawBody } on success, or
+ *   { ok: false, response } with the ready-to-return error response.
+ *
+ * `rawBody` is the exact bytes the client hashed; handlers parse JSON from it.
+ */
+export async function authenticate(request, env, now) {
+  const db = env.DB;
+  const url = new URL(request.url);
+
+  const deviceId = request.headers.get(DEVICE_HEADERS.device);
+  const timestampRaw = request.headers.get(DEVICE_HEADERS.timestamp);
+  const nonce = request.headers.get(DEVICE_HEADERS.nonce);
+  const signature = request.headers.get(DEVICE_HEADERS.signature);
+
+  if (!deviceId || !timestampRaw || !nonce || !signature) {
+    return { ok: false, response: jsonError('missing_signing_headers', request, env, 401) };
+  }
+  if (!isValidDeviceId(deviceId)) {
+    return { ok: false, response: jsonError('invalid_device_id', request, env, 401) };
+  }
+  if (!isValidNonce(nonce)) {
+    return { ok: false, response: jsonError('invalid_nonce', request, env, 401) };
+  }
+
+  const timestamp = Number(timestampRaw);
+  if (!Number.isInteger(timestamp) || timestamp <= 0) {
+    return { ok: false, response: jsonError('invalid_timestamp', request, env, 401) };
+  }
+
+  // 1. Device exists and is not revoked (device_id is globally unique).
+  const device = await db
+    .prepare('SELECT id, user_id, device_id, pubkey_jwk, revoked_at FROM devices WHERE device_id = ?')
+    .bind(deviceId)
+    .first();
+  if (!device) {
+    return { ok: false, response: jsonError('unknown_device', request, env, 401) };
+  }
+  if (device.revoked_at != null) {
+    return { ok: false, response: jsonError('revoked_device', request, env, 401) };
+  }
+
+  // 2. Signature valid over the canonical request string.
+  const rawBody = bodyToBytes(await request.arrayBuffer().then((b) => new Uint8Array(b)));
+  const canonical = await buildRequestCanonical({
+    method: request.method,
+    pathAndQuery: pathAndQueryOf(url),
+    body: rawBody,
+    timestamp: timestampRaw,
+    nonce,
+    deviceId,
+  });
+  let pubkeyJwk;
+  try {
+    pubkeyJwk = JSON.parse(device.pubkey_jwk);
+  } catch {
+    pubkeyJwk = null;
+  }
+  if (!pubkeyJwk) {
+    return { ok: false, response: jsonError('stored_key_invalid', request, env, 500) };
+  }
+  const signatureOk = await verifySignature(pubkeyJwk, canonical, signature);
+  if (!signatureOk) {
+    return { ok: false, response: jsonError('invalid_signature', request, env, 401) };
+  }
+
+  // 3. Clock window: |now - timestamp| <= 5 min.
+  if (Math.abs(now - timestamp) > CLOCK_WINDOW_MS) {
+    return { ok: false, response: jsonError('timestamp_out_of_window', request, env, 401) };
+  }
+
+  // 4. Nonce unseen: purge old entries, then insert; conflict means replay.
+  await db
+    .prepare('DELETE FROM nonces WHERE seen_at < ?')
+    .bind(now - NONCE_PURGE_MS)
+    .run();
+  try {
+    await db
+      .prepare('INSERT INTO nonces (device_id, nonce, seen_at) VALUES (?, ?, ?)')
+      .bind(deviceId, nonce, now)
+      .run();
+  } catch (err) {
+    const message = String((err && err.message) || err);
+    if (/UNIQUE|PRIMARY/i.test(message)) {
+      return { ok: false, response: jsonError('replayed_nonce', request, env, 401) };
+    }
+    throw err;
+  }
+
+  // 5. Per-device rate limits.
+  const hourStart = windowStart(now);
+  const limit = await checkAndIncrement(
+    db,
+    `d:${deviceId}:${hourStart}`,
+    now,
+    DEVICE_REQUESTS_PER_HOUR,
+  );
+  if (!limit.allowed) {
+    return {
+      ok: false,
+      response: jsonError('device_rate_limited', request, env, 429, {}, {
+        'retry-after': String(limit.retryAfter),
+      }),
+    };
+  }
+
+  // Bookkeeping: last_seen_at.
+  await db
+    .prepare('UPDATE devices SET last_seen_at = ? WHERE device_id = ?')
+    .bind(now, deviceId)
+    .run();
+
+  return { ok: true, device, rawBody };
+}
+
+/** Parse a JSON body from the exact bytes the client signed. */
+export function parseJsonBody(rawBody) {
+  if (rawBody.length === 0) return { ok: true, value: null };
+  try {
+    return { ok: true, value: JSON.parse(new TextDecoder().decode(rawBody)) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export { retryAfterSeconds, HOUR_MS };

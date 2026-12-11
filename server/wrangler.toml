@@ -1,0 +1,39 @@
+# Backloggd Quarter Stars V2 companion sync server.
+# Local development needs no Cloudflare credentials: `wrangler dev` runs the
+# Worker in local workerd with a local, file-backed D1. Migrations in
+# migrations/ are applied automatically to the local database.
+
+name = "qs-sync"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Profile fetcher base URL (section 5.1 / 9). Override per environment with
+# `wrangler secret`/vars when the fetcher moves to the VPS fallback.
+QS_BACKLOGGD_BASE_URL = "https://backloggd.com"
+
+# Daily cron stub (section 9): purges expired challenges, used challenge rows
+# older than 24 h, nonces older than 15 min, and stale rate-limit windows.
+[triggers]
+crons = ["0 3 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "qs_sync_db"
+database_id = "your-d1-database-id"
+migrations_dir = "migrations"
+
+# ---------------------------------------------------------------------------
+# Dev environment: separate local database so dev and tests never collide.
+# ---------------------------------------------------------------------------
+
+[env.dev]
+
+[env.dev.vars]
+QS_BACKLOGGD_BASE_URL = "https://backloggd.com"
+
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "qs_sync_db_dev"
+database_id = "your-d1-database-id-dev"
+migrations_dir = "migrations"
