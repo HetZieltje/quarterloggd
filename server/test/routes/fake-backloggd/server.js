@@ -125,8 +125,17 @@ export function createFakeBackloggdServer() {
       return;
     }
     if (profile.networkError) {
-      // Network-level failure: destroy the socket without responding.
-      req.socket.destroy();
+      // Network-level failure: a truncated body. Content-Length promises 200
+      // bytes but only 13 arrive before the connection closes (connection:
+      // close forces the socket shut instead of keep-alive), so the fetcher
+      // sees a body-read failure at the network level.
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': '200',
+        connection: 'close',
+      });
+      res.write('<html>partial');
+      res.end();
       return;
     }
     if (profile.antiBot[target.surface]) {

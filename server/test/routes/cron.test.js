@@ -1,0 +1,98 @@
+// Route tests: the daily cron purge.
+// Expired challenges, used challenge rows older than 24 h, nonces older than
+// 15 min, and stale rate-limit windows are purged; fresh rows survive.
+import { describe, it, expect, beforeEach } from 'vitest';
+
+import { testEnv, adminReset, resetRateCounters } from './helpers/client.js';
+import worker from '../../src/index.js';
+import { NONCE_PURGE_MS, CHALLENGE_TTL_MS } from '../../src/lww.js';
+import { HOUR_MS } from '../../src/ratelimit.js';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+beforeEach(async () => {
+  await adminReset();
+  await resetRateCounters();
+});
+
+async function seedChallenge(token, { expiresAt, usedAt }) {
+  await testEnv.DB.prepare(
+    `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+     VALUES (?, 'cron', '{}', 'test', ?, ?, ?)`,
+  )
+    .bind(token, Date.now(), expiresAt, usedAt)
+    .run();
+}
+
+async function has(table, column, value) {
+  const row = await testEnv.DB
+    .prepare(`SELECT 1 FROM ${table} WHERE ${column} = ?`)
+    .bind(value)
+    .first();
+  return Boolean(row);
+}
+
+describe('cron purge', () => {
+  it('purges expired challenges, used challenges older than 24 h, old nonces and stale rate windows', async () => {
+    const now = Date.now();
+    const hourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+
+    // Challenges.
+    await seedChallenge('BQDQS-EXPIRED01', { expiresAt: now - 1000, usedAt: null });
+    await seedChallenge('BQDQS-FRESH001', { expiresAt: now + CHALLENGE_TTL_MS, usedAt: null });
+    await seedChallenge('BQDQS-USEDOLD1', { expiresAt: now + CHALLENGE_TTL_MS, usedAt: now - DAY_MS - 1000 });
+    await seedChallenge('BQDQS-USEDNEW1', { expiresAt: now + CHALLENGE_TTL_MS, usedAt: now - 1000 });
+
+    // Nonces.
+    await testEnv.DB.prepare(
+      'INSERT INTO nonces (device_id, nonce, seen_at) VALUES (?, ?, ?)',
+    )
+      .bind('cron-dev', 'c'.repeat(32), now - NONCE_PURGE_MS - 1000)
+      .run();
+    await testEnv.DB.prepare(
+      'INSERT INTO nonces (device_id, nonce, seen_at) VALUES (?, ?, ?)',
+    )
+      .bind('cron-dev', 'd'.repeat(32), now)
+      .run();
+
+    // Rate windows and membership rows.
+    await testEnv.DB.prepare(
+      'INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, 5)',
+    )
+      .bind(`cron-old:${hourStart - 3 * HOUR_MS}`, hourStart - 3 * HOUR_MS)
+      .run();
+    await testEnv.DB.prepare(
+      'INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, 5)',
+    )
+      .bind(`cron-new:${hourStart}`, hourStart)
+      .run();
+    await testEnv.DB.prepare(
+      'INSERT INTO rate_reads_seen (ip, username_key, hour_start) VALUES (?, ?, ?)',
+    )
+      .bind('cron-ip', 'cron-user', hourStart - 2 * HOUR_MS)
+      .run();
+    await testEnv.DB.prepare(
+      'INSERT INTO rate_reads_seen (ip, username_key, hour_start) VALUES (?, ?, ?)',
+    )
+      .bind('cron-ip', 'cron-user2', hourStart)
+      .run();
+
+    // Run the cron handler directly.
+    await worker.scheduled({}, testEnv, {});
+
+    // Expired challenge gone; fresh unused challenge kept.
+    expect(await has('verify_challenges', 'token', 'BQDQS-EXPIRED01')).toBe(false);
+    expect(await has('verify_challenges', 'token', 'BQDQS-FRESH001')).toBe(true);
+    // Used older than 24 h gone; fresh used kept.
+    expect(await has('verify_challenges', 'token', 'BQDQS-USEDOLD1')).toBe(false);
+    expect(await has('verify_challenges', 'token', 'BQDQS-USEDNEW1')).toBe(true);
+    // Old nonce gone; fresh nonce kept.
+    expect(await has('nonces', 'nonce', 'c'.repeat(32))).toBe(false);
+    expect(await has('nonces', 'nonce', 'd'.repeat(32))).toBe(true);
+    // Stale rate windows gone; current window kept.
+    expect(await has('rate_counters', 'bucket', `cron-old:${hourStart - 3 * HOUR_MS}`)).toBe(false);
+    expect(await has('rate_counters', 'bucket', `cron-new:${hourStart}`)).toBe(true);
+    expect(await has('rate_reads_seen', 'username_key', 'cron-user')).toBe(false);
+    expect(await has('rate_reads_seen', 'username_key', 'cron-user2')).toBe(true);
+  });
+});

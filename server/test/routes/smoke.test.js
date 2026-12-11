@@ -3,9 +3,10 @@ import { env } from 'cloudflare:workers';
 import worker from '../../src/index.js';
 
 describe('smoke', () => {
-  it('worker fetch handler runs', async () => {
+  it('worker fetch handler runs and the router answers unknown paths', async () => {
     const res = await worker.fetch(new Request('http://localhost/'), env, {});
-    expect(await res.text()).toBe('ok');
+    expect(res.status).toBe(404);
+    expect((await res.json()).error).toBe('not_found');
   });
 
   it('D1 binding exists and migrations were applied', async () => {

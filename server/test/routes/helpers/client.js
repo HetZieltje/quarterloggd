@@ -191,7 +191,7 @@ export async function bindDevice(opts) {
     ).run();
   } else {
     const challengeRes = await postJson('/v1/challenge', { username, pubkeyJwk: publicJwk });
-    challengeResponse = await challengeRes.json();
+    challengeResponse = await challengeRes.clone().json();
     if (challengeRes.status !== 200) {
       throw new Error(
         `challenge failed: ${challengeRes.status} ${JSON.stringify(challengeResponse)}`,
@@ -217,7 +217,8 @@ export async function bindDevice(opts) {
     deviceId,
     signature,
   });
-  const verifyData = await verifyRes.json();
+  // Clone before reading so callers can still inspect the original response.
+  const verifyData = await verifyRes.clone().json();
   return {
     deviceId,
     keyPair: kp,

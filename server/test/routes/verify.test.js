@@ -1,0 +1,403 @@
+// Route tests: POST /v1/verify and the profile fetcher failure ladder
+//.
+import { describe, it, expect, beforeEach } from 'vitest';
+
+import {
+  testEnv,
+  postJson,
+  signedFetch,
+  bindDevice,
+  nextDeviceId,
+  nextUsername,
+  adminReset,
+  adminProfile,
+  adminRequests,
+  profileWithToken,
+  freshToken,
+  resetRateCounters,
+} from './helpers/client.js';
+import {
+  generateKeyPair,
+  exportPublicJwk,
+  signCanonical,
+  buildVerifyCanonical,
+} from '../../src/canonical.js';
+
+const WORKER_BASE = 'https://qs-sync.test';
+
+beforeEach(async () => {
+  await adminReset();
+  await resetRateCounters();
+});
+
+describe('POST /v1/verify', () => {
+  it('binds user + device on a happy-path verify and takes the canonical case from the profile', async () => {
+    const username = nextUsername('Verify'); // lowercase key: verifyN
+    const canonical = username.charAt(0).toUpperCase() + username.slice(1); // VerifyN
+    const bound = await bindDevice({ username, canonical });
+
+    expect(bound.verifyResponse.status).toBe(200);
+    expect(bound.verifyData.username).toBe(canonical);
+    expect(bound.userId).toBeGreaterThan(0);
+
+    const user = await testEnv.DB
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .bind(bound.userId)
+      .first();
+    expect(user.username).toBe(canonical);
+    expect(user.username_key).toBe(username.toLowerCase());
+    expect(user.share_enabled).toBe(1);
+
+    const device = await testEnv.DB
+      .prepare('SELECT * FROM devices WHERE device_id = ?')
+      .bind(bound.deviceId)
+      .first();
+    expect(device.user_id).toBe(bound.userId);
+    expect(JSON.parse(device.pubkey_jwk).x).toBe(bound.publicJwk.x);
+    expect(device.revoked_at).toBeNull();
+    expect(device.last_seen_at).toBeGreaterThan(0);
+
+    // The challenge was consumed.
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(bound.token)
+      .first();
+    expect(challenge.used_at).toBeGreaterThan(0);
+  });
+
+  it('rejects malformed tokens, device ids and missing signatures', async () => {
+    const res1 = await postJson('/v1/verify', { token: 'nope', deviceId: 'dev_1', signature: 'x' });
+    expect(res1.status).toBe(400);
+    expect((await res1.json()).error).toBe('invalid_token');
+
+    const res2 = await postJson('/v1/verify', {
+      token: freshToken(),
+      deviceId: 'bad id',
+      signature: 'x',
+    });
+    expect(res2.status).toBe(400);
+    expect((await res2.json()).error).toBe('invalid_device_id');
+
+    const res3 = await postJson('/v1/verify', {
+      token: freshToken(),
+      deviceId: nextDeviceId(),
+      signature: '',
+    });
+    expect(res3.status).toBe(400);
+    expect((await res3.json()).error).toBe('invalid_signature');
+  });
+
+  it('404s unknown tokens, 410s expired tokens, 409s used tokens', async () => {
+    const username = nextUsername('states');
+
+    const unknown = await postJson('/v1/verify', {
+      token: freshToken(),
+      deviceId: nextDeviceId(),
+      signature: 'AAAA',
+    });
+    expect(unknown.status).toBe(404);
+    expect((await unknown.json()).error).toBe('unknown_token');
+
+    // Expired: seeded challenge with expires_at in the past.
+    const expired = await bindDevice({
+      username,
+      token: freshToken(),
+      expiresAt: Date.now() - 1000,
+    });
+    expect(expired.verifyResponse.status).toBe(410);
+    expect((await expired.verifyResponse.json()).error).toBe('expired_token');
+
+    // Used: seeded challenge with used_at set.
+    const used = await bindDevice({
+      username,
+      token: freshToken(),
+      usedAt: Date.now() - 1000,
+    });
+    expect(used.verifyResponse.status).toBe(409);
+    expect((await used.verifyResponse.json()).error).toBe('token_used');
+  });
+
+  it('rejects a verify signature made by the wrong key', async () => {
+    const username = nextUsername('wrongkey');
+    const kpA = await generateKeyPair();
+    const kpB = await generateKeyPair();
+    const jwkA = await exportPublicJwk(kpA.publicKey);
+    const token = freshToken();
+
+    // Challenge with key A, register the token, but sign verify with key B.
+    const challengeRes = await postJson('/v1/challenge', { username, pubkeyJwk: jwkA });
+    expect(challengeRes.status).toBe(200);
+    const issued = await challengeRes.json();
+    // The API issued its own token; seed the row for OUR token instead.
+    await testEnv.DB.prepare(
+      `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+       VALUES (?, ?, ?, 'test', ?, ?, NULL)`,
+    )
+      .bind(token, username.toLowerCase(), JSON.stringify(jwkA), Date.now(), Date.now() + 900_000)
+      .run();
+    await profileWithToken(username, token);
+    void issued;
+
+    const deviceId = nextDeviceId();
+    const sigB = await signCanonical(
+      kpB.privateKey,
+      buildVerifyCanonical(token, deviceId, WORKER_BASE),
+    );
+    const res = await postJson('/v1/verify', { token, deviceId, signature: sigB });
+    expect(res.status).toBe(401);
+    expect((await res.json()).error).toBe('invalid_signature');
+
+    // Control: the correct key verifies.
+    const sigA = await signCanonical(
+      kpA.privateKey,
+      buildVerifyCanonical(token, deviceId, WORKER_BASE),
+    );
+    const ok = await postJson('/v1/verify', { token, deviceId, signature: sigA });
+    expect(ok.status).toBe(200);
+  });
+
+  it('rejects a signature over the wrong server origin or wrong device id', async () => {
+    const username = nextUsername('origin');
+    const bound = await bindDevice({ username, token: freshToken() });
+    // bindDevice with a seeded token inserted the challenge for that token;
+    // re-use the same token/device but sign against a different origin.
+    const deviceId = bound.deviceId;
+    const token = bound.token;
+
+    const wrongOriginSig = await signCanonical(
+      bound.keyPair.privateKey,
+      buildVerifyCanonical(token, deviceId, 'https://evil.example'),
+    );
+    const res1 = await postJson('/v1/verify', { token, deviceId, signature: wrongOriginSig });
+    expect(res1.status).toBe(401);
+    expect((await res1.json()).error).toBe('invalid_signature');
+
+    const wrongDeviceSig = await signCanonical(
+      bound.keyPair.privateKey,
+      buildVerifyCanonical(token, 'other_device', WORKER_BASE),
+    );
+    const res2 = await postJson('/v1/verify', { token, deviceId, signature: wrongDeviceSig });
+    expect(res2.status).toBe(401);
+    expect((await res2.json()).error).toBe('invalid_signature');
+  });
+
+  it('404s when the token is not on the pinned profile (pasted elsewhere)', async () => {
+    const username = nextUsername('pasted');
+    const token = freshToken();
+    // Token lives on someone else's profile, not the pinned username's.
+    await profileWithToken(nextUsername('other'), token);
+    await profileWithToken(username, freshToken()); // pinned profile exists, wrong token
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(404);
+    expect((await bound.verifyResponse.json()).error).toBe('token_not_found');
+
+    // The challenge stays unconsumed so the user can retry.
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(token)
+      .first();
+    expect(challenge.used_at).toBeNull();
+  });
+
+  it('fetches only the pinned username, never a request-supplied one', async () => {
+    const username = nextUsername('pinned');
+    const other = nextUsername('other');
+    const token = freshToken();
+    await profileWithToken(username, freshToken()); // pinned profile, no token
+    await profileWithToken(other, token); // token pasted on the OTHER profile
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(404);
+
+    const requests = await adminRequests();
+    const paths = requests.map((r) => r.path);
+    expect(paths.some((p) => p.startsWith(`/u/${username}/`))).toBe(true);
+    expect(paths.some((p) => p.startsWith(`/u/${other}/`))).toBe(false);
+  });
+
+  it('retries the profile surface with backoff and a browser UA, then uses the status surface (anti-bot ladder)', async () => {
+    const username = nextUsername('antibot');
+    const token = freshToken();
+    // Profile surface is 403 (anti-bot); the token sits on the status surface.
+    await adminProfile({
+      username,
+      canonical: username,
+      antiBot: { profile: true },
+      tokens: [{ token, surface: 'status' }],
+    });
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(200);
+    expect(bound.verifyData.username).toBe(username);
+
+    const requests = await adminRequests();
+    const profileHits = requests.filter((r) => r.path === `/u/${username}/`);
+    const statusHits = requests.filter((r) => r.path === `/u/${username}/status/`);
+    // Retried the blocked profile surface (3 attempts), then moved on.
+    expect(profileHits.length).toBe(3);
+    expect(statusHits.length).toBe(1);
+    // Every fetch used a normal browser UA.
+    for (const r of requests) {
+      expect(r.ua).toContain('Mozilla');
+      expect(r.ua).toContain('Chrome');
+    }
+  });
+
+  it('walks the whole surface ladder when profile and status are both blocked', async () => {
+    const username = nextUsername('ladder');
+    const token = freshToken();
+    await adminProfile({
+      username,
+      canonical: username,
+      antiBot: { profile: true, status: true },
+      tokens: [{ token, surface: 'reviews' }],
+    });
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(200);
+    const requests = await adminRequests();
+    expect(requests.filter((r) => r.path === `/u/${username}/`).length).toBe(3);
+    expect(requests.filter((r) => r.path === `/u/${username}/status/`).length).toBe(3);
+    expect(requests.filter((r) => r.path === `/u/${username}/reviews/`).length).toBe(1);
+  });
+
+  it('503 retry_later when every surface fails at the network level', async () => {
+    const username = nextUsername('netfail');
+    const token = freshToken();
+    await adminProfile({ username, canonical: username, networkError: true, tokens: [{ token }] });
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(503);
+    const data = await bound.verifyResponse.json();
+    expect(data.error).toBe('retry_later');
+    expect(bound.verifyResponse.headers.get('retry-after')).toBeTruthy();
+
+    // Challenge not consumed: the user can retry later.
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(token)
+      .first();
+    expect(challenge.used_at).toBeNull();
+  });
+
+  it('detects a rename when the profile no longer resolves: username_key goes NULL', async () => {
+    const username = nextUsername('rename');
+    // Bind first while the profile resolves.
+    const bound = await bindDevice({ username, canonical: username });
+    expect(bound.verifyResponse.status).toBe(200);
+
+    // Now the username stops resolving entirely.
+    await adminProfile({ username, canonical: username, notFound: true });
+    const token = freshToken();
+    const again = await bindDevice({ username, token });
+    expect(again.verifyResponse.status).toBe(404);
+    expect((await again.verifyResponse.json()).error).toBe('token_not_found');
+
+    const user = await testEnv.DB
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .bind(bound.userId)
+      .first();
+    expect(user.username_key).toBeNull();
+  });
+
+  it('detects a rename when the profile resolves to a different canonical name', async () => {
+    const username = nextUsername('squat');
+    const bound = await bindDevice({ username, canonical: username });
+    expect(bound.verifyResponse.status).toBe(200);
+
+    // The same URL now serves a different profile (canonical case differs).
+    const token = freshToken();
+    await adminProfile({
+      username,
+      canonical: 'DifferentPerson',
+      tokens: [{ token }],
+    });
+    const again = await bindDevice({ username, token });
+    expect(again.verifyResponse.status).toBe(409);
+    const data = await again.verifyResponse.json();
+    expect(data.error).toBe('username_changed');
+    expect(data.canonicalUsername).toBe('DifferentPerson');
+
+    const user = await testEnv.DB
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .bind(bound.userId)
+      .first();
+    expect(user.username_key).toBeNull();
+  });
+
+  it('409 device_conflict when the device is already bound to another user', async () => {
+    const usernameA = nextUsername('conflictA');
+    const usernameB = nextUsername('conflictB');
+    const sharedDevice = nextDeviceId('shared');
+
+    const a = await bindDevice({ username: usernameA, deviceId: sharedDevice });
+    expect(a.verifyResponse.status).toBe(200);
+
+    // B challenges for their own username but presents A's device id.
+    const b = await bindDevice({ username: usernameB, deviceId: sharedDevice });
+    expect(b.verifyResponse.status).toBe(409);
+    expect((await b.verifyResponse.json()).error).toBe('device_conflict');
+
+    // B's challenge was not consumed.
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(b.token)
+      .first();
+    expect(challenge.used_at).toBeNull();
+    // A's device still points at A.
+    const device = await testEnv.DB
+      .prepare('SELECT user_id FROM devices WHERE device_id = ?')
+      .bind(sharedDevice)
+      .first();
+    expect(device.user_id).toBe(a.userId);
+  });
+
+  it('re-binding a revoked device for the same user refreshes the key and un-revokes', async () => {
+    const username = nextUsername('rebind');
+    const deviceId = nextDeviceId('rebind');
+    const first = await bindDevice({ username, deviceId });
+    expect(first.verifyResponse.status).toBe(200);
+
+    // Revoke via a second device of the same user.
+    const second = await bindDevice({ username, deviceId: nextDeviceId('rebind2') });
+    const revokeRes = await signedFetch({
+      method: 'DELETE',
+      pathAndQuery: `/v1/devices/${deviceId}`,
+      body: null,
+      deviceId: second.deviceId,
+      keyPair: second.keyPair,
+    });
+    expect(revokeRes.status).toBe(200);
+
+    // Revoked device is rejected...
+    const rejected = await signedFetch({
+      method: 'GET',
+      pathAndQuery: '/v1/me',
+      body: null,
+      deviceId,
+      keyPair: first.keyPair,
+    });
+    expect(rejected.status).toBe(401);
+    expect((await rejected.json()).error).toBe('revoked_device');
+
+    // ...until it re-binds with a fresh challenge (public profile is the proof).
+    const reborn = await bindDevice({ username, deviceId, keyPair: await generateKeyPair() });
+    expect(reborn.verifyResponse.status).toBe(200);
+    const device = await testEnv.DB
+      .prepare('SELECT revoked_at, pubkey_jwk FROM devices WHERE device_id = ?')
+      .bind(deviceId)
+      .first();
+    expect(device.revoked_at).toBeNull();
+    expect(JSON.parse(device.pubkey_jwk).x).toBe(reborn.publicJwk.x);
+
+    const me = await signedFetch({
+      method: 'GET',
+      pathAndQuery: '/v1/me',
+      body: null,
+      deviceId,
+      keyPair: reborn.keyPair,
+    });
+    expect(me.status).toBe(200);
+  });
+});
