@@ -72,15 +72,20 @@ export function preflight(request, env) {
  * Best-effort client IP for rate limiting (section 7: CF-Connecting-IP counters).
  *
  * Trust model: these headers are trusted only from a proxy that sets or
- * overwrites them. Cloudflare sets CF-Connecting-IP itself. The VPS fallback
- * must have its reverse proxy OVERWRITE X-Forwarded-For (never append to a
- * client-supplied value); otherwise a client can spoof the header and evade
- * or poison the per-IP rate limits.
+ * overwrites them. Cloudflare sets CF-Connecting-IP itself. For the plain
+ * X-Forwarded-For fallback only the LAST (rightmost) entry is used: it is the
+ * hop added by the nearest trusted proxy, while earlier entries are
+ * client-controlled and can be spoofed to evade or poison the per-IP limits.
+ * A reverse proxy that does not set or overwrite XFF still leaves 'unknown',
+ * which shares one bucket - fail closed, not open.
  */
 export function clientIp(request) {
   const cf = request.headers.get('cf-connecting-ip');
-  if (cf) return cf;
+  if (cf && cf.trim()) return cf.trim();
   const xff = request.headers.get('x-forwarded-for');
-  if (xff) return xff.split(',')[0].trim();
+  if (xff) {
+    const hops = xff.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+    if (hops.length > 0) return hops[hops.length - 1];
+  }
   return 'unknown';
 }

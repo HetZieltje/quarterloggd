@@ -97,8 +97,13 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
 
   const more = rows.results.length > PAGE_CAP;
   const page = rows.results.slice(0, PAGE_CAP);
+  // userId lets the extension key its profile cache on the resolved id, so a
+  // renamed or reused username cannot inherit another id's cached ratings.
+  // Deliberately absent from empty404: that shape must not leak whether a
+  // hidden/unknown user exists.
   return json(
     {
+      userId: target.id,
       ratings: page.map((r) => ({
         gameId: r.game_id,
         stars: r.stars,

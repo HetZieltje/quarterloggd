@@ -204,11 +204,24 @@ export async function handleVerify(request, env, now) {
     });
   }
 
+  // Atomic single-use consumption BEFORE any destructive write: consuming
+  // first means a concurrent verify's token_used 409 can never leave the
+  // rename-recovery UPDATE applied without a successful verify. The cost of
+  // losing the recovery race after consumption is a burnt token (409
+  // username_taken) - strictly better than the reverse.
+  const consumed = await db
+    .prepare('UPDATE verify_challenges SET used_at = ? WHERE token = ? AND used_at IS NULL')
+    .bind(now, token)
+    .run();
+  if (!consumed.meta || consumed.meta.changes === 0) {
+    return jsonError('token_used', request, env, 409);
+  }
+
   // Rename recovery (section 5.1): the challenge name has no current holder
   // and the presenting device belongs to an unverified user (username_key
   // NULL after rename detection). Re-attach that user to the new name. The
   // conditional update loses to a concurrent squat: zero rows changed means
-  // another active user took the name first -> 409, token left unconsumed.
+  // another active user took the name first -> 409 (token already consumed).
   let recoveredUserId = null;
   if (!existingUser && existingDevice && deviceUser && deviceUser.username_key == null) {
     const recovered = await db
@@ -223,16 +236,6 @@ export async function handleVerify(request, env, now) {
       return jsonError('username_taken', request, env, 409);
     }
     recoveredUserId = deviceUser.id;
-  }
-
-  // Atomic single-use consumption: zero rows updated means a concurrent
-  // verify won the race.
-  const consumed = await db
-    .prepare('UPDATE verify_challenges SET used_at = ? WHERE token = ? AND used_at IS NULL')
-    .bind(now, token)
-    .run();
-  if (!consumed.meta || consumed.meta.changes === 0) {
-    return jsonError('token_used', request, env, 409);
   }
 
   // Upsert user (canonical case from the profile). A recovered user was

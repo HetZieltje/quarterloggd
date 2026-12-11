@@ -127,7 +127,7 @@ export async function fetchProfileForToken(opts) {
   let networkAttempts = 0;
   let totalAttempts = 0;
 
-  for (const template of templates) {
+  for (const [surfaceIndex, template] of templates.entries()) {
     const url = base + template.replaceAll('{username}', encodeURIComponent(username));
     for (let attempt = 0; attempt < attempts; attempt++) {
       totalAttempts++;
@@ -172,8 +172,17 @@ export async function fetchProfileForToken(opts) {
       }
 
       if (res.status === 404) {
-        // The username does not resolve at all: rename/unverified detection.
-        return { found: false, notFound: true };
+        // Only the FIRST surface (the profile page itself) proves the
+        // username no longer resolves. A 404 on an alternate surface
+        // (status/, reviews/) says nothing about the profile: the main page
+        // answered fine, so treat it like a token-absent surface and keep
+        // the ladder going. Destructive consumers (unverify on rename) must
+        // never fire off a subpage 404.
+        if (surfaceIndex === 0) {
+          return { found: false, notFound: true };
+        }
+        lastStatus = 'surface-404';
+        break;
       }
 
       // 403 anti-bot or 5xx: retry the same surface with backoff.
