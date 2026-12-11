@@ -336,3 +336,34 @@ test('setSettings records a pending share push when the PATCH fails', async func
   assert.equal(await rig.store.getSharePushPending(), true);
   assert.equal((await rig.store.getSettings()).shareEnabled, false, 'local intent kept');
 });
+
+test('profile cache is FIFO-capped at PROFILE_CACHE_MAX entries', async function () {
+  let calls = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        calls++;
+        const m = /\/v1\/users\/([^/]+)\/ratings/.exec(call.url);
+        const name = decodeURIComponent(m[1]);
+        return { status: 200, body: { userId: 'id-' + name.toLowerCase(), ratings: [] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  const router = makeRouter(rig);
+  const N = router.PROFILE_CACHE_MAX;
+  const name = i => 'User' + i;
+  // Fill past the cap: the first entry must be evicted.
+  for (let i = 0; i <= N; i++) {
+    await router.handle({ type: 'qs2_getProfileRatings', username: name(i) });
+  }
+  assert.equal(router.profileCacheSize(), N);
+  const afterFill = calls;
+  // Re-lookup the FIRST username inside the positive TTL: evicted, so the
+  // SW must refetch it. A still-cached entry would not.
+  await router.handle({ type: 'qs2_getProfileRatings', username: name(0) });
+  assert.equal(calls, afterFill + 1);
+  // A recently fetched entry is still cached: no extra call.
+  await router.handle({ type: 'qs2_getProfileRatings', username: name(N) });
+  assert.equal(calls, afterFill + 1);
+});

@@ -27,8 +27,22 @@
 
   const PROFILE_CACHE_POSITIVE_MS = 5 * 60 * 1000;
   const PROFILE_CACHE_NEGATIVE_MS = 60 * 1000;
+  // A long-lived service worker could otherwise grow the cache without
+  // bound while the user browses many profiles in one session.
+  const PROFILE_CACHE_MAX = 200;
   const QUEUE_CAP = 5000;
   const profileCache = new Map();
+
+  // FIFO-capped insert: Map iteration is insertion order, so the oldest
+  // entry (cached or touched earliest) is evicted first. Re-setting an
+  // existing key keeps its position - acceptable for a 5-minute TTL cache.
+  function cachePut(key, value) {
+    profileCache.set(key, value);
+    if (profileCache.size > PROFILE_CACHE_MAX) {
+      const oldest = profileCache.keys().next().value;
+      profileCache.delete(oldest);
+    }
+  }
   // username (lowercased) -> resolved user id, so a later lookup can use the
   // id-keyed cache entry before the request is made.
   const profileIds = new Map();
@@ -361,7 +375,7 @@
       res = await http(settings.serverUrl, path, { method: 'GET' });
     }
     if (res.status === 404) {
-      profileCache.set(lookupKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
+      cachePut(lookupKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
       return { ok: true, ratings: [], cached: false };
     }
     if (!res.ok) return { ok: false, error: apiError(res, 'profile_lookup_failed') };
@@ -377,7 +391,7 @@
     }
     const raw = res.json && Array.isArray(res.json.ratings) ? res.json.ratings : [];
     const ratings = raw.map(sanitizeProfileRating).filter(function (r) { return !!r; });
-    profileCache.set(cacheKey, { at: now(), ttl: PROFILE_CACHE_POSITIVE_MS, ratings: ratings });
+    cachePut(cacheKey, { at: now(), ttl: PROFILE_CACHE_POSITIVE_MS, ratings: ratings });
     return { ok: true, ratings: ratings, cached: false };
   }
 
@@ -406,6 +420,8 @@
     handle: handle,
     PROFILE_CACHE_POSITIVE_MS: PROFILE_CACHE_POSITIVE_MS,
     PROFILE_CACHE_NEGATIVE_MS: PROFILE_CACHE_NEGATIVE_MS,
+    PROFILE_CACHE_MAX: PROFILE_CACHE_MAX,
+    profileCacheSize: function () { return profileCache.size; },
   };
 });
 
