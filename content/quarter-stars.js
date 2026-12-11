@@ -1201,6 +1201,7 @@
       delete el.dataset.qsMirror;
       delete el.dataset.qsMirrorOrigValue;
       delete el.dataset.qsMirrorOrigChecked;
+      delete el.dataset.qsMirrorSent;
     });
     snapshotModalRadios(field, gameId);
 
@@ -2313,7 +2314,7 @@
   // without touching another page's record.
   // v1.13.20: compare pathname AND the remaining query (a different query state of
   // the same path is a different page for this purpose).
-  function clearAppliedFilterForPath() {
+  function clearAppliedFilterForUrl() {
     try {
       const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
       if (!cur) return;
@@ -2402,7 +2403,7 @@
         filterIntended = null;
         filterExactKey = '';
         filterExactStars.clear();
-        clearAppliedFilterForPath(); // v1.13.19/20: URL-scoped (the record carries ?qs)
+        clearAppliedFilterForUrl(); // v1.13.19/20: URL-scoped (the record carries ?qs)
         restore();
         return;
       }
