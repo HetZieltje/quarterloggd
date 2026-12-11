@@ -116,6 +116,21 @@ describe('ratings push/pull', () => {
     expect(reasons).toContain('invalid_record');
   });
 
+  it('rejects updatedAt 0 with invalid_updated_at (server keeps rejecting non-positive stamps)', async () => {
+    const bound = await makeUser();
+    const res = await pushRatings(bound, [
+      { gameId: '306', stars: 4, updatedAt: 0 },
+      { gameId: '307', stars: 4, updatedAt: -1 },
+    ]);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.accepted).toBe(0);
+    expect(data.rejected).toEqual([
+      { gameId: '306', reason: 'invalid_updated_at' },
+      { gameId: '307', reason: 'invalid_updated_at' },
+    ]);
+  });
+
   it('accepts boundary stars: 0 (tombstone), 0.25 and 5', async () => {
     const bound = await makeUser();
     const now = Date.now();
@@ -299,20 +314,34 @@ describe('tombstones', () => {
 });
 
 describe('pull semantics: since, cursor, caps', () => {
-  it('since= returns only rows updated at or after the stamp', async () => {
+  it('since= filters on server receive time, so a skewed peer clock cannot hide a row', async () => {
     const bound = await makeUser();
     const now = Date.now();
-    await pushRatings(bound, [
-      { gameId: '901', stars: 1, updatedAt: now - 3000 },
-      { gameId: '902', stars: 2, updatedAt: now - 2000 },
-    ]);
-    const mid = now - 1500; // between 902 (now-2000) and 903 (now-1000)
+    // Two rows with extreme client stamps but known server receive times.
+    await testEnv.DB.prepare(
+      `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
+       VALUES (?, '901', 1, ?, ?, 'seed')`,
+    )
+      .bind(bound.userId, now + 86_400_000, now - 5000) // future stamp, received before the window
+      .run();
+    await testEnv.DB.prepare(
+      `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
+       VALUES (?, '902', 2, ?, ?, 'seed')`,
+    )
+      .bind(bound.userId, now - 86_400_000, now - 500) // old stamp, received inside the window
+      .run();
     await pushRatings(bound, [{ gameId: '903', stars: 3, updatedAt: now - 1000 }]);
 
+    const mid = now - 1500;
     const res = await pullRatings(bound, `?since=${mid}`);
     const data = await res.json();
-    const games = data.ratings.map((r) => r.gameId);
-    expect(games).toEqual(['903']);
+    // 901 is excluded (received before since) even though its updated_at is
+    // newer; 902 is included (received after since) even though its
+    // updated_at is older.
+    expect(data.ratings.map((r) => r.gameId)).toEqual(['902', '903']);
+    // serverNow lets the client anchor the next since= on server time.
+    expect(data.serverNow).toBeGreaterThanOrEqual(now);
+    expect(data.serverNow).toBeLessThanOrEqual(Date.now());
   });
 
   it('since older than tombstone retention degrades to a full pull', async () => {

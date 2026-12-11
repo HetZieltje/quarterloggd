@@ -6,8 +6,11 @@
 //   - idempotent push; batch cap 500 records; per-user cap 100,000 ratings
 //   - game_id validated ^[0-9]{1,12}$; stars validated server-side
 //   - DELETE writes a tombstone (stars = 0) and never removes the row
-//   - GET supports cursor pagination and since=, degrading to a full pull
-//     when tombstone retention may have expired
+//   - GET supports cursor pagination and since=, filtering on received_at
+//     (server receive time) so a clock-skewed peer cannot land outside the
+//     since window; serverNow is returned so clients can anchor the next
+//     since= on server time, and it degrades to a full pull when tombstone
+//     retention may have expired
 
 import { json, jsonError } from '../http.js';
 import { parseJsonBody } from '../auth.js';
@@ -62,7 +65,9 @@ export async function handleGetRatings(request, env, now, auth, query) {
     params.push(cursor);
   }
   if (since != null) {
-    where.push('updated_at >= ?');
+    // Server receive time, not the client-stamped updated_at: a peer with a
+    // skewed clock cannot push a row outside the since window.
+    where.push('received_at >= ?');
     params.push(since);
   }
 
@@ -83,6 +88,7 @@ export async function handleGetRatings(request, env, now, auth, query) {
       ratings: page.map(ratingRow),
       cursor: more ? page[page.length - 1].game_id : null,
       more,
+      serverNow: now,
     },
     request,
     env,
