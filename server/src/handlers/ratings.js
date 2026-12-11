@@ -10,6 +10,7 @@
 //     when tombstone retention may have expired
 
 import { json, jsonError } from '../http.js';
+import { parseJsonBody } from '../auth.js';
 import { isValidGameId, isValidStars } from '../validation.js';
 import {
   clampUpdatedAt,
@@ -93,10 +94,15 @@ export async function handleGetRatings(request, env, now, auth, query) {
  * Apply one validated record with clamped LWW. Returns 'written' | 'stale'.
  */
 async function applyRecord(db, userId, gameId, stars, clampedUpdatedAt, deviceId, now) {
-  const existing = await db
+  const existingRow = await db
     .prepare('SELECT updated_at, device_id FROM ratings WHERE user_id = ? AND game_id = ?')
     .bind(userId, gameId)
     .first();
+
+  // Map the stored row into the camelCase shape lwwWins expects.
+  const existing = existingRow
+    ? { updatedAt: existingRow.updated_at, deviceId: existingRow.device_id }
+    : null;
 
   const incoming = { updatedAt: clampedUpdatedAt, deviceId };
   if (!lwwWins(incoming, existing)) return 'stale';
@@ -120,12 +126,13 @@ export async function handlePostRatings(request, env, now, auth) {
   const userId = auth.device.user_id;
   const deviceId = auth.device.device_id;
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
+  // The auth middleware already consumed the raw body for hashing; parse the
+  // JSON from the exact signed bytes.
+  const parsed = parseJsonBody(auth.rawBody);
+  if (!parsed.ok) {
     return jsonError('invalid_json', request, env, 400);
   }
+  const body = parsed.value;
   if (body == null || typeof body !== 'object' || Array.isArray(body)) {
     return jsonError('invalid_body', request, env, 400);
   }

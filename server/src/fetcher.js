@@ -138,6 +138,7 @@ export async function fetchProfileForToken(opts) {
       }
 
       let res;
+      let html = null;
       try {
         res = await fetchImpl(url, {
           method: 'GET',
@@ -151,14 +152,15 @@ export async function fetchProfileForToken(opts) {
           cache: 'no-store', // never persisted, never cached
           signal: AbortSignal.timeout(timeoutMs),
         });
+        if (res.status === 200) html = await res.text();
       } catch {
+        // Network-level failure (connect, headers or body read): retry.
         networkAttempts++;
         lastStatus = 'network';
-        continue; // retry this surface
+        continue;
       }
 
       if (res.status === 200) {
-        const html = await res.text();
         const canonicalUsername = extractCanonicalUsername(html);
         if (typeof html === 'string' && html.includes(token)) {
           return { found: true, canonicalUsername: canonicalUsername || null };

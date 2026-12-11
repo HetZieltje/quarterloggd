@@ -3,6 +3,7 @@
 // through them.
 
 import { json, jsonError } from '../http.js';
+import { parseJsonBody } from '../auth.js';
 
 export async function handleGetMe(request, env, now, auth) {
   const user = await env.DB
@@ -42,12 +43,13 @@ export async function handleGetMe(request, env, now, auth) {
 }
 
 export async function handlePatchMe(request, env, now, auth) {
-  let body;
-  try {
-    body = await request.json();
-  } catch {
+  // The auth middleware already consumed the raw body for hashing; parse the
+  // JSON from the exact signed bytes.
+  const parsed = parseJsonBody(auth.rawBody);
+  if (!parsed.ok) {
     return jsonError('invalid_json', request, env, 400);
   }
+  const body = parsed.value;
   if (body == null || typeof body !== 'object' || Array.isArray(body)) {
     return jsonError('invalid_body', request, env, 400);
   }

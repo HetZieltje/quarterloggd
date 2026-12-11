@@ -54,7 +54,9 @@ export async function handleVerify(request, env, now) {
     return jsonError('invalid_device_id', request, env, 400);
   }
   if (typeof signature !== 'string' || signature.length === 0) {
-    return jsonError('invalid_signature', request, env, 401);
+    // Missing/empty signature is a malformed body (400); a cryptographically
+    // invalid signature is an authentication failure (401) below.
+    return jsonError('invalid_signature', request, env, 400);
   }
 
   // Load the challenge row.
