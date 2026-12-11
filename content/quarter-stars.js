@@ -2328,7 +2328,16 @@
         // v1.13.32: write only on change - textContent assignment always queues a
         // childList mutation, which would retrigger scan() through the document
         // observer forever (one full scan per frame).
-        const next = orig.replace(/\d+/, String(Math.max(0, n - hidden)));
+        // v1.13.38 (user): rewrite the noun along with the number - the site bakes
+        // singular/plural around its own count, so subtracting hidden cards left
+        // "Showing 1 games" and, from the site's singular, "0 game".
+        const shownN = Math.max(0, n - hidden);
+        let next = orig.replace(/(Showing\s+)(\d+)(\s+)(games?)\b/i, (m0, pre, num, sep, word) => {
+          const noun = shownN === 1 ? 'game' : 'games';
+          return pre + shownN + sep + (/^[A-Z]/.test(word) ? noun[0].toUpperCase() + noun.slice(1) : noun);
+        });
+        // unknown noun shape: still subtract (the old number-only rewrite)
+        if (next === orig && shownN !== n) next = orig.replace(/\d+/, String(shownN));
         if (shown !== next) el.textContent = next;
         el.dataset.qsLastCount = next;
       });
@@ -2677,7 +2686,6 @@
         const c = cm ? parseInt(cm[1], 10) : 0;
         if (n >= 1 && n <= 10) qc[2 * n] += c;
       });
-      const max = Math.max(1, ...qc.slice(1)); // native scale (before quarter moves)
       exact.forEach(v => {
         const sq = 2 * Math.floor(v * 2); // where the server counted it
         const tq = Math.round(v * 4); // nearest quarter
@@ -2685,6 +2693,13 @@
           qc[sq]--; qc[tq]++;
         }
       });
+      // v1.13.37: scale by the largest DISPLAYED quarter count, i.e. after the
+      // moves above. The peak quarter bar then fills the widget exactly like
+      // the native single-bar histogram; scaling by the pre-split column max
+      // (v1.13.36 and earlier) left the split peak at a fraction of the height
+      // and a band of dead space above the bars. No bar can overflow: max is
+      // taken over the same qc the bars below read.
+      const max = Math.max(1, ...qc.slice(1));
       own.forEach(col => {
         const a = col.querySelector('a[href]');
         const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');

@@ -126,8 +126,7 @@
 .top-tooltip a[data-qs-quarters] > .bar-h {
   position: absolute;
   bottom: 0;
-  width: 35%; /* 70% of the half-column slot */
-  width: max(2px, 35%); /* same, but never thinner than 2px on very narrow graphs */
+  width: max(2px, 35%); /* 70% of the half-column slot; never thinner than 2px on very narrow graphs */
 }
 
 .top-tooltip a[data-qs-quarters] > .bar-h:first-child {
