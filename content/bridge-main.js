@@ -132,5 +132,63 @@
     storageRemove: function (key) { return call("storageRemove", { key: String(key) }); },
   };
   })();
+  // v1.13.27: observe (never modify) the site's log-save request so the content
+  // script can persist the exact quarter the site accepted. Two channels: the
+  // fetch/XHR wrappers below and a submit capture in the content script. The
+  // stamp is a one-shot DOM attribute that the content script removes.
+  (function () {
+    if (window.__bgdQSLogObserver) return;
+    window.__bgdQSLogObserver = true;
+    function ratingOf(body) {
+      try {
+        if (body && typeof body.get === 'function') {
+          var fv = body.get('rating');
+          if (fv == null) fv = body.get('rating_modal');
+          return fv == null ? null : String(fv);
+        }
+        var s = body == null ? '' : String(body);
+        var m = /(?:^|&)rating=([^&]*)/.exec(s) ||
+          /(?:^|&)rating_modal=([^&]*)/.exec(s) ||
+          /"rating"\s*:\s*"?([\d.]+)/.exec(s);
+        if (!m) return null;
+        try { return decodeURIComponent(m[1].replace(/\+/g, ' ')); } catch (_) { return m[1]; }
+      } catch (_) { return null; }
+    }
+    function stamp(url, body) {
+      try {
+        var m = /\/log\/(\d+)(?:[/?#]|$)/.exec(String(url || ''));
+        if (!m) return;
+        document.documentElement.setAttribute('data-qs-log-save',
+          JSON.stringify({ gameId: m[1], rating: ratingOf(body), at: Date.now() }));
+      } catch (_) {}
+    }
+    try {
+      var origFetch = window.fetch;
+      if (typeof origFetch === 'function') {
+        window.fetch = function (input, init) {
+          try {
+            var url = typeof input === 'string' ? input : (input && input.url);
+            var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+            if (method === 'POST' && /\/log\/\d+/.test(String(url))) stamp(url, init && init.body);
+          } catch (_) {}
+          return origFetch.apply(this, arguments);
+        };
+      }
+    } catch (_) {}
+    try {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        try { this.__qsUrl = url; this.__qsMethod = String(method || 'GET').toUpperCase(); } catch (_) {}
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function (body) {
+        try {
+          if (this.__qsMethod === 'POST' && /\/log\/\d+/.test(String(this.__qsUrl || ''))) stamp(this.__qsUrl, body);
+        } catch (_) {}
+        return origSend.apply(this, arguments);
+      };
+    } catch (_) {}
+  })();
 })();
 

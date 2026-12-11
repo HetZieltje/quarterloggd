@@ -3152,11 +3152,56 @@
   // rollback-only when unverifiable, rollback only while memory holds the click.
   // Floor-coincidence edge: an unconfirmed save loses exact precision, never
   // creates a phantom.
+  // v1.13.27: the site's log save is the one event that can confirm a modal
+  // quarter. Two independent observations feed noteLogSave(): a capture-phase
+  // submit listener (covers jQuery/form submits) and the MAIN-world fetch/XHR
+  // stamp `data-qs-log-save` written by bridge-main.js.
+  function noteLogSave(gameId, ratingRaw, source) {
+    const gid = String(gameId);
+    const r = Number(ratingRaw);
+    if (!/^\d+$/.test(gid) || !Number.isFinite(r) || r < 0 || r > 10) return;
+    const stars = r / 2;
+    const inModal = [...document.querySelectorAll('.qs-field[data-qs-modal="1"]')]
+      .some(w => w.getAttribute('data-game-id') === gid);
+    if (!inModal) return; // no modal session for this game
+    const mo = modalOptimistic.get(gid);
+    // The carrier held the LAST clicked quarter when the site read it, so the
+    // observation only confirms that exact value (a later click wins).
+    if (mo && Number(mo.clicked) === stars) {
+      mo.confirmed = stars;
+      // Persist now: the site may navigate before the modal's hidden reconcile.
+      storageSet(starsKey(gid), stars);
+      staticRowStars.set(gid, stars);
+      paintStaticRowsFor(gid, stars);
+    }
+    console.log(LOG, 'log save observed (' + source + ') for game', gid + ', rating', r);
+  }
+  document.addEventListener('submit', ev => {
+    const form = ev.target;
+    const action = form && form.getAttribute ? (form.getAttribute('action') || '') : '';
+    const m = /\/log\/(\d+)(?:[/?#]|$)/.exec(action);
+    if (!m) return;
+    const field = document.getElementById('modal-rating');
+    const checked = field && field.querySelector('input[name="rating_modal"]:checked');
+    if (checked) noteLogSave(m[1], checked.value, 'submit');
+  }, true);
+  const logSaveMo = new MutationObserver(records => {
+    records.forEach(rec => {
+      if (rec.attributeName !== 'data-qs-log-save') return;
+      const raw = document.documentElement.getAttribute('data-qs-log-save');
+      try { document.documentElement.removeAttribute('data-qs-log-save'); } catch (_) {}
+      if (!raw) return;
+      try { const d = JSON.parse(raw); noteLogSave(d.gameId, d.rating, 'bridge'); } catch (_) {}
+    });
+  });
+  logSaveMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-qs-log-save'] });
   function reconcileModalOptimistic() {
     modalOptimistic.forEach((mo, gid) => {
       const s = state.get(gid);
       // v1.12.0: only while memory still holds this session's latest click.
       if (!s || Number(s.stars) !== mo.clicked) return;
+      // v1.13.27: a save observed for this exact value already persisted it.
+      if (mo.confirmed != null && mo.confirmed === mo.clicked) return;
       // The site's save updates the PAGE widget's native radio; that is the only
       // reliable, self-independent signal we have (the modal group is ours).
       const nativeRadio = [...document.querySelectorAll('input.star-radio')]
