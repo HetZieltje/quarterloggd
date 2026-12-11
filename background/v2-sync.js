@@ -35,6 +35,10 @@
   const CLOCK_SKEW_MS = 5 * 60 * 1000;
   const PULL_ALARM = 'qs2-pull';
   const PULL_PERIOD_MINUTES = 5;
+  // One-shot alarm shadowing the in-memory retry timers: MV3 terminates the
+  // service worker and loses setTimeout, leaving durable queue retryAt
+  // entries with nothing to honor them until the next pull alarm.
+  const RETRY_ALARM = 'qs2-retry';
   const HTTP_TIMEOUT_MS = 15000;
 
   function parseRetryAfter(headers) {
@@ -197,6 +201,60 @@
       chromeApi.alarms.clear(PULL_ALARM);
     }
 
+    /* --------------- durable retry wake-up (RETRY_ALARM) ---------------- */
+
+    // alarms.get with both Chrome shapes (promise and callback); null when
+    // absent or when the API surface is unavailable.
+    function getAlarm(name) {
+      return new Promise(function (resolve) {
+        if (!chromeApi || !chromeApi.alarms || typeof chromeApi.alarms.get !== 'function') { resolve(null); return; }
+        try {
+          const maybe = chromeApi.alarms.get(name);
+          if (maybe && typeof maybe.then === 'function') {
+            maybe.then(function (a) { resolve(a || null); }, function () { resolve(null); });
+            return;
+          }
+          chromeApi.alarms.get(name, function (a) { resolve(a || null); });
+        } catch (_) { resolve(null); }
+      });
+    }
+
+    // Earliest pending (non-dead) queue retryAt across devices; 0 when none.
+    async function earliestRetryAt() {
+      const devices = await store.listDevices();
+      let earliest = 0;
+      for (const dev of devices) {
+        const q = await store.getQueue(dev.account);
+        Object.keys(q).forEach(function (id) {
+          const e = q[id];
+          if (e && !e.dead && e.retryAt && (!earliest || e.retryAt < earliest)) earliest = e.retryAt;
+        });
+      }
+      return earliest;
+    }
+
+    // Keep a one-shot alarm aimed at the earliest pending retry. Recreating
+    // on every drain would restart the alarm and push its fire time away, so
+    // only replace it when the existing fire is meaningfully LATER than the
+    // new target (an earlier-or-equal alarm already honors every retryAt).
+    // No target: recompute from the queues (SW restart path).
+    async function ensureRetryAlarm(targetMs) {
+      if (!chromeApi || !chromeApi.alarms || typeof chromeApi.alarms.create !== 'function') return;
+      let target = targetMs;
+      if (target == null) {
+        target = await earliestRetryAt();
+        if (!target) { clearRetryAlarm(); return; }
+      }
+      const existing = await getAlarm(RETRY_ALARM);
+      if (existing && existing.scheduledTime <= target + 1000) return;
+      chromeApi.alarms.create(RETRY_ALARM, { when: Math.max(target, now() + 1000) });
+    }
+
+    function clearRetryAlarm() {
+      if (!chromeApi || !chromeApi.alarms || typeof chromeApi.alarms.clear !== 'function') return;
+      chromeApi.alarms.clear(RETRY_ALARM);
+    }
+
     /* ---------------- terminal auth failures ---------------- */
 
     // The device is gone server-side (revoked by the user elsewhere, or
@@ -227,6 +285,7 @@
       attempt = 0;
       setState('disabled');
       clearAlarm();
+      clearRetryAlarm();
     }
 
     async function refreshMode() {
@@ -262,8 +321,11 @@
       const devices = await store.listDevices();
       setState(devices.length ? 'idle' : 'unbound');
       if (devices.length) {
-        pull().catch(function () {});
+        await pull().catch(function () {});
         scheduleDrain(0);
+        // In-memory retry timers died with the previous SW instance; the
+        // durable retryAt entries need their alarm shadow re-armed.
+        await ensureRetryAlarm();
       }
     }
 
@@ -705,7 +767,12 @@
           }
           if (!remaining) break;
         }
-        if (nextRetryAt) scheduleRetry(Math.max(0, nextRetryAt - now()));
+        if (nextRetryAt) {
+          scheduleRetry(Math.max(0, nextRetryAt - now()));
+          // Durable shadow: if MV3 kills the SW before the in-memory timer
+          // runs, the alarm still fires at (about) the same moment.
+          ensureRetryAlarm(nextRetryAt).catch(function () {});
+        }
         if (revokedAccounts.size) {
           // handleRevokedDevice + refreshMode left the engine unbound; do
           // not overwrite that with idle. The drain itself succeeded in the
@@ -755,7 +822,15 @@
     }
 
     async function handleAlarm(alarm) {
-      if (!alarm || alarm.name !== PULL_ALARM) return;
+      if (!alarm) return;
+      if (alarm.name === RETRY_ALARM) {
+        await retry();
+        // Re-arm from whatever retryAt entries remain (drain already armed
+        // the in-memory timer; this keeps the durable shadow in step).
+        await ensureRetryAlarm();
+        return;
+      }
+      if (alarm.name !== PULL_ALARM) return;
       const devices = await store.listDevices();
       if (devices.length) await reconcileShare(devices[0]);
       await pull();
@@ -833,6 +908,7 @@
     TOMBSTONE_RETENTION_MS: TOMBSTONE_RETENTION_MS,
     CLOCK_SKEW_MS: CLOCK_SKEW_MS,
     PULL_ALARM: PULL_ALARM,
+    RETRY_ALARM: RETRY_ALARM,
     PULL_PERIOD_MINUTES: PULL_PERIOD_MINUTES,
     fetchJson: fetchJson,
     validStars: validStars,

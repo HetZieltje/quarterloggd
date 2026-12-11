@@ -27,7 +27,7 @@ function createFakeChrome() {
   const data = new Map();
   const onChanged = createEvent();
   const onAlarm = createEvent();
-  const alarmCalls = { created: [], cleared: [] };
+  const alarmCalls = { created: [], cleared: [], active: {} };
 
   function select(keys) {
     if (keys === null || keys === undefined) {
@@ -94,8 +94,27 @@ function createFakeChrome() {
     },
     alarms: {
       onAlarm: onAlarm,
-      create: function (name, info) { alarmCalls.created.push({ name: name, info: info }); },
-      clear: function (name, cb) { alarmCalls.cleared.push(name); if (cb) cb(true); },
+      create: function (name, info) {
+        alarmCalls.created.push({ name: name, info: info });
+        // Chrome replaces a same-named alarm; scheduledTime only meaningful
+        // for one-shot ({ when }) alarms - period alarms report Infinity so
+        // "is the existing fire time early enough" checks treat them as late.
+        alarmCalls.active[name] = {
+          name: name,
+          scheduledTime: info && info.when ? info.when : Infinity,
+          periodInMinutes: info ? info.periodInMinutes : undefined,
+        };
+      },
+      get: function (name, cb) {
+        const found = alarmCalls.active[name] || null;
+        if (cb) { cb(found); return; }
+        return Promise.resolve(found);
+      },
+      clear: function (name, cb) {
+        alarmCalls.cleared.push(name);
+        delete alarmCalls.active[name];
+        if (cb) cb(true);
+      },
     },
   };
 

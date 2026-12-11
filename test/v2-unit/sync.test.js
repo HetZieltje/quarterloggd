@@ -467,3 +467,66 @@ test('V1 unscoped->scoped migration: fabricated edits for the empty account are 
   assert.equal(postCalls(rig).length, 0);
   assert.equal((await rig.store.getQueue(''))['123'].stars, 4);
 });
+
+test('service-worker restart re-arms the durable retry alarm for pending backoff', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  // A previous push failure left this entry in per-entry backoff. The
+  // in-memory retry timer died with the previous SW instance.
+  const retryAt = rig.clock.now + 2000;
+  await rig.seed({
+    [rig.QS2Store.queueKey('acct')]: {
+      '111': { stars: 4, updatedAt: 100, deviceId: 'd1', attempts: 1, retryAt: retryAt },
+    },
+  });
+  const store2 = rig.QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
+  const engine2 = QS2Sync.createEngine({
+    store: store2,
+    identity: rig.identity,
+    chrome: rig.chrome,
+    fetchImpl: rig.fetchFn,
+    now: function () { return rig.clock.now; },
+    setTimeout: rig.timers.setTimeout,
+    clearTimeout: rig.timers.clearTimeout,
+    random: function () { return 0.5; },
+  });
+  await engine2.start();
+  const alarm = rig.chrome._alarmCalls.active[QS2Sync.RETRY_ALARM];
+  assert.ok(alarm, 'one-shot retry alarm created on restart');
+  assert.equal(alarm.scheduledTime, retryAt);
+  // Disabling sync tears the durable wake-up down with everything else.
+  engine2.disableSync();
+  assert.equal(rig.chrome._alarmCalls.active[QS2Sync.RETRY_ALARM], undefined);
+});
+
+test('the durable retry alarm firing drains due entries and clears itself', async function () {
+  let posts = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') {
+        posts++;
+        if (posts === 1) {
+          return { status: 200, body: { accepted: 0, rejected: [{ gameId: '111', reason: 'invalid_updated_at' }] } };
+        }
+      }
+      return { status: 200, body: { ratings: [], accepted: 1, rejected: 0 } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  await rig.engine.drain();
+  const entry = (await rig.store.getQueue('acct'))['111'];
+  assert.ok(entry && entry.retryAt, 'entry is waiting on per-entry backoff');
+  // The in-memory timer alone would be lost here; the alarm is the durable path.
+  assert.ok(rig.chrome._alarmCalls.active[QS2Sync.RETRY_ALARM], 'retry alarm shadowing the timer');
+  // The alarm fires after backoff: retry() pushes the due entry.
+  rig.clock.now = entry.retryAt + 1;
+  await rig.engine.handleAlarm({ name: QS2Sync.RETRY_ALARM });
+  assert.equal(posts, 2);
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  assert.equal(rig.chrome._alarmCalls.active[QS2Sync.RETRY_ALARM], undefined, 'no pending retry, no alarm');
+});
