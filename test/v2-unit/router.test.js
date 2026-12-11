@@ -247,3 +247,92 @@ test('qs2_disconnect still clears locally when the server is unreachable', async
   assert.equal(await rig.store.getDevice('acct'), null);
   assert.equal(await rig.store.getActiveAccount(), null);
 });
+
+test('qs2_export works without a bound account and skips timestamp-less entries', async function () {
+  const rig = createRig();
+  await rig.seed({
+    'bgd_qs_stars_333': 4,
+    'bgd_qs_stars_444': 2.5,
+  });
+  await rig.store.setMeta('', '333', { updatedAt: 12345, deviceId: null, syncedAt: null });
+  // 444 has no meta at all: no provenance stamp.
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_export' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ratings, [{ gameId: '333', stars: 4, updatedAt: 12345 }]);
+  assert.equal(res.skippedNoTimestamp, 1);
+  assert.equal(res.data.exportedBy, null);
+});
+
+test('qs2_export merges accounts LWW when no active account is set', async function () {
+  const rig = createRig();
+  await rig.seed({ 'bgd_qs_stars_acctA_555': 1.5 });
+  await rig.store.setMeta('acctA', '555', { updatedAt: 500, deviceId: 'dA', syncedAt: null });
+  await rig.seed({ 'bgd_qs_stars_acctB_555': 3 });
+  await rig.store.setMeta('acctB', '555', { updatedAt: 900, deviceId: 'dB', syncedAt: null });
+  await rig.store.setDevice('acctA', { userId: 1, username: 'A', deviceId: 'dA', serverUrl: 'http://x', boundAt: 1 });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_export' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ratings, [{ gameId: '555', stars: 3, updatedAt: 900 }]);
+});
+
+test('qs2_import works without a bound account and rejects updatedAt 0', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  const text = JSON.stringify({
+    format: 'bgd-qs-ratings',
+    version: 1,
+    ratings: [
+      { gameId: '777', stars: 3.5, updatedAt: 4242 },
+      { gameId: '888', stars: 4, updatedAt: 0 },
+    ],
+  });
+  const res = await router.handle({ type: 'qs2_import', text: text });
+  assert.deepEqual(res, { ok: true, imported: 1, skipped: 1 });
+  assert.equal(await rig.store.getStars('', '777'), 3.5);
+  assert.equal(await rig.store.getStars('', '888'), undefined);
+});
+
+test('profile lookup degrades to anonymous when the bound device is revoked', async function () {
+  let signedLookups = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        const signed = call.headers['X-QS-Device'] !== undefined;
+        if (signed) {
+          signedLookups++;
+          return { status: 401, body: { error: 'revoked_device' } };
+        }
+        return { status: 200, body: { userId: 9, ratings: [{ gameId: '42', stars: 4.5, updatedAt: 1, deviceId: 'x' }] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ratings, [{ gameId: '42', stars: 4.5 }]);
+  assert.equal(signedLookups, 1, 'exactly one signed attempt, then the fallback');
+  assert.equal(await rig.store.getDevice('acct'), null, 'stale binding cleared');
+  assert.equal(await rig.store.getActiveAccount(), null);
+});
+
+test('setSettings records a pending share push when the PATCH fails', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/me') >= 0 && call.method === 'PATCH') {
+        return { status: 503, body: { error: 'retry_later' } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_setSettings', patch: { shareEnabled: false } });
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'retry_later');
+  assert.equal(await rig.store.getSharePushPending(), true);
+  assert.equal((await rig.store.getSettings()).shareEnabled, false, 'local intent kept');
+});

@@ -39,6 +39,11 @@
 
   // gameId -> clamped stars for the CURRENT profile; null until the SW answers.
   let fetched = null;
+  // The username `fetched` belongs to. Guards every paint path against a
+  // Turbo document swap racing the SW response: between the body swap and
+  // turbo:load, `fetched` still holds the old profile's map and a mutation
+  // could paint it into the new document.
+  let fetchedFor = '';
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
 
@@ -96,6 +101,9 @@
   // untouched; the geometry helper is idempotent, so re-painting is free.
   function renderRows() {
     if (!fetched || !fetched.size || !geom) return;
+    // The map belongs to a previous document (Turbo swapped the body before
+    // turbo:load cleared it): never paint it into the current one.
+    if (fetchedFor !== profileUsername()) return;
     if (ownSurface()) return; // V1 storage path owns the own profile
     document.querySelectorAll('.star-ratings-static').forEach(row => {
       const gameId = geom.rowGameId(row);
@@ -106,9 +114,12 @@
   }
 
   async function load() {
+    // Invalidate older in-flight loads FIRST: a turbo:load onto a non-profile
+    // page returns below, but a stale in-flight response from the previous
+    // profile page must still be dropped.
+    const req = ++reqSeq;
     const username = profileUsername();
     if (!username) return; // non-profile page: nothing happens
-    const req = ++reqSeq;
     const resp = await requestRatings(username);
     if (req !== reqSeq) return; // a newer navigation owns the page now
     // Failure (unregistered, sharing off, show-others off, server down) or a
@@ -123,13 +134,14 @@
       if (stars != null) map.set(gameId, stars);
     });
     fetched = map;
+    fetchedFor = username;
     renderRows();
     if (map.size) console.log(LOG, 'v2-client: rendered', map.size, 'fetched rating(s) for /u/' + username + '/');
   }
 
   // Turbo navigations swap the document under us: the fetched values belong to
   // the OLD profile, so drop them and re-request for the new pathname.
-  document.addEventListener('turbo:load', () => { fetched = null; load(); });
+  document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; load(); });
   // Lazy-rendered rows (pagination / infinite scroll) arrive as childList
   // additions; re-paint only when a real static row actually appeared.
   const rowMo = new MutationObserver(records => {

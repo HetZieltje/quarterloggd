@@ -124,3 +124,69 @@ test('getKeypair throws on an IndexedDB read failure instead of regenerating the
   const dump = rig.chrome.storage.local._dump();
   assert.equal(dump[QS2Identity.FALLBACK_JWK_KEY], undefined);
 });
+
+// Minimal IndexedDB stand-in: opens fine, the record is always absent, writes succeed.
+function createEmptyIndexedDb() {
+  const store = new Map();
+  function makeDb() {
+    const db = {
+      objectStoreNames: { contains: function () { return true; } },
+      transaction: function () {
+        const tx = {};
+        tx.objectStore = function () {
+          return {
+            get: function (key) {
+              const req = {};
+              setImmediate(function () {
+                req.result = store.has(key) ? store.get(key) : null;
+                if (req.onsuccess) req.onsuccess();
+              });
+              return req;
+            },
+            put: function (value, key) {
+              setImmediate(function () {
+                store.set(key, value);
+                if (tx.oncomplete) tx.oncomplete();
+              });
+              return {};
+            },
+          };
+        };
+        return tx;
+      },
+    };
+    return db;
+  }
+  return {
+    open: function () {
+      const req = { result: makeDb() };
+      setImmediate(function () {
+        if (req.onupgradeneeded) req.onupgradeneeded();
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+}
+
+test('getKeypair adopts a stored fallback JWK instead of generating a fresh key', async function () {
+  const rig = createRig();
+  // What a previous transient IDB write failure left behind: the server has
+  // already seen this public half, so this JWK IS the bound identity.
+  const prior = await QS2Identity.generateKeypair(crypto, true);
+  const priorJwk = await crypto.subtle.exportKey('jwk', prior.privateKey);
+  await rig.seed({ [QS2Identity.FALLBACK_JWK_KEY]: priorJwk });
+
+  const identity = QS2Identity.createIdentity({
+    chrome: rig.chrome,
+    crypto: crypto,
+    indexedDB: createEmptyIndexedDb(), // IDB works now, record absent
+  });
+  const kp = await identity.getKeypair();
+  assert.equal(identity.getKeyStorageKind(), 'storage-fallback');
+  assert.equal(kp.fallback, true);
+  // Same identity as the stored fallback - NOT a fresh non-extractable key
+  // that would orphan the bound server identity.
+  assert.equal(kp.publicJwk.x, priorJwk.x);
+  assert.equal(kp.publicJwk.y, priorJwk.y);
+});

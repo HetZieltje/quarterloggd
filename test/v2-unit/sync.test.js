@@ -162,22 +162,48 @@ test('pull clamps future updatedAt to receive time (clamped LWW)', async functio
   assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, rig.clock.now);
 });
 
-test('pull uses since=lastPullAt, and a full pull after the retention gap', async function () {
+test('pull uses since=serverAt, and a full pull after the retention gap', async function () {
   const urls = [];
   const rig = createRig({
     fetch: async function (call) { urls.push(call.url); return { status: 200, body: { ratings: [] } }; },
   });
   await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct', { deviceId: 'd1' });
-  await rig.store.setLastPullAt('acct', rig.clock.now - 91 * 24 * 3600 * 1000);
+  await rig.store.setLastPullMeta('acct', rig.clock.now - 91 * 24 * 3600 * 1000, rig.clock.now - 91 * 24 * 3600 * 1000);
   await rig.engine.pull();
   assert.equal(urls.length, 1);
   assert.equal(urls[0].indexOf('since='), -1);
   urls.length = 0;
-  await rig.store.setLastPullAt('acct', rig.clock.now - 3600 * 1000);
+  await rig.store.setLastPullMeta('acct', rig.clock.now - 3600 * 1000, rig.clock.now - 3600 * 1000);
   await rig.engine.pull();
   assert.equal(urls.length, 1);
-  assert.ok(urls[0].indexOf('since=') >= 0);
+  const since = Number(/since=(\d+)/.exec(urls[0])[1]);
+  assert.equal(since, rig.clock.now - 3600 * 1000 - QS2Sync.CLOCK_SKEW_MS);
+});
+
+test('pull anchors the watermark on serverNow, not the client clock', async function () {
+  const urls = [];
+  // Server clock is 10 minutes behind the client clock.
+  const SKEW_MS = 10 * 60 * 1000;
+  const rig = createRig({
+    fetch: async function (call) {
+      urls.push(call.url);
+      return { status: 200, body: { ratings: [], serverNow: rig.clock.now - SKEW_MS } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const serverNowAtFirstPull = rig.clock.now - SKEW_MS;
+  await rig.engine.pull();
+  urls.length = 0;
+  // The client clock advances 3 minutes; a client-anchored watermark would
+  // skip every record the server received in that window.
+  rig.clock.now += 3 * 60 * 1000;
+  await rig.engine.pull();
+  assert.equal(urls.length, 1);
+  const since = Number(/since=(\d+)/.exec(urls[0])[1]);
+  assert.equal(since, serverNowAtFirstPull - QS2Sync.CLOCK_SKEW_MS);
+  assert.ok(since < rig.clock.now - 5 * 60 * 1000, 'since stays on the server frame');
 });
 
 test('lastPullAt is per account, not global', async function () {
@@ -188,7 +214,7 @@ test('lastPullAt is per account, not global', async function () {
   await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct1', { deviceId: 'd1' });
   await rig.bind('acct2', { deviceId: 'd2' });
-  await rig.store.setLastPullAt('acct1', rig.clock.now - 3600 * 1000);
+  await rig.store.setLastPullMeta('acct1', rig.clock.now - 3600 * 1000, rig.clock.now - 3600 * 1000);
   await rig.engine.pull();
   const pulls = urls.filter(function (u) { return u.indexOf('/v1/ratings') >= 0; });
   assert.equal(pulls.length, 2);
@@ -196,6 +222,83 @@ test('lastPullAt is per account, not global', async function () {
   assert.equal(pulls[1].indexOf('since='), -1, 'acct2 never pulled: full pull');
   assert.equal(await rig.store.getLastPullAt('acct1'), rig.clock.now);
   assert.equal(await rig.store.getLastPullAt('acct2'), rig.clock.now);
+});
+
+test('clock-skewed local edits are not re-queued on every pull', async function () {
+  // Client clock 60 s ahead of the server clock.
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') return { status: 200, body: { accepted: 1, rejected: [] } };
+      return {
+        status: 200,
+        body: {
+          ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now - 60000, deviceId: 'd1' }],
+          serverNow: rig.clock.now - 60000,
+        },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  await rig.engine.drain();
+  assert.equal(postCalls(rig).length, 1);
+  await rig.engine.pull();
+  await rig.engine.pull();
+  assert.equal(postCalls(rig).length, 1, 'no re-push storm');
+  assert.deepEqual(await rig.store.getQueue('acct'), {}, 'no re-queue storm');
+});
+
+test('disableSync stops the next push batch mid-drain', async function () {
+  let posts = 0;
+  let releaseFirst;
+  const firstGate = new Promise(function (r) { releaseFirst = r; });
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') {
+        posts++;
+        if (posts === 1) await firstGate;
+        return { status: 200, body: { accepted: 1, rejected: [] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  for (let i = 1; i <= 501; i++) {
+    await rig.store.upsertQueue('acct', String(i), { stars: 4, updatedAt: rig.clock.now, deviceId: 'd1' }, QS2Sync.QUEUE_CAP);
+  }
+  const running = rig.engine.drain();
+  for (let i = 0; i < 1000 && posts < 1; i++) await new Promise(function (r) { setImmediate(r); });
+  rig.engine.disableSync();
+  releaseFirst();
+  await running;
+  assert.equal(posts, 1, 'the second batch must not go out');
+  const queue = await rig.store.getQueue('acct');
+  assert.equal(Object.keys(queue).length, 1, 'unsent entries stay queued (block-never-drop)');
+});
+
+test('revoked device clears the binding and degrades instead of retrying', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') return { status: 401, body: { error: 'revoked_device' } };
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  const res = await rig.engine.drain();
+  assert.equal(res.ok, true, 'degraded, not failed');
+  assert.equal(res.revoked, true);
+  assert.equal(await rig.store.getDevice('acct'), null);
+  assert.equal(await rig.store.getActiveAccount(), null);
+  assert.equal(rig.engine.getState(), 'unbound');
+  assert.equal((await rig.store.getSettings()).lastError, 'device_revoked');
+  assert.equal(Object.keys(await rig.store.getQueue('acct')).length, 1, 'queue entries survive');
 });
 
 test('pull records lastError when the 100k page guard truncates', async function () {
