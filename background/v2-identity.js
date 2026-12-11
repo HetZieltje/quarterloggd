@@ -255,13 +255,26 @@
       let record = null;
       try {
         record = await idbGet();
-      } catch (_) {
-        record = null;
+      } catch (err) {
+        if (err && err.message === 'indexeddb_unavailable') {
+          // Platform without a CryptoKey-capable IndexedDB: the documented
+          // extractable-JWK fallback is the only option.
+          return loadFallback();
+        }
+        // A read FAILURE is not "no record": regenerating here would overwrite
+        // an existing bound key and orphan this device's server identity.
+        keyStorageKind = 'error';
+        throw new Error('identity_read_failed: ' + String(err && err.message || err));
       }
       if (record && record.privateKey && record.publicJwk) {
         keyStorageKind = 'indexeddb';
         cached = { privateKey: record.privateKey, publicJwk: record.publicJwk, fallback: false };
         return cached;
+      }
+      if (record) {
+        // Corrupt record: same reasoning as a read failure - never overwrite.
+        keyStorageKind = 'error';
+        throw new Error('identity_record_invalid');
       }
       let pair = null;
       try {
