@@ -3109,6 +3109,7 @@
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
+    lastConfirm.clear(); // v1.13.29: a delayed fail must not roll back the next page
     personalRatingsDone = false; // v1.6.7: new page, re-apply on next scan
   }
   // v1.9.4: back/forward navigation emits no turbo:click, so retire the resolved
@@ -3177,12 +3178,14 @@
         if (!res.ok || res.value !== stars) return;
         const s2 = state.get(gid);
         if (!s2 || Number(s2.stars) !== stars) return;
+        // a concurrent confirmation for this game supersedes this fail
+        if (lastConfirm.has(gid)) return;
         storageRemove(starsKey(gid));
         setStateStars(gid, rec.prevStars);
         const mo2 = modalOptimistic.get(gid);
         if (mo2 && mo2.confirmed === stars) delete mo2.confirmed;
+        console.log(LOG, 'log save FAILED for game', gid + ', undid exact', stars);
       });
-      console.log(LOG, 'log save FAILED for game', gid + ', undoing exact', stars);
       return;
     }
     if (phase === 'start') return;
@@ -3194,6 +3197,8 @@
     // observation only confirms that exact value (a later click wins).
     if (mo && Number(mo.clicked) === stars) {
       mo.confirmed = stars;
+      // bound the record set: Map keeps insertion order
+      if (lastConfirm.size > 200) lastConfirm.delete(lastConfirm.keys().next().value);
       lastConfirm.set(gid, { stars, prevStars: mo.prevStars, rid: rid == null ? null : rid, at: Date.now() });
       // Persist now: the site may navigate before the modal's hidden reconcile.
       storageSet(starsKey(gid), stars);

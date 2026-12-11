@@ -203,9 +203,17 @@
         } catch (_) {}
         if (rid != null) {
           try {
-            this.addEventListener('loadend', function () {
-              try { stamp(url, body, this.status >= 200 && this.status < 400 ? 'ok' : 'fail', rid); } catch (_) {}
-            });
+            var xhr = this;
+            if (!xhr.__qsSaveHooked) {
+              xhr.__qsSaveHooked = true;
+              xhr.addEventListener('loadend', function () {
+                var p = this.__qsPending;
+                this.__qsPending = null;
+                if (!p) return;
+                try { stamp(p.url, p.body, this.status >= 200 && this.status < 400 ? 'ok' : 'fail', p.rid); } catch (_) {}
+              });
+            }
+            xhr.__qsPending = { url: url, body: body, rid: rid };
           } catch (_) {}
         }
         return origSend.apply(this, arguments);
