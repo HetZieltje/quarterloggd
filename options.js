@@ -44,6 +44,7 @@
     statusPull: $('status-pull'),
     statusError: $('status-error'),
     statusQueue: $('status-queue'),
+    keyStorageWarning: $('key-storage-warning'),
     username: $('username-input'),
     startChallenge: $('start-challenge'),
     challengeBox: $('challenge-box'),
@@ -190,8 +191,24 @@
 
   /* ------------------------------------------------------------------- status */
 
+  // The status/challenge responses already carry the key storage kind; this is
+  // the only place it is shown to the user.
+  function setKeyStorageWarning(kind) {
+    if (!els.keyStorageWarning) return;
+    if (kind === 'storage-fallback') {
+      els.keyStorageWarning.textContent = 'Warning: this browser cannot store the sync key in secure IndexedDB, so it is kept as an extractable key in extension storage. Reconnecting on a browser with non-extractable key storage is safer.';
+      els.keyStorageWarning.classList.remove('hidden');
+    } else if (kind === 'error') {
+      els.keyStorageWarning.textContent = 'The sync key could not be read from secure storage. Existing data was not overwritten; reconnect if sync stops working.';
+      els.keyStorageWarning.classList.remove('hidden');
+    } else {
+      els.keyStorageWarning.classList.add('hidden');
+    }
+  }
+
   function renderStatus(status) {
     status = status || {};
+    setKeyStorageWarning(status.keyStorage);
     var user = boundUsername();
     els.statusUser.textContent = user || 'Not connected';
     els.statusPull.textContent = formatTime(status.lastPullAt);
@@ -299,6 +316,7 @@
       els.challengeExpiry.textContent = challenge.expiresAt
         ? 'Token expires ' + formatTime(challenge.expiresAt) + ' (single use).'
         : 'Token is single use and expires after 15 minutes.';
+      if (response.fallbackKey) setKeyStorageWarning('storage-fallback');
       showResult(els.connectResult, true,
         'Challenge created. Paste the token on your public profile, then verify.');
     });
