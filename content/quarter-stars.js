@@ -2398,7 +2398,16 @@
         // v1.13.32: write only on change - textContent assignment always queues a
         // childList mutation, which would retrigger scan() through the document
         // observer forever (one full scan per frame).
-        const next = orig.replace(/\d+/, String(Math.max(0, n - hidden)));
+        // v1.13.38 (user): rewrite the noun along with the number - the site bakes
+        // singular/plural around its own count, so subtracting hidden cards left
+        // "Showing 1 games" and, from the site's singular, "0 game".
+        const shownN = Math.max(0, n - hidden);
+        let next = orig.replace(/(Showing\s+)(\d+)(\s+)(games?)\b/i, (m0, pre, num, sep, word) => {
+          const noun = shownN === 1 ? 'game' : 'games';
+          return pre + shownN + sep + (/^[A-Z]/.test(word) ? noun[0].toUpperCase() + noun.slice(1) : noun);
+        });
+        // unknown noun shape: still subtract (the old number-only rewrite)
+        if (next === orig && shownN !== n) next = orig.replace(/\d+/, String(shownN));
         if (shown !== next) el.textContent = next;
         el.dataset.qsLastCount = next;
       });
