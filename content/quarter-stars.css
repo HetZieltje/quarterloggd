@@ -109,8 +109,16 @@
 }
 
 /* v1.7.0: the Personal Ratings columns get TWO native .bar-h bars (one per
- * quarter) inside the EXISTING anchor. These rules only lay them side by side;
- * the bars themselves keep the site's own .bar-h styling (no new look). */
+ * quarter) inside the EXISTING anchor. These rules only lay them out;
+ * the bars themselves keep the site's own .bar-h styling (no new look).
+ *
+ * v2: one native column is ONE half-star slot, so each quarter bar owns
+ * half a column. Give every quarter bar 70% of its half-slot and center it
+ * there: 15% of the column stays as a seam between the two quarters and
+ * another 15% between neighbouring columns, instead of 20 butt-joined bars.
+ * The percentages keep each pair centered on the native half-star position
+ * (so the 0.5 and 5 axis labels stay truthful); max() keeps a sliver visible
+ * when the graph is very narrow. */
 .top-tooltip a[data-qs-quarters] {
   position: relative;
 }
@@ -118,15 +126,16 @@
 .top-tooltip a[data-qs-quarters] > .bar-h {
   position: absolute;
   bottom: 0;
-  width: 50%;
+  width: 35%; /* 70% of the half-column slot */
+  width: max(2px, 35%); /* same, but never thinner than 2px on very narrow graphs */
 }
 
 .top-tooltip a[data-qs-quarters] > .bar-h:first-child {
-  left: 0;
+  left: 7.5%;
 }
 
 .top-tooltip a[data-qs-quarters] > .bar-h:nth-child(2) {
-  right: 0;
+  right: 7.5%;
 }
 
 /* v1.7.2: the site's `#ratings-bars-height .col:hover .bar-h` highlighted BOTH
