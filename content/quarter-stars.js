@@ -1171,6 +1171,9 @@
     const mirror = mirrorCarrier(field);
     if (!mirror) return; // no native radio to carry the value: add nothing
     mirror.value = String(stars * 2);
+    // v1.13.20: remember what we wrote so a teardown can tell our value from a
+    // site re-set on the same radio.
+    mirror.dataset.qsMirrorSent = mirror.value;
     // exactly one checked radio in the group: the carrier
     field.querySelectorAll('input[name="rating_modal"]').forEach(r => { r.checked = (r === mirror); });
   }
@@ -1236,6 +1239,8 @@
   // repopulated for the new one - the carrier's stock state must not be written
   // into it either (the new prefill may sit on that very radio), only our
   // bookkeeping is dropped.
+  // v1.13.20: the same applies when the carrier still exists but no longer holds
+  // the value we last wrote - the site re-set it, so the group is not ours.
   function restoreModalFieldNative(field, gameId) {
     field.style.display = '';
     delete field.dataset.qsUpgraded;
@@ -1254,7 +1259,12 @@
     // v1.13.19: a checked radio that is not our carrier means the group was
     // taken over (site repopulated it, or the user acted) since the upgrade -
     // never write our stock state back over it.
-    const reowned = !!(checkedNow && checkedNow !== mirror);
+    // v1.13.20: a carrier that is checked but holds a different value than the
+    // one syncMirrorRadio last wrote is a takeover too (same checked radio,
+    // re-set value).
+    const sent = mirror ? mirror.dataset.qsMirrorSent : null;
+    const carrierChanged = !!(mirror && mirror.checked && sent != null && mirror.value !== sent);
+    const reowned = carrierChanged || !!(checkedNow && checkedNow !== mirror);
     if (reowned && field.dataset.qsRadioSnapshot != null) delete field.dataset.qsRadioSnapshot;
     field.querySelectorAll('input[data-qs-mirror]').forEach(el => {
       // v1.6.5: restore the radio's stock checked/value, not just the tag.
@@ -1264,6 +1274,7 @@
       }
       delete el.dataset.qsMirrorOrigValue;
       delete el.dataset.qsMirrorOrigChecked;
+      delete el.dataset.qsMirrorSent;
       delete el.dataset.qsMirror;
     });
     restoreModalRadios(field, gameId);
@@ -2297,16 +2308,23 @@
     } catch (_) {}
   }
   // v1.13.19: the honoured-clear branch runs on the CLEANED URL, while an applied
-  // record always carries the ?qs URL it was written for - compare the pathname
-  // (query aside) so an explicit clear really forgets this page's exact filter
+  // record always carries the ?qs URL it was written for - compare the URL with
+  // ?qs removed so an explicit clear really forgets this page's exact filter
   // without touching another page's record.
-  function clearAppliedFilterForPath(pathname) {
+  // v1.13.20: compare pathname AND the remaining query (a different query state of
+  // the same path is a different page for this purpose).
+  function clearAppliedFilterForPath() {
     try {
       const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
       if (!cur) return;
-      let p = '';
-      try { p = new URL(cur.url, location.origin).pathname; } catch (_) { p = String(cur.url || '').split('?')[0]; }
-      if (p === pathname) clearAppliedFilter();
+      const norm = u => {
+        const x = new URL(u, location.origin);
+        x.searchParams.delete('qs');
+        return x.pathname + x.search;
+      };
+      let same = false;
+      try { same = norm(cur.url) === norm(location.pathname + location.search); } catch (_) { same = String(cur.url || '').split('?')[0] === location.pathname; }
+      if (same) clearAppliedFilter();
     } catch (_) {}
   }
 
@@ -2384,7 +2402,7 @@
         filterIntended = null;
         filterExactKey = '';
         filterExactStars.clear();
-        clearAppliedFilterForPath(location.pathname); // v1.13.19: path-scoped (the record carries ?qs)
+        clearAppliedFilterForPath(); // v1.13.19/20: URL-scoped (the record carries ?qs)
         restore();
         return;
       }
