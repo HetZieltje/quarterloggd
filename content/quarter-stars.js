@@ -2250,6 +2250,9 @@
   // page can omit a quarter match whose floor is outside N, which cannot be
   // recovered client-side.
   const FILTER_INTENT_KEY = 'bgd_qs_filter_intent';
+  // v1.13.23: the rating URL this tab last refined, so leaving the page retires
+  // only THAT page's applied record (the applied slot is shared).
+  const LAST_REFINED_KEY = 'bgd_qs_filter_last';
   let filterExactKey = '';
   let filterReqSeq = 0;
   let filterIntended = null; // resolved exact request for this page load (one-shot intent)
@@ -2300,36 +2303,27 @@
     } catch (_) { return null; }
   }
   function clearAppliedFilter() { try { sessionStorage.removeItem(APPLIED_INTENT_KEY); } catch (_) {} }
-  // v1.13.14: the honoured-clear branch may only forget THIS URL's exact filter.
-  // The single applied slot can belong to another URL when the user cleared A,
-  // browsed B (pick stored under B?qs=...), then reloaded A - clearing blind
-  // deleted B's reload-persistent quarter (filter specialist MINOR on v1.13.13).
+  // v1.13.23: one normalized comparison for every applied-record check: the
+  // record always carries the ?qs URL it was written for, so ?qs is removed and
+  // the remaining query is sorted before comparing.
+  function normUrl(u) {
+    try {
+      const x = new URL(u, location.origin);
+      x.searchParams.delete('qs');
+      x.searchParams.sort();
+      return x.pathname + x.search;
+    } catch (_) { return String(u || ''); }
+  }
   function clearAppliedFilterFor(url) {
     try {
       const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
-      if (cur && cur.url === url) clearAppliedFilter();
+      if (cur && normUrl(cur.url) === normUrl(url)) clearAppliedFilter();
     } catch (_) {}
   }
-  // v1.13.19: the honoured-clear branch runs on the CLEANED URL, while an applied
-  // record always carries the ?qs URL it was written for - compare the URL with
-  // ?qs removed so an explicit clear really forgets this page's exact filter
-  // without touching another page's record.
-  // v1.13.20: compare pathname AND the remaining query (a different query state of
-  // the same path is a different page for this purpose).
+  // v1.13.19/20/23: the honoured-clear branch runs on the CLEANED URL; forget
+  // this page's exact filter only, never another page's record.
   function clearAppliedFilterForUrl() {
-    try {
-      const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
-      if (!cur) return;
-      const norm = u => {
-        const x = new URL(u, location.origin);
-        x.searchParams.delete('qs');
-        x.searchParams.sort(); // v1.13.22: parameter order is not significant
-        return x.pathname + x.search;
-      };
-      let same = false;
-      try { same = norm(cur.url) === norm(location.pathname + location.search); } catch (_) { same = String(cur.url || '').split('?')[0] === location.pathname; }
-      if (same) clearAppliedFilter();
-    } catch (_) {}
+    clearAppliedFilterFor(location.pathname + location.search);
   }
 
   // v1.13.8: ONE strict parser for ?qs, shared by the refinement and the picker seed.
@@ -2368,12 +2362,19 @@
       filterIntended = null;
       // v1.13.5: leaving the rating page (native chip ×, site cancel, back...)
       // retires the applied record so a later plain visit is not narrowed.
+      // v1.13.23: only the record of the rating page THIS tab was on - the
+      // applied slot is shared, so another tab's page must not be forgotten.
       try {
         const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
-        if (cur && /\/rating:/.test(cur.url || '')) clearAppliedFilter();
+        const last = sessionStorage.getItem(LAST_REFINED_KEY);
+        // v1.13.23: keep `last` after handling: this branch runs on EVERY scan of a
+        // non-rating page, and removing it would make the next scan forget why it
+        // spared the record. A new rating page overwrites it.
+        if (cur && /\/rating:/.test(cur.url || '') && (!last || normUrl(cur.url) === normUrl(last))) clearAppliedFilter();
       } catch (_) {}
       return;
     }
+    try { sessionStorage.setItem(LAST_REFINED_KEY, location.pathname + location.search); } catch (_) {}
     // Still on a rating page but the grid is momentarily empty (Turbo morph /
     // pagination): keep the resolved intent (v1.10.2).
     if (!cols.length) return;
@@ -3166,7 +3167,14 @@
   // clean; shown.bs.modal rebuilds for the new id.
   document.addEventListener('hidden.bs.modal', () => {
     const meta = document.querySelector('#game-page-meta[data-game-id]');
-    if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) return; // game-page lifecycle
+    if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) {
+      // v1.13.23: the modal clone persists on game pages, but its snapshot must
+      // not outlive the session - a later F3 rebuild could otherwise restore an
+      // outdated prefill. The carrier keeps its own stock metadata.
+      const f = document.getElementById('modal-rating');
+      if (f) delete f.dataset.qsRadioSnapshot;
+      return; // game-page lifecycle
+    }
     if (document.querySelector('#journal-game-modal.show')) return; // not fully closed
     const modalField = document.getElementById('modal-rating');
     if (!modalField) return;
