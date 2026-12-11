@@ -49,8 +49,8 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
-function starPoints(size) {
-  const R = size * 0.40;
+function starPoints(size, rFactor) {
+  const R = size * rFactor;
   const inner = R * 0.45;
   const cy = size / 2 + R * 0.0955;
   const pts = [];
@@ -85,10 +85,15 @@ function inRoundRect(x, y, size, r) {
 }
 function draw(size, SS) {
   const W = size * SS;
-  const pts = starPoints(W);
-  const stroke = Math.max(1, size * 0.045) * SS / 2;
-  const xmin = W / 2 - W * 0.40 * Math.sin(2 * Math.PI / 5);
-  const width = 2 * W * 0.40 * Math.sin(2 * Math.PI / 5);
+  // Small sizes trade the dim ratio for contrast and thin the outline: at 16 px
+  // a 1 px outline otherwise swallows the quarter fill entirely.
+  const small = size <= 16;
+  const rFactor = small ? 0.42 : 0.40;
+  const dim = small ? 0.45 : DIM_RATIO;
+  const pts = starPoints(W, rFactor);
+  const stroke = Math.max(0.6, size * (small ? 0.028 : 0.045)) * SS / 2;
+  const xmin = W / 2 - W * rFactor * Math.sin(2 * Math.PI / 5);
+  const width = 2 * W * rFactor * Math.sin(2 * Math.PI / 5);
   const rr = W * 0.19;
   const hi = Buffer.alloc(W * W * 4);
   for (let y = 0; y < W; y++) {
@@ -100,7 +105,7 @@ function draw(size, SS) {
         const inside = inPolygon(x + 0.5, y + 0.5, pts);
         if (inside) {
           if (x + 0.5 < xmin + width * 0.25) { r = STAR[0]; g = STAR[1]; b = STAR[2]; }
-          else { r = Math.round(BG[0] * (1 - DIM_RATIO) + STAR[0] * DIM_RATIO); g = Math.round(BG[1] * (1 - DIM_RATIO) + STAR[1] * DIM_RATIO); b = Math.round(BG[2] * (1 - DIM_RATIO) + STAR[2] * DIM_RATIO); }
+          else { r = Math.round(BG[0] * (1 - dim) + STAR[0] * dim); g = Math.round(BG[1] * (1 - dim) + STAR[1] * dim); b = Math.round(BG[2] * (1 - dim) + STAR[2] * dim); }
         }
         let edge = false;
         for (let i = 0; i < pts.length && !edge; i++) {

@@ -2380,6 +2380,26 @@
 
   function refineNativeRatingPage() {
     const cols = [...document.querySelectorAll('#user_games .col-cus-user-games')];
+    // v1.13.31 (user): the site's own count ("Showing N games with") must not
+    // keep counting the cards the exact filter hides. Only the existing text is
+    // changed; the original is stored and put back when the filter is left.
+    const showingCounts = () => [...document.querySelectorAll('p.subtitle-text')]
+      .filter(el => /Showing\s+\d+\s+games?/i.test(el.textContent || ''));
+    const updateShowingCount = () => {
+      const hidden = document.querySelectorAll('#user_games .col-cus-user-games[data-qs-rating-hidden]').length;
+      showingCounts().forEach(el => {
+        if (el.dataset.qsOrigCount == null) el.dataset.qsOrigCount = el.textContent;
+        const orig = el.dataset.qsOrigCount;
+        const n = parseInt((orig.match(/\d+/) || ['0'])[0], 10);
+        el.textContent = orig.replace(/\d+/, String(Math.max(0, n - hidden)));
+      });
+    };
+    const restoreShowingCount = () => {
+      document.querySelectorAll('[data-qs-orig-count]').forEach(el => {
+        el.textContent = el.dataset.qsOrigCount;
+        delete el.dataset.qsOrigCount;
+      });
+    };
     // v1.9.2: restore DOCUMENT-wide (a retained/morphed node may have left
     // #user_games) and preserve any inline display the site had set.
     const restore = () => {
@@ -2393,6 +2413,7 @@
       if (msg) msg.remove();
       const grid = document.getElementById('user_games');
       if (grid && grid.style.display === 'none') grid.style.display = '';
+      restoreShowingCount();
     };
     const m = collectionScope() ? /(?:^|[;/])rating:(\d+)(?::[a-z]+)?(?:[;/]|$)/.exec(location.pathname) : null;
     if (!m) {
@@ -2548,6 +2569,7 @@
           delete col.dataset.qsPrevDisplay;
         }
       });
+      updateShowingCount();
       const container = document.getElementById('user-games-container');
       const grid = document.getElementById('user_games');
       const msg = container ? container.querySelector('[data-qs-empty]') : null;
