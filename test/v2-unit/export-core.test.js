@@ -1,0 +1,306 @@
+'use strict';
+
+// Node unit tests for options/export-core.js (format, strict validation and
+// LWW merge). Run with: node --test test/v2-unit/export-core.test.js
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const core = require('../../options/export-core.js');
+const CORE_PATH = path.join(__dirname, '..', '..', 'options', 'export-core.js');
+
+function rating(overrides) {
+  return Object.assign({ gameId: '1104', stars: 4.25, updatedAt: 1700000000000 }, overrides);
+}
+
+function exportObject(overrides) {
+  return Object.assign({
+    format: 'bgd-qs-ratings',
+    version: 1,
+    exportedAt: 1700000000000,
+    exportedBy: 'TestUser',
+    extensionVersion: '2.0.0',
+    ratings: [rating()]
+  }, overrides);
+}
+
+test('loads as a Node module and as a page script (UMD guard)', () => {
+  assert.equal(typeof core.validate, 'function');
+  assert.equal(typeof core.merge, 'function');
+  const sandbox = { self: {} };
+  vm.runInNewContext(fs.readFileSync(CORE_PATH, 'utf8'), sandbox, { filename: CORE_PATH });
+  assert.equal(typeof sandbox.self.BGDQSExport.validate, 'function');
+  assert.equal(typeof sandbox.self.BGDQSExport.merge, 'function');
+});
+
+test('validate accepts a well-formed export and normalizes it', () => {
+  const result = core.validate(exportObject());
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value, exportObject());
+});
+
+test('validate accepts an empty ratings array', () => {
+  const result = core.validate(exportObject({ ratings: [] }));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.ratings, []);
+});
+
+test('validate accepts every quarter step from 0.25 to 5', () => {
+  const ratings = [];
+  for (let quarter = 1; quarter <= 20; quarter++) {
+    ratings.push(rating({ gameId: String(quarter), stars: quarter / 4 }));
+  }
+  const result = core.validate(exportObject({ ratings }));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.ratings.length, 20);
+});
+
+test('validate accepts 1- and 12-digit game ids and rejects other shapes', () => {
+  for (const gameId of ['0', '7', '007', '123456789012']) {
+    assert.equal(core.validate(exportObject({ ratings: [rating({ gameId })] })).ok, true, gameId);
+  }
+  for (const gameId of ['', '1234567890123', '12a', ' 12', '1.5', '-1', null, 123]) {
+    const result = core.validate(exportObject({ ratings: [rating({ gameId })] }));
+    assert.equal(result.ok, false, String(gameId));
+    assert.match(result.error, /gameId/);
+  }
+});
+
+test('validate rejects non-quarter, out-of-range and non-numeric stars', () => {
+  for (const stars of [0, 0.1, 0.3, 4.2500001, 5.25, -1, NaN, Infinity, '4', null, undefined]) {
+    const result = core.validate(exportObject({ ratings: [rating({ stars })] }));
+    assert.equal(result.ok, false, String(stars));
+    assert.match(result.error, /stars/);
+  }
+});
+
+test('validate requires updatedAt to be a positive safe integer', () => {
+  assert.equal(core.validate(exportObject({ ratings: [rating({ updatedAt: 1 })] })).ok, true);
+  assert.equal(core.validate(exportObject({ ratings: [rating({ updatedAt: Number.MAX_SAFE_INTEGER })] })).ok, true);
+  for (const updatedAt of [0, -1, 1.5, '123', NaN, Infinity, null, undefined]) {
+    const result = core.validate(exportObject({ ratings: [rating({ updatedAt })] }));
+    assert.equal(result.ok, false, String(updatedAt));
+    assert.match(result.error, /updatedAt/);
+  }
+});
+
+test('validate rejects tombstones (exports never carry them)', () => {
+  const result = core.validate(exportObject({ ratings: [rating({ stars: 0 })] }));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /stars/);
+});
+
+test('validate accepts a title string but rejects other title types and oversize titles', () => {
+  assert.equal(core.validate(exportObject({ ratings: [rating({ title: 'Cyberpunk 2077' })] })).ok, true);
+  assert.equal(core.validate(exportObject({ ratings: [rating({ title: 42 })] })).ok, false);
+  assert.equal(core.validate(exportObject({ ratings: [rating({ title: 'x'.repeat(4097) })] })).ok, false);
+});
+
+test('validate drops unknown fields, including log ids', () => {
+  const data = exportObject({
+    extra: 'ignored',
+    ratings: [rating({ logId: 123456, deviceId: 'dev' })]
+  });
+  const result = core.validate(data);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.ratings[0], { gameId: '1104', stars: 4.25, updatedAt: 1700000000000 });
+  assert.equal('extra' in result.value, false);
+  assert.equal('logId' in result.value.ratings[0], false);
+});
+
+test('validate rejects malformed envelopes', () => {
+  const cases = [
+    [null, /object/],
+    [[], /object/],
+    ['text', /object/],
+    [exportObject({ format: 'other' }), /format/],
+    [exportObject({ version: 2 }), /version/],
+    [exportObject({ version: '1' }), /version/],
+    [exportObject({ exportedAt: 0 }), /exportedAt/],
+    [exportObject({ exportedAt: 'now' }), /exportedAt/],
+    [exportObject({ exportedBy: 7 }), /exportedBy/],
+    [exportObject({ extensionVersion: '' }), /extensionVersion/],
+    [exportObject({ extensionVersion: 2 }), /extensionVersion/],
+    [exportObject({ ratings: 'nope' }), /ratings/]
+  ];
+  for (const [data, pattern] of cases) {
+    const result = core.validate(data);
+    assert.equal(result.ok, false, String(data));
+    assert.match(result.error, pattern);
+  }
+});
+
+test('validate allows exportedBy to be null or absent', () => {
+  assert.equal(core.validate(exportObject({ exportedBy: null })).ok, true);
+  const data = exportObject();
+  delete data.exportedBy;
+  const result = core.validate(data);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.exportedBy, null);
+});
+
+test('validate rejects duplicate game ids in one file', () => {
+  const result = core.validate(exportObject({
+    ratings: [rating({ gameId: '42' }), rating({ gameId: '42', updatedAt: 1700000000001 })]
+  }));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /duplicate gameId 42/);
+});
+
+test('validate enforces the 50000 rating cap', () => {
+  function many(count) {
+    const ratings = [];
+    for (let i = 0; i < count; i++) ratings.push(rating({ gameId: String(i) }));
+    return ratings;
+  }
+  assert.equal(core.validate(exportObject({ ratings: many(core.MAX_RATINGS) })).ok, true);
+  const over = core.validate(exportObject({ ratings: many(core.MAX_RATINGS + 1) }));
+  assert.equal(over.ok, false);
+  assert.match(over.error, /50000/);
+});
+
+test('parse handles valid and invalid JSON without throwing', () => {
+  const valid = core.parse(JSON.stringify(exportObject()));
+  assert.equal(valid.ok, true);
+  assert.equal(valid.value.ratings.length, 1);
+
+  const invalid = core.parse('{not json');
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /invalid JSON/);
+
+  assert.equal(core.parse(null).ok, false);
+});
+
+test('createExport drops tombstones and sorts game ids numerically', () => {
+  const result = core.createExport([
+    rating({ gameId: '10', stars: 2, updatedAt: 10 }),
+    rating({ gameId: '2', stars: 1, updatedAt: 20 }),
+    rating({ gameId: '7', stars: 0, updatedAt: 30 }) // tombstone
+  ], { exportedBy: 'TestUser', extensionVersion: '2.0.0', now: 99 });
+  assert.deepEqual(result.ratings.map(r => r.gameId), ['2', '10']);
+  assert.equal(result.exportedAt, 99);
+  assert.equal(result.exportedBy, 'TestUser');
+  assert.equal(result.extensionVersion, '2.0.0');
+  assert.equal(core.validate(result).ok, true);
+});
+
+test('createExport de-duplicates by game id keeping the newest timestamp', () => {
+  const result = core.createExport([
+    rating({ gameId: '5', stars: 1, updatedAt: 10 }),
+    rating({ gameId: '5', stars: 3.5, updatedAt: 30 }),
+    rating({ gameId: '5', stars: 2, updatedAt: 20 })
+  ], { extensionVersion: '2.0.0', now: 99 });
+  assert.equal(result.ratings.length, 1);
+  assert.equal(result.ratings[0].stars, 3.5);
+  assert.equal(result.ratings[0].updatedAt, 30);
+});
+
+test('createExport throws on invalid records', () => {
+  assert.throws(() => core.createExport([rating({ gameId: 'abc' })], { extensionVersion: '2.0.0' }), /gameId/);
+  assert.throws(() => core.createExport([rating({ updatedAt: 0 })], { extensionVersion: '2.0.0' }), /updatedAt/);
+  assert.throws(() => core.createExport('nope', { extensionVersion: '2.0.0' }), /array/);
+});
+
+test('merge unions disjoint records sorted by game id', () => {
+  const merged = core.merge(
+    [rating({ gameId: '10', stars: 2, updatedAt: 100 })],
+    [rating({ gameId: '2', stars: 1.25, updatedAt: 50 })]
+  );
+  assert.deepEqual(merged.map(r => [r.gameId, r.stars]), [['2', 1.25], ['10', 2]]);
+});
+
+test('merge is last-write-wins per game id (newer import wins)', () => {
+  const merged = core.merge(
+    [rating({ gameId: '42', stars: 4.75, updatedAt: 200 })],
+    [rating({ gameId: '42', stars: 1, updatedAt: 100 })]
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].stars, 4.75);
+  assert.equal(merged[0].updatedAt, 200);
+});
+
+test('merge keeps the existing value when the import is older', () => {
+  const merged = core.merge(
+    [rating({ gameId: '42', stars: 1, updatedAt: 100 })],
+    [rating({ gameId: '42', stars: 4.75, updatedAt: 200 })]
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].stars, 4.75);
+  assert.equal(merged[0].updatedAt, 200);
+});
+
+test('merge keeps the existing value on an updatedAt tie', () => {
+  const merged = core.merge(
+    [rating({ gameId: '42', stars: 2, updatedAt: 100 })],
+    [rating({ gameId: '42', stars: 3, updatedAt: 100 })]
+  );
+  assert.equal(merged[0].stars, 3);
+});
+
+test('merge never resurrects a newer tombstone from existing', () => {
+  const merged = core.merge(
+    [rating({ gameId: '42', stars: 5, updatedAt: 100 })],
+    [rating({ gameId: '42', stars: 0, updatedAt: 200 })]
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].stars, 0);
+  assert.equal(merged[0].updatedAt, 200);
+});
+
+test('merge lets a newer import replace an older tombstone', () => {
+  const merged = core.merge(
+    [rating({ gameId: '42', stars: 3.25, updatedAt: 300 })],
+    [rating({ gameId: '42', stars: 0, updatedAt: 200 })]
+  );
+  assert.equal(merged[0].stars, 3.25);
+  assert.equal(merged[0].updatedAt, 300);
+});
+
+test('merge carries titles across without inventing or losing them', () => {
+  const kept = core.merge(
+    [rating({ gameId: '1', stars: 2, updatedAt: 200 })],
+    [rating({ gameId: '1', stars: 1, updatedAt: 100, title: 'Old title' })]
+  );
+  assert.equal(kept[0].title, 'Old title');
+
+  const replaced = core.merge(
+    [rating({ gameId: '1', stars: 2, updatedAt: 300, title: 'New title' })],
+    [rating({ gameId: '1', stars: 1, updatedAt: 100, title: 'Old title' })]
+  );
+  assert.equal(replaced[0].title, 'New title');
+});
+
+test('merge accepts an object map for existing and strips log ids', () => {
+  const merged = core.merge(
+    [rating({ gameId: '9', stars: 2.5, updatedAt: 200 })],
+    {
+      '9': rating({ gameId: '9', stars: 1, updatedAt: 100, logId: 777 }),
+      'bgd_qs_log_acct_9': 777
+    }
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].stars, 2.5);
+  assert.equal('logId' in merged[0], false);
+});
+
+test('merge skips malformed records instead of throwing', () => {
+  const merged = core.merge(
+    [rating({ gameId: 'bad' }), rating({ gameId: '3', stars: 2, updatedAt: 10 })],
+    [null, 'x', rating({ gameId: '4', stars: 1, updatedAt: 5 })]
+  );
+  assert.deepEqual(merged.map(r => r.gameId), ['3', '4']);
+});
+
+test('export -> JSON -> parse -> merge round trip', () => {
+  const exported = core.createExport([
+    rating({ gameId: '1', stars: 4.25, updatedAt: 100 }),
+    rating({ gameId: '2', stars: 2, updatedAt: 200 })
+  ], { exportedBy: 'TestUser', extensionVersion: '2.0.0', now: 500 });
+  const parsed = core.parse(JSON.stringify(exported));
+  assert.equal(parsed.ok, true);
+  const merged = core.merge(parsed.value.ratings, [rating({ gameId: '2', stars: 1, updatedAt: 150 })]);
+  assert.deepEqual(merged.map(r => [r.gameId, r.stars]), [['1', 4.25], ['2', 2]]);
+});

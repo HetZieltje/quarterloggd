@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Backloggd Quarter Stars - Options</title>
+  <link rel="stylesheet" href="options/options.css">
+</head>
+<body>
+  <main class="page">
+    <header class="page-header">
+      <h1>Backloggd Quarter Stars</h1>
+      <p class="subtitle">Options <span class="version">v<span id="ext-version">?</span></span></p>
+    </header>
+
+    <section class="card" aria-labelledby="storage-title">
+      <h2 id="storage-title">Storage &amp; privacy</h2>
+
+      <div class="field">
+        <label for="storage-mode">Storage mode</label>
+        <select id="storage-mode">
+          <option value="local">Local only (default)</option>
+          <option value="sync">Sync with server</option>
+        </select>
+        <p class="hint">Local keeps everything in this browser. Sync backs up your exact ratings to the Quarter Stars server (connect an account below) so they survive a browser reset.</p>
+      </div>
+
+      <div class="field check">
+        <input type="checkbox" id="show-others" checked>
+        <div>
+          <label for="show-others">Show others' ratings</label>
+          <p class="hint">On fellow Quarter Star users' profile pages, show their exact quarter values. Read-only server lookups; works in both storage modes.</p>
+        </div>
+      </div>
+
+      <div class="field check">
+        <input type="checkbox" id="share-ratings" checked>
+        <div>
+          <label for="share-ratings">Share my ratings</label>
+          <p class="hint">Sync mode only. When off, other users see nothing for your profile (your own devices still can).</p>
+        </div>
+      </div>
+
+      <p class="disclosure"><strong>First-run disclosure:</strong> show-others defaults on, so a fresh install performs anonymous profile lookups. The lookups are read-only and rate-limited; uncheck the box above to stop them.</p>
+      <p id="settings-result" class="result hidden" role="status"></p>
+    </section>
+
+    <section class="card" aria-labelledby="sync-title">
+      <h2 id="sync-title">Sync account</h2>
+
+      <dl class="status-grid">
+        <div class="status-item"><dt>Bound user</dt><dd id="status-user">-</dd></div>
+        <div class="status-item"><dt>Last pull</dt><dd id="status-pull">-</dd></div>
+        <div class="status-item"><dt>Last error</dt><dd id="status-error">-</dd></div>
+        <div class="status-item"><dt>Queue depth</dt><dd id="status-queue">-</dd></div>
+      </dl>
+
+      <h3>Connect this browser</h3>
+      <p class="hint">Proves you own the Backloggd account by pasting a one-time token on your public profile. No password or cookie is ever sent.</p>
+      <div class="row">
+        <input id="username-input" type="text" placeholder="Backloggd username" maxlength="32" autocomplete="username" spellcheck="false">
+        <button id="start-challenge" type="button">Start challenge</button>
+      </div>
+
+      <div id="challenge-box" class="challenge hidden">
+        <p class="challenge-line">Token: <code id="challenge-token-display"></code></p>
+        <p id="challenge-expiry" class="hint"></p>
+        <ol class="steps">
+          <li>Open your Backloggd profile and paste the token anywhere public: your bio, a status, or a public review.</li>
+          <li>Leave it there until verification succeeds; you can delete it afterwards.</li>
+          <li>Click Verify.</li>
+        </ol>
+        <div class="row">
+          <input id="challenge-token" type="text" placeholder="Token" spellcheck="false" autocomplete="off">
+          <button id="verify-challenge" type="button">Verify</button>
+        </div>
+      </div>
+
+      <p id="connect-result" class="result hidden" role="status"></p>
+
+      <div class="device-header">
+        <h3>Authorized devices</h3>
+        <button id="refresh-status" type="button" class="secondary">Refresh</button>
+      </div>
+      <ul id="device-list" class="device-list">
+        <li class="muted">No devices bound.</li>
+      </ul>
+
+      <button id="disconnect" type="button" class="danger hidden">Disconnect this browser</button>
+    </section>
+
+    <section class="card" aria-labelledby="backup-title">
+      <h2 id="backup-title">Export / import</h2>
+      <p class="hint">Exact ratings with their timestamps as JSON. Import merges newest-wins per game, so an older file never overwrites a newer rating. Log ids are never exported or imported. Works in every storage mode.</p>
+      <div class="row">
+        <button id="export-button" type="button">Export ratings</button>
+        <label class="file-button" for="import-input">Import ratings
+          <input id="import-input" type="file" accept=".json,application/json">
+        </label>
+      </div>
+      <p id="export-result" class="result hidden" role="status"></p>
+      <p id="import-result" class="result hidden" role="status"></p>
+    </section>
+
+    <footer class="page-footer">
+      <p>Quarter Stars keeps exact ratings that Backloggd itself cannot store. Ratings are not treated as secret data; see the options above for what is shared.</p>
+    </footer>
+  </main>
+
+  <script src="options/export-core.js" defer></script>
+  <script src="options.js" defer></script>
+</body>
+</html>
