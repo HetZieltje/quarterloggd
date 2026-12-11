@@ -1,0 +1,345 @@
+// V2 service worker: top-level listeners and the options/status message
+// router.
+//
+// The router protocol is binding for the options page (built by another agent):
+//   qs2_getSettings, qs2_setSettings {patch}, qs2_getStatus,
+//   qs2_startChallenge {username}, qs2_verify {token}, qs2_disconnect,
+//   qs2_revokeDevice {deviceId}, qs2_export, qs2_import {text},
+//   qs2_getProfileRatings {username}
+// Every response is {ok, error?}; an unknown type is
+// {ok:false, error:'unknown_type'}.
+//
+// Plain script (no bundler): the factory below is exported to Node for unit
+// tests; the bootstrap at the bottom only runs inside the real service worker.
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) { module.exports = factory; return; }
+  root.__QS2CreateRouter = factory;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function createRouterFactory(deps) {
+  'use strict';
+
+  const store = deps.store;
+  const identity = deps.identity;
+  const engine = deps.engine;
+  const chromeApi = deps.chrome;
+  const fetchJson = deps.fetchJson;
+  const fetchImpl = deps.fetchImpl;
+  const now = deps.now || function () { return Date.now(); };
+
+  const PROFILE_CACHE_POSITIVE_MS = 5 * 60 * 1000;
+  const PROFILE_CACHE_NEGATIVE_MS = 60 * 1000;
+  const QUEUE_CAP = 5000;
+  const profileCache = new Map();
+
+  function http(serverUrl, path, opts) {
+    return fetchJson(serverUrl, path, Object.assign({ fetchImpl: fetchImpl }, opts || {}));
+  }
+
+  function apiError(res, fallback) {
+    if (res && res.json && typeof res.json.error === 'string') return res.json.error;
+    if (res && res.status) return 'http_' + res.status;
+    return fallback;
+  }
+
+  async function getSettings() {
+    return { ok: true, settings: await store.getSettings() };
+  }
+
+  async function setSettings(msg) {
+    const patch = msg && msg.patch;
+    if (!patch || typeof patch !== 'object') return { ok: false, error: 'invalid_patch' };
+    if (patch.storageMode !== undefined && patch.storageMode !== 'local' && patch.storageMode !== 'sync') {
+      return { ok: false, error: 'invalid_storage_mode' };
+    }
+    if (patch.showOthers !== undefined && typeof patch.showOthers !== 'boolean') {
+      return { ok: false, error: 'invalid_show_others' };
+    }
+    if (patch.shareEnabled !== undefined && typeof patch.shareEnabled !== 'boolean') {
+      return { ok: false, error: 'invalid_share_enabled' };
+    }
+    const before = await store.getSettings();
+    const settings = await store.updateSettings(patch);
+    if (before.storageMode !== settings.storageMode) {
+      if (settings.storageMode === 'sync') await engine.enableSync();
+      else engine.disableSync();
+    }
+    // Sharing is server state too: push it when this install is bound.
+    if (patch.shareEnabled !== undefined && patch.shareEnabled !== before.shareEnabled) {
+      const account = await store.getActiveAccount();
+      const device = account ? await store.getDevice(account) : null;
+      if (device) {
+        const res = await engine.signedRequest(device, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
+        if (!res.ok) return { ok: false, error: apiError(res, 'share_push_failed') };
+      }
+    }
+    return { ok: true, settings: settings };
+  }
+
+  async function getStatus() {
+    return { ok: true, status: await engine.status() };
+  }
+
+  async function startChallenge(msg) {
+    const username = msg && msg.username;
+    if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_username' };
+    const settings = await store.getSettings();
+    const serverUrl = settings.serverUrl;
+    const kp = await identity.getKeypair();
+    const deviceId = identity.newDeviceId();
+    const res = await http(serverUrl, '/v1/challenge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: username, pubkeyJwk: kp.publicJwk }),
+    });
+    if (!res.ok) return { ok: false, error: apiError(res, 'challenge_failed') };
+    const token = res.json && res.json.token;
+    if (typeof token !== 'string' || !token) return { ok: false, error: 'invalid_challenge_response' };
+    const expiresAt = Number(res.json && res.json.expiresAt) || 0;
+    await store.setPending({
+      token: token,
+      username: username,
+      deviceId: deviceId,
+      serverUrl: serverUrl,
+      expiresAt: expiresAt,
+      createdAt: now(),
+    });
+    return { ok: true, token: token, expiresAt: expiresAt, fallbackKey: !!kp.fallback };
+  }
+
+  async function verify(msg) {
+    const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
+    if (!token || token.length > 64) return { ok: false, error: 'invalid_token' };
+    const pending = await store.getPending();
+    if (!pending || pending.token !== token) return { ok: false, error: 'no_pending_challenge' };
+    if (pending.expiresAt && now() > pending.expiresAt) return { ok: false, error: 'challenge_expired' };
+    const kp = await identity.getKeypair();
+    const settings = await store.getSettings();
+    const serverUrl = pending.serverUrl || settings.serverUrl;
+    const canonical = identity.canonicalVerify({
+      token: token,
+      deviceId: pending.deviceId,
+      serverOrigin: serverUrl,
+    });
+    const signature = await identity.signCanonical(kp.privateKey, canonical);
+    const res = await http(serverUrl, '/v1/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token, deviceId: pending.deviceId, signature: signature }),
+    });
+    if (!res.ok) return { ok: false, error: apiError(res, 'verify_failed') };
+    const username = res.json && res.json.username;
+    if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
+    const userId = res.json && res.json.userId;
+    const account = encodeURIComponent(username);
+    await store.setDevice(account, {
+      userId: userId,
+      username: username,
+      deviceId: pending.deviceId,
+      serverUrl: serverUrl,
+      boundAt: now(),
+    });
+    await store.setActiveAccount(account);
+    await store.clearPending();
+    if (settings.storageMode === 'sync') await engine.enableSync();
+    return { ok: true, username: username, userId: userId, account: account };
+  }
+
+  async function disconnect() {
+    const account = await store.getActiveAccount();
+    if (account) await store.clearDevice(account);
+    await store.setActiveAccount(null);
+    await store.clearPending();
+    await engine.refreshMode();
+    return { ok: true };
+  }
+
+  async function revokeDevice(msg) {
+    const deviceId = msg && msg.deviceId;
+    if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId)) {
+      return { ok: false, error: 'invalid_device_id' };
+    }
+    const account = await store.getActiveAccount();
+    const device = account ? await store.getDevice(account) : null;
+    if (!device) return { ok: false, error: 'not_bound' };
+    const res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId));
+    if (!res.ok) return { ok: false, error: apiError(res, 'revoke_failed') };
+    if (deviceId === device.deviceId) {
+      await store.clearDevice(account);
+      await store.setActiveAccount(null);
+      await engine.refreshMode();
+    }
+    return { ok: true };
+  }
+
+  async function exportRatings() {
+    const account = await store.getActiveAccount();
+    if (!account) return { ok: false, error: 'no_account' };
+    const device = await store.getDevice(account);
+    const stars = await store.listStars(account);
+    const ratings = [];
+    for (const gameId of Object.keys(stars)) {
+      const value = Number(stars[gameId]);
+      if (!Number.isFinite(value) || value <= 0 || value > 5) continue;
+      const meta = await store.getMeta(account, gameId);
+      ratings.push({
+        gameId: gameId,
+        stars: value,
+        updatedAt: meta && Number.isFinite(meta.updatedAt) ? meta.updatedAt : 0,
+      });
+    }
+    const extensionVersion = chromeApi && chromeApi.runtime && chromeApi.runtime.getManifest
+      ? chromeApi.runtime.getManifest().version
+      : null;
+    const data = {
+      format: 'bgd-qs-ratings',
+      version: 1,
+      exportedAt: now(),
+      exportedBy: device ? device.username : null,
+      extensionVersion: extensionVersion,
+      ratings: ratings,
+    };
+    return { ok: true, data: data, json: JSON.stringify(data, null, 2) };
+  }
+
+  function validImportStars(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return null;
+    if (n === 0) return 0;
+    if (n < 0.25 || n > 5) return null;
+    const q = n * 4;
+    if (Math.abs(q - Math.round(q)) > 1e-9) return null;
+    return n;
+  }
+
+  async function importRatings(msg) {
+    const text = msg && msg.text;
+    if (typeof text !== 'string' || !text.trim()) return { ok: false, error: 'invalid_import' };
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) { return { ok: false, error: 'invalid_json' }; }
+    if (!data || data.format !== 'bgd-qs-ratings' || data.version !== 1 || !Array.isArray(data.ratings)) {
+      return { ok: false, error: 'invalid_format' };
+    }
+    const account = await store.getActiveAccount();
+    if (!account) return { ok: false, error: 'no_account' };
+    const device = await store.getDevice(account);
+    const deviceId = device ? device.deviceId : 'import';
+    const settings = await store.getSettings();
+    let imported = 0;
+    let skipped = 0;
+    for (const rec of data.ratings) {
+      const gameId = rec && rec.gameId !== undefined && rec.gameId !== null ? String(rec.gameId) : '';
+      const stars = rec ? validImportStars(rec.stars) : null;
+      const rawAt = rec ? Number(rec.updatedAt) : NaN;
+      if (!/^\d{1,12}$/.test(gameId) || stars === null || !Number.isFinite(rawAt) || rawAt < 0) {
+        skipped++;
+        continue;
+      }
+      // Import honors updatedAt (LWW) so it can never fabricate a timestamp
+      // that clobbers a newer local value.
+      const updatedAt = Math.min(rawAt, now());
+      const meta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: null };
+      const local = await store.getMeta(account, gameId);
+      if (!engine.isNewer(meta, local)) { skipped++; continue; }
+      await store.apply(account, gameId, stars, meta);
+      if (settings.storageMode === 'sync') {
+        const queued = await store.upsertQueue(account, gameId, { stars: stars, updatedAt: updatedAt, deviceId: deviceId }, QUEUE_CAP);
+        if (!queued.ok) await store.setLastError('queue_full');
+      }
+      imported++;
+    }
+    if (imported) engine.scheduleDrain(0);
+    return { ok: true, imported: imported, skipped: skipped };
+  }
+
+  function sanitizeProfileRating(rec) {
+    if (!rec || typeof rec !== 'object') return null;
+    const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
+    if (!/^\d{1,12}$/.test(gameId)) return null;
+    const stars = validImportStars(rec.stars);
+    // Fetched values are clamped to valid quarters before rendering.
+    if (stars === null || stars === 0) return null;
+    return { gameId: gameId, stars: stars };
+  }
+
+  async function getProfileRatings(msg) {
+    const username = msg && msg.username;
+    if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_username' };
+    const settings = await store.getSettings();
+    if (!settings.showOthers) return { ok: true, ratings: [], disabled: true };
+    const cacheKey = username.toLowerCase();
+    const cached = profileCache.get(cacheKey);
+    if (cached && now() - cached.at < cached.ttl) {
+      return { ok: true, ratings: cached.ratings, cached: true };
+    }
+    const res = await http(settings.serverUrl, '/v1/users/' + encodeURIComponent(username) + '/ratings', { method: 'GET' });
+    if (res.status === 404) {
+      profileCache.set(cacheKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
+      return { ok: true, ratings: [], cached: false };
+    }
+    if (!res.ok) return { ok: false, error: apiError(res, 'profile_lookup_failed') };
+    const raw = res.json && Array.isArray(res.json.ratings) ? res.json.ratings : [];
+    const ratings = raw.map(sanitizeProfileRating).filter(function (r) { return !!r; });
+    profileCache.set(cacheKey, { at: now(), ttl: PROFILE_CACHE_POSITIVE_MS, ratings: ratings });
+    return { ok: true, ratings: ratings, cached: false };
+  }
+
+  async function handle(msg) {
+    const type = msg && msg.type;
+    try {
+      switch (type) {
+        case 'qs2_getSettings': return await getSettings();
+        case 'qs2_setSettings': return await setSettings(msg);
+        case 'qs2_getStatus': return await getStatus();
+        case 'qs2_startChallenge': return await startChallenge(msg);
+        case 'qs2_verify': return await verify(msg);
+        case 'qs2_disconnect': return await disconnect();
+        case 'qs2_revokeDevice': return await revokeDevice(msg);
+        case 'qs2_export': return await exportRatings();
+        case 'qs2_import': return await importRatings(msg);
+        case 'qs2_getProfileRatings': return await getProfileRatings(msg);
+        default: return { ok: false, error: 'unknown_type' };
+      }
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) };
+    }
+  }
+
+  return {
+    handle: handle,
+    PROFILE_CACHE_POSITIVE_MS: PROFILE_CACHE_POSITIVE_MS,
+    PROFILE_CACHE_NEGATIVE_MS: PROFILE_CACHE_NEGATIVE_MS,
+  };
+});
+
+/* ---------------- service worker bootstrap ---------------- */
+// Registered synchronously at the top level so MV3 can wake the worker for
+// storage and alarm events. Never executes under Node (unit tests require the
+// factory above instead).
+if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
+    chrome.runtime && chrome.runtime.onMessage) {
+  importScripts('v2-store.js', 'v2-identity.js', 'v2-sync.js');
+  const store = QS2Store.createStore({ chrome: chrome });
+  const identity = QS2Identity.createIdentity({ chrome: chrome });
+  const engine = QS2Sync.createEngine({ store: store, identity: identity, chrome: chrome });
+  const router = __QS2CreateRouter({
+    store: store,
+    identity: identity,
+    engine: engine,
+    chrome: chrome,
+    fetchJson: QS2Sync.fetchJson,
+  });
+
+  chrome.storage.onChanged.addListener(function (changes, areaName) {
+    engine.handleStorageChanged(changes, areaName);
+  });
+  chrome.alarms.onAlarm.addListener(function (alarm) {
+    engine.handleAlarm(alarm);
+  });
+  chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+    router.handle(msg, sender).then(sendResponse, function (err) {
+      sendResponse({ ok: false, error: String(err && err.message || err) });
+    });
+    return true; // async response
+  });
+
+  engine.start().catch(function () {});
+}
