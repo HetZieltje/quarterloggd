@@ -65,6 +65,7 @@
   function devKey(account) { return PREFIX + 'dev_' + account; }
   function migratedKey(account) { return PREFIX + 'migrated_' + account; }
   function applyKey(account) { return PREFIX + 'apply_' + account; }
+  function lastPullKey(account) { return PREFIX + 'lastpull_' + account; }
 
   function parseStarsKey(key) {
     if (typeof key !== 'string' || key.indexOf('bgd_qs_stars_') !== 0) return null;
@@ -126,6 +127,12 @@
       locks.set(name, next.then(function () {}, function () {}));
       return next;
     }
+    // Shared per-account lock: the sync engine holds it around a pull-apply
+    // and around a user edit's meta write + queue upsert, so the two cannot
+    // interleave and clobber each other's LWW decision.
+    function withAccountLock(account, fn) {
+      return withLock('account:' + account, fn);
+    }
 
     /* ---------------- settings ---------------- */
 
@@ -156,9 +163,17 @@
       }
       return patchSettings(clean);
     }
-    function setLastPullAt(at) {
-      if (!Number.isFinite(at)) return getSettings();
-      return patchSettings({ lastPullAt: at });
+    // Pull watermarks are per account: one bound account's pull must not hide
+    // another account's tombstones from a later pull.
+    async function getLastPullAt(account) {
+      const k = lastPullKey(account);
+      const items = await get(k);
+      const value = Number(items[k]);
+      return Number.isFinite(value) && value > 0 ? value : 0;
+    }
+    function setLastPullAt(account, at) {
+      if (!account || !Number.isFinite(at) || at <= 0) return Promise.resolve();
+      return set({ [lastPullKey(account)]: at });
     }
     function setLastError(error) {
       const value = error === null || error === undefined ? null : String(error);
@@ -275,6 +290,25 @@
         return { removed: removed, size: Object.keys(q).length };
       });
     }
+    // Patches queue entries in place, but only while they still match the
+    // pushed snapshot: a rejected push must not overwrite a newer user edit.
+    function updateQueueEntries(account, updates) {
+      return withLock('queue:' + account, async function () {
+        const q = await getQueue(account);
+        let updated = 0;
+        (updates || []).forEach(function (item) {
+          const cur = q[item.gameId];
+          const e = item.entry;
+          if (cur && e && cur.stars === e.stars && cur.updatedAt === e.updatedAt &&
+              (cur.deviceId || null) === (e.deviceId || null)) {
+            Object.assign(cur, item.patch || {});
+            updated++;
+          }
+        });
+        if (updated) await set({ [queueKey(account)]: q });
+        return { updated: updated, size: Object.keys(q).length };
+      });
+    }
     async function queueSize(account) {
       return Object.keys(await getQueue(account)).length;
     }
@@ -371,6 +405,7 @@
       remove: remove,
       getSettings: getSettings,
       updateSettings: updateSettings,
+      getLastPullAt: getLastPullAt,
       setLastPullAt: setLastPullAt,
       setLastError: setLastError,
       getDevice: getDevice,
@@ -388,6 +423,7 @@
       getQueue: getQueue,
       upsertQueue: upsertQueue,
       removeQueueEntries: removeQueueEntries,
+      updateQueueEntries: updateQueueEntries,
       queueSize: queueSize,
       isMigrated: isMigrated,
       setMigrated: setMigrated,
@@ -395,6 +431,7 @@
       isEcho: isEcho,
       getStars: getStars,
       listStars: listStars,
+      withAccountLock: withAccountLock,
     };
   }
 
@@ -414,6 +451,7 @@
     devKey: devKey,
     migratedKey: migratedKey,
     applyKey: applyKey,
+    lastPullKey: lastPullKey,
     parseStarsKey: parseStarsKey,
     createStore: createStore,
   };

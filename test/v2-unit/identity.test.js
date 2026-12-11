@@ -3,6 +3,7 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('./harness.js');
+const { createRig } = require('./rig.js');
 const QS2Identity = require('../../background/v2-identity.js');
 
 const crypto = globalThis.crypto;
@@ -75,4 +76,51 @@ test('username validation matches the server charset rule', function () {
   assert.equal(QS2Identity.validateUsername('a b'), false);
   assert.equal(QS2Identity.validateUsername('a/b'), false);
   assert.equal(QS2Identity.validateUsername('x'.repeat(33)), false);
+});
+
+// Minimal IndexedDB stand-in: opening succeeds, but the key read fails.
+function createFailingIndexedDb() {
+  const db = {
+    objectStoreNames: { contains: function () { return true; } },
+    transaction: function () {
+      return {
+        objectStore: function () {
+          return {
+            get: function () {
+              const req = {};
+              setImmediate(function () {
+                req.error = new Error('idb_read_failed');
+                if (req.onerror) req.onerror();
+              });
+              return req;
+            },
+          };
+        },
+      };
+    },
+  };
+  return {
+    open: function () {
+      const req = { result: db };
+      setImmediate(function () {
+        if (req.onupgradeneeded) req.onupgradeneeded();
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+}
+
+test('getKeypair throws on an IndexedDB read failure instead of regenerating the key', async function () {
+  const rig = createRig();
+  const identity = QS2Identity.createIdentity({
+    chrome: rig.chrome,
+    crypto: crypto,
+    indexedDB: createFailingIndexedDb(),
+  });
+  await assert.rejects(function () { return identity.getKeypair(); }, /identity_read_failed/);
+  assert.equal(identity.getKeyStorageKind(), 'error');
+  // Never fell through to generating an extractable key over the existing one.
+  const dump = rig.chrome.storage.local._dump();
+  assert.equal(dump[QS2Identity.FALLBACK_JWK_KEY], undefined);
 });

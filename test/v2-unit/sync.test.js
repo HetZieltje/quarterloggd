@@ -169,15 +169,67 @@ test('pull uses since=lastPullAt, and a full pull after the retention gap', asyn
   });
   await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct', { deviceId: 'd1' });
-  await rig.store.setLastPullAt(rig.clock.now - 91 * 24 * 3600 * 1000);
+  await rig.store.setLastPullAt('acct', rig.clock.now - 91 * 24 * 3600 * 1000);
   await rig.engine.pull();
   assert.equal(urls.length, 1);
   assert.equal(urls[0].indexOf('since='), -1);
   urls.length = 0;
-  await rig.store.setLastPullAt(rig.clock.now - 3600 * 1000);
+  await rig.store.setLastPullAt('acct', rig.clock.now - 3600 * 1000);
   await rig.engine.pull();
   assert.equal(urls.length, 1);
   assert.ok(urls[0].indexOf('since=') >= 0);
+});
+
+test('lastPullAt is per account, not global', async function () {
+  const urls = [];
+  const rig = createRig({
+    fetch: async function (call) { urls.push(call.url); return { status: 200, body: { ratings: [] } }; },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct1', { deviceId: 'd1' });
+  await rig.bind('acct2', { deviceId: 'd2' });
+  await rig.store.setLastPullAt('acct1', rig.clock.now - 3600 * 1000);
+  await rig.engine.pull();
+  const pulls = urls.filter(function (u) { return u.indexOf('/v1/ratings') >= 0; });
+  assert.equal(pulls.length, 2);
+  assert.ok(pulls[0].indexOf('since=') >= 0, 'acct1 has a watermark');
+  assert.equal(pulls[1].indexOf('since='), -1, 'acct2 never pulled: full pull');
+  assert.equal(await rig.store.getLastPullAt('acct1'), rig.clock.now);
+  assert.equal(await rig.store.getLastPullAt('acct2'), rig.clock.now);
+});
+
+test('pull records lastError when the 100k page guard truncates', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'GET' && call.url.indexOf('/v1/ratings') >= 0) {
+        return { status: 200, body: { ratings: [], cursor: '1', more: true } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const res = await rig.engine.pull();
+  assert.equal(res.ok, false);
+  assert.equal((await rig.store.getSettings()).lastError, 'ratings_guard');
+});
+
+test('enableSync does not repeat the full pull right after migration', async function () {
+  let ratingsGets = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'GET' && call.url.indexOf('/v1/ratings') >= 0) ratingsGets++;
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.seed({ 'bgd_qs_stars_acct_222': 2.75 });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.enableSync();
+  assert.equal(ratingsGets, 1);
+  // Already migrated: the normal pull path runs again.
+  await rig.engine.enableSync();
+  assert.equal(ratingsGets, 2);
 });
 
 test('migration is server-wins, queues local-only values, and runs once', async function () {
@@ -195,11 +247,12 @@ test('migration is server-wins, queues local-only values, and runs once', async 
   // Server wins for game 111 even though local V1 had a value.
   assert.equal(await rig.store.getStars('acct', '111'), 4.25);
   assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, 500);
-  // Local-only game 222 is kept with updatedAt = 0 and enqueued.
+  // Local-only game 222 is kept and enqueued with a real migration timestamp
+  // (updatedAt 0 would be rejected by the server forever).
   assert.equal(await rig.store.getStars('acct', '222'), 2.75);
-  assert.equal((await rig.store.getMeta('acct', '222')).updatedAt, 0);
+  assert.equal((await rig.store.getMeta('acct', '222')).updatedAt, rig.clock.now);
   const queue = await rig.store.getQueue('acct');
-  assert.deepEqual(queue['222'], { stars: 2.75, updatedAt: 0, deviceId: 'd1' });
+  assert.deepEqual(queue['222'], { stars: 2.75, updatedAt: rig.clock.now, deviceId: 'd1' });
   assert.equal(queue['111'], undefined);
   assert.equal(await rig.store.isMigrated('acct'), true);
 
@@ -207,6 +260,27 @@ test('migration is server-wins, queues local-only values, and runs once', async 
   const second = await rig.engine.migrateIfNeeded('acct');
   assert.deepEqual(second, { skipped: 'migrated' });
   assert.equal(rig.fetchFn.calls.length, callsBefore);
+});
+
+test('cross-seam: migrated server-absent ratings pass the server validator', async function () {
+  // The server's validation module is dependency-free Node ESM (server has
+  // "type": "module"), so the extension-side test can import it directly.
+  const validation = await import('../../server/src/validation.js');
+  const rig = createRig({
+    fetch: async function () { return { status: 200, body: { ratings: [] } }; },
+  });
+  await rig.seed({ 'bgd_qs_stars_acct_222': 2.75 });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  const res = await rig.engine.migrateIfNeeded('acct');
+  assert.equal(res.ok, true);
+  const entry = (await rig.store.getQueue('acct'))['222'];
+  assert.ok(entry, 'migration queued the server-absent game');
+  assert.equal(validation.isValidGameId('222'), true);
+  assert.equal(validation.isValidStars(entry.stars), true);
+  assert.equal(validation.isValidTimestamp(entry.updatedAt), true,
+    'server rejects updatedAt 0 with invalid_updated_at');
 });
 
 test('429 honors Retry-After for the retry delay', async function () {
@@ -227,4 +301,66 @@ test('429 honors Retry-After for the retry delay', async function () {
   assert.ok(pending.some(function (t) { return t.ms === 3000; }), JSON.stringify(pending));
   assert.equal((await rig.store.getSettings()).lastError, 'rate_limited');
   assert.equal((await rig.store.getQueue('acct'))['111'].stars, 4);
+});
+
+test('rejected push keeps the entry with per-entry backoff and the server reason', async function () {
+  let posts = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') {
+        posts++;
+        return {
+          status: 200,
+          body: { accepted: 0, rejected: [{ gameId: '111', reason: 'invalid_updated_at' }] },
+        };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  await rig.engine.drain();
+  const entry = (await rig.store.getQueue('acct'))['111'];
+  assert.equal(entry.stars, 4);
+  assert.equal(entry.attempts, 1);
+  assert.equal(entry.lastError, 'invalid_updated_at');
+  assert.equal(entry.retryAt, rig.clock.now + 1000);
+  assert.equal((await rig.store.getSettings()).lastError, 'push_rejected: invalid_updated_at');
+  assert.ok(rig.timers.pending().some(function (t) { return t.ms === 1000; }));
+
+  // Backoff doubles per attempt and stops after the bounded attempt count:
+  // the entry stays queued but is marked dead instead of retrying hot. The
+  // clock must advance past each retryAt for the timer to push again.
+  let guard = 0;
+  while (rig.timers.size() && guard++ < 50) {
+    rig.clock.now += 10 * 60 * 1000;
+    await rig.timers.runNext();
+  }
+  assert.equal(posts, QS2Sync.PUSH_MAX_ATTEMPTS);
+  const dead = (await rig.store.getQueue('acct'))['111'];
+  assert.equal(dead.dead, true);
+  assert.equal(dead.attempts, QS2Sync.PUSH_MAX_ATTEMPTS);
+  assert.equal(dead.lastError, 'invalid_updated_at');
+  await rig.engine.drain();
+  assert.equal(posts, QS2Sync.PUSH_MAX_ATTEMPTS);
+});
+
+test('V1 unscoped->scoped migration: fabricated edits for the empty account are never pushed', async function () {
+  // v1.13.35 moved stars from bgd_qs_stars_<gameId> to
+  // bgd_qs_stars_<account>_<gameId>; the V2 listener sees both events. The
+  // unscoped one is stamped and queued under the empty account, which has no
+  // bound device, so it is benign bookkeeping that never reaches the server.
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ 'bgd_qs_stars_123': { newValue: 4 } });
+  const unscoped = await rig.store.getQueue('');
+  assert.equal(unscoped['123'].stars, 4);
+  assert.equal(unscoped['123'].updatedAt, rig.clock.now);
+  await rig.engine.drain();
+  assert.equal(postCalls(rig).length, 0);
+  assert.equal((await rig.store.getQueue(''))['123'].stars, 4);
 });
