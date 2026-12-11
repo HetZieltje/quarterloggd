@@ -2363,14 +2363,16 @@
       // v1.13.5: leaving the rating page (native chip ×, site cancel, back...)
       // retires the applied record so a later plain visit is not narrowed.
       // v1.13.23: only the record of the rating page THIS tab was on - the
-      // applied slot is shared, so another tab's page must not be forgotten.
+      // applied slot is shared, so another rating page must not be forgotten.
+      // v1.13.24: after an actual clear the marker has served its purpose and is
+      // dropped; it is kept only while it is sparing another page's record.
       try {
         const cur = JSON.parse(sessionStorage.getItem(APPLIED_INTENT_KEY) || 'null');
         const last = sessionStorage.getItem(LAST_REFINED_KEY);
-        // v1.13.23: keep `last` after handling: this branch runs on EVERY scan of a
-        // non-rating page, and removing it would make the next scan forget why it
-        // spared the record. A new rating page overwrites it.
-        if (cur && /\/rating:/.test(cur.url || '') && (!last || normUrl(cur.url) === normUrl(last))) clearAppliedFilter();
+        if (cur && /\/rating:/.test(cur.url || '') && (!last || normUrl(cur.url) === normUrl(last))) {
+          clearAppliedFilter();
+          sessionStorage.removeItem(LAST_REFINED_KEY);
+        }
       } catch (_) {}
       return;
     }
@@ -3165,7 +3167,11 @@
   // shared journal modal holds a per-game id of its own. Restore the native
   // field when it closes so the next opening (possibly a different game) starts
   // clean; shown.bs.modal rebuilds for the new id.
-  document.addEventListener('hidden.bs.modal', () => {
+  document.addEventListener('hidden.bs.modal', ev => {
+    const t = ev && ev.target;
+    // v1.13.24: only the journal modal's own close may restore its field - a
+    // nested modal's hidden event must not retire the snapshot mid-session.
+    if (t && t.id && t.id !== 'journal-game-modal') return;
     const meta = document.querySelector('#game-page-meta[data-game-id]');
     if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) {
       // v1.13.23: the modal clone persists on game pages, but its snapshot must
