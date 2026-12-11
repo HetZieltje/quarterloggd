@@ -1,0 +1,78 @@
+// Canonical strings and sign/verify roundtrip.
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('./harness.js');
+const QS2Identity = require('../../background/v2-identity.js');
+
+const crypto = globalThis.crypto;
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+test('request canonical: exact field order and body hash', async function () {
+  const body = '{"ratings":[]}';
+  const bodyHash = await QS2Identity.sha256hex(crypto, body);
+  const canonical = await QS2Identity.canonicalRequest(crypto, {
+    method: 'post',
+    pathAndQuery: '/v1/ratings?since=1',
+    body: body,
+    timestamp: 123,
+    nonce: 'abc',
+    deviceId: 'dev1',
+  });
+  assert.equal(canonical, ['POST', '/v1/ratings?since=1', bodyHash, '123', 'abc', 'dev1'].join('\n'));
+});
+
+test('request canonical: bodyless requests hash the empty string', async function () {
+  const canonical = await QS2Identity.canonicalRequest(crypto, {
+    method: 'GET',
+    pathAndQuery: '/v1/ratings',
+    timestamp: 1,
+    nonce: 'n',
+    deviceId: 'd',
+  });
+  assert.equal(canonical, ['GET', '/v1/ratings', EMPTY_SHA256, '1', 'n', 'd'].join('\n'));
+});
+
+test('verify canonical: QS-VERIFY\\ntoken\\ndeviceId\\nserverOrigin', function () {
+  const canonical = QS2Identity.canonicalVerify({
+    token: 'BQDQS-ABCDEFGH',
+    deviceId: 'device-1',
+    serverOrigin: 'http://localhost:8787/',
+  });
+  assert.equal(canonical, 'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nhttp://localhost:8787');
+});
+
+test('sign/verify roundtrip with ECDSA P-256', async function () {
+  const pair = await QS2Identity.generateKeypair(crypto, false);
+  const canonical = 'QS-VERIFY\ntoken\ndev\nhttp://localhost:8787';
+  const signature = await QS2Identity.signCanonical(crypto, pair.privateKey, canonical);
+  assert.equal(await QS2Identity.verifyCanonical(crypto, pair.publicKey, canonical, signature), true);
+  assert.equal(await QS2Identity.verifyCanonical(crypto, pair.publicKey, canonical + '\nx', signature), false);
+});
+
+test('buildSignedHeaders emits the four X-QS headers', async function () {
+  const pair = await QS2Identity.generateKeypair(crypto, false);
+  const built = await QS2Identity.buildSignedHeaders(crypto, {
+    privateKey: pair.privateKey,
+    deviceId: 'dev1',
+    method: 'POST',
+    pathAndQuery: '/v1/ratings',
+    body: '{}',
+    timestamp: 42,
+    nonce: 'n1',
+  });
+  assert.equal(built.headers['X-QS-Device'], 'dev1');
+  assert.equal(built.headers['X-QS-Timestamp'], '42');
+  assert.equal(built.headers['X-QS-Nonce'], 'n1');
+  assert.ok(built.headers['X-QS-Signature'].length > 0);
+  assert.equal(await QS2Identity.verifyCanonical(crypto, pair.publicKey, built.canonical, built.headers['X-QS-Signature']), true);
+});
+
+test('username validation matches the server charset rule', function () {
+  assert.equal(QS2Identity.validateUsername('TestUser'), true);
+  assert.equal(QS2Identity.validateUsername('a_b-1'), true);
+  assert.equal(QS2Identity.validateUsername(''), false);
+  assert.equal(QS2Identity.validateUsername('a b'), false);
+  assert.equal(QS2Identity.validateUsername('a/b'), false);
+  assert.equal(QS2Identity.validateUsername('x'.repeat(33)), false);
+});

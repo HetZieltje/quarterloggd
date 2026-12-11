@@ -1,0 +1,230 @@
+// Sync engine: queue upsert/cap, removals-as-tombstones, echo suppression,
+// mode toggle, debounce, clamped LWW, retention-gap pull, migration.
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('./harness.js');
+const { createRig } = require('./rig.js');
+const fakes = require('./fakes.js');
+const QS2Sync = require('../../background/v2-sync.js');
+
+const STARS = 'bgd_qs_stars_acct_111';
+
+function postCalls(rig) {
+  return rig.fetchFn.calls.filter(function (c) { return c.method === 'POST'; });
+}
+
+test('queue upsert keeps one entry per game with the latest values', async function () {
+  const rig = createRig();
+  const t0 = rig.clock.now;
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { oldValue: 3, newValue: 4 } });
+  rig.clock.now += 10;
+  await rig.engine.handleStorageChanged({ [STARS]: { oldValue: 4, newValue: 4.25 } });
+  const queue = await rig.store.getQueue('acct');
+  assert.equal(Object.keys(queue).length, 1);
+  assert.deepEqual(queue['111'], { stars: 4.25, updatedAt: t0 + 10, deviceId: 'd1' });
+});
+
+test('queue cap 5000 blocks new games but still upserts existing ones', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.engine.refreshMode();
+  const full = {};
+  for (let i = 0; i < QS2Sync.QUEUE_CAP; i++) full[String(i)] = { stars: 1, updatedAt: 1, deviceId: 'd1' };
+  await rig.seed({ [rig.QS2Store.queueKey('acct')]: full });
+  await rig.engine.handleStorageChanged({ 'bgd_qs_stars_acct_99999': { newValue: 4 } });
+  assert.equal((await rig.store.getQueue('acct'))['99999'], undefined);
+  assert.equal((await rig.store.getSettings()).lastError, 'queue_full');
+  await rig.engine.handleStorageChanged({ 'bgd_qs_stars_acct_1': { oldValue: 1, newValue: 2 } });
+  const queue = await rig.store.getQueue('acct');
+  assert.equal(Object.keys(queue).length, 5000);
+  assert.equal(queue['1'].stars, 2);
+});
+
+test('removal is an event: oldValue present + newValue absent enqueues a tombstone', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.seed({ [STARS]: 4 });
+  await rig.engine.handleStorageChanged({ [STARS]: { oldValue: 4 } });
+  const queue = await rig.store.getQueue('acct');
+  assert.equal(queue['111'].stars, 0);
+});
+
+test('echo suppression: applying server data does not re-enqueue it', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.store.apply('acct', '111', 4.25, { updatedAt: 500, deviceId: 'srv', syncedAt: 500 });
+  await rig.engine.handleStorageChanged({ [STARS]: { oldValue: 3, newValue: 4.25 } });
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, 500);
+});
+
+test('echo suppression survives a service-worker restart (persisted marker)', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.apply('acct', '111', 4.25, { updatedAt: 500, deviceId: 'srv', syncedAt: 500 });
+  const store2 = rig.QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
+  const engine2 = QS2Sync.createEngine({
+    store: store2,
+    identity: rig.identity,
+    chrome: rig.chrome,
+    fetchImpl: rig.fetchFn,
+    now: function () { return rig.clock.now; },
+    setTimeout: rig.timers.setTimeout,
+    clearTimeout: rig.timers.clearTimeout,
+    random: function () { return 0.5; },
+  });
+  await engine2.refreshMode();
+  await engine2.handleStorageChanged({ [STARS]: { oldValue: 3, newValue: 4.25 } });
+  assert.deepEqual(await store2.getQueue('acct'), {});
+});
+
+test('local mode keeps the engine disabled but still stamps meta.updatedAt', async function () {
+  const rig = createRig();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  const meta = await rig.store.getMeta('acct', '111');
+  assert.equal(meta.updatedAt, rig.clock.now);
+  assert.equal(rig.engine.getState(), 'disabled');
+});
+
+test('toggling back to local cancels the pending drain (no server writes)', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  assert.equal(Object.keys(await rig.store.getQueue('acct')).length, 1);
+  await rig.store.updateSettings({ storageMode: 'local' });
+  await rig.engine.disableSync();
+  await rig.timers.runAll();
+  assert.equal(rig.fetchFn.calls.length, 0);
+});
+
+test('edits are debounced 2 s before the push', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  assert.equal(postCalls(rig).length, 0);
+  assert.deepEqual(rig.timers.pending().map(function (t) { return t.ms; }), [QS2Sync.DEBOUNCE_MS]);
+  await rig.timers.runAll();
+  assert.equal(postCalls(rig).length, 1);
+  const sent = JSON.parse(postCalls(rig)[0].body);
+  assert.deepEqual(sent.ratings, [{ gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'd1' }]);
+});
+
+test('dirty-flag re-drain pushes edits that arrived during a push', async function () {
+  let rig = null;
+  let posts = 0;
+  rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') {
+        posts++;
+        if (posts === 1) {
+          // A new edit lands while the first push is in flight.
+          await rig.store.upsertQueue('acct', '222', { stars: 3, updatedAt: rig.clock.now, deviceId: 'd1' }, QS2Sync.QUEUE_CAP);
+        }
+      }
+      return { status: 200, body: { ratings: [], accepted: 1, rejected: 0 } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  await rig.engine.drain();
+  assert.equal(posts, 2);
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+});
+
+test('pull clamps future updatedAt to receive time (clamped LWW)', async function () {
+  let records = [];
+  const rig = createRig({
+    fetch: async function () { return { status: 200, body: { ratings: records } }; },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.setMeta('acct', '111', { updatedAt: rig.clock.now - 1000, deviceId: 'd1', syncedAt: null });
+  records = [{ gameId: '111', stars: 4.5, updatedAt: rig.clock.now + 3600000, deviceId: 'srv' }];
+  const res = await rig.engine.pull();
+  assert.equal(res.ok, true);
+  assert.equal(await rig.store.getStars('acct', '111'), 4.5);
+  assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, rig.clock.now);
+});
+
+test('pull uses since=lastPullAt, and a full pull after the retention gap', async function () {
+  const urls = [];
+  const rig = createRig({
+    fetch: async function (call) { urls.push(call.url); return { status: 200, body: { ratings: [] } }; },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.setLastPullAt(rig.clock.now - 91 * 24 * 3600 * 1000);
+  await rig.engine.pull();
+  assert.equal(urls.length, 1);
+  assert.equal(urls[0].indexOf('since='), -1);
+  urls.length = 0;
+  await rig.store.setLastPullAt(rig.clock.now - 3600 * 1000);
+  await rig.engine.pull();
+  assert.equal(urls.length, 1);
+  assert.ok(urls[0].indexOf('since=') >= 0);
+});
+
+test('migration is server-wins, queues local-only values, and runs once', async function () {
+  const serverRecords = [{ gameId: '111', stars: 4.25, updatedAt: 500, deviceId: 'srv' }];
+  const rig = createRig({
+    fetch: async function () { return { status: 200, body: { ratings: serverRecords } }; },
+  });
+  await rig.seed({ 'bgd_qs_stars_acct_111': 3.5, 'bgd_qs_stars_acct_222': 2.75 });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+
+  const first = await rig.engine.migrateIfNeeded('acct');
+  assert.equal(first.ok, true);
+  // Server wins for game 111 even though local V1 had a value.
+  assert.equal(await rig.store.getStars('acct', '111'), 4.25);
+  assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, 500);
+  // Local-only game 222 is kept with updatedAt = 0 and enqueued.
+  assert.equal(await rig.store.getStars('acct', '222'), 2.75);
+  assert.equal((await rig.store.getMeta('acct', '222')).updatedAt, 0);
+  const queue = await rig.store.getQueue('acct');
+  assert.deepEqual(queue['222'], { stars: 2.75, updatedAt: 0, deviceId: 'd1' });
+  assert.equal(queue['111'], undefined);
+  assert.equal(await rig.store.isMigrated('acct'), true);
+
+  const callsBefore = rig.fetchFn.calls.length;
+  const second = await rig.engine.migrateIfNeeded('acct');
+  assert.deepEqual(second, { skipped: 'migrated' });
+  assert.equal(rig.fetchFn.calls.length, callsBefore);
+});
+
+test('429 honors Retry-After for the retry delay', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') {
+        return { status: 429, headers: { 'Retry-After': '3' }, body: { error: 'rate_limited' } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { newValue: 4 } });
+  await rig.engine.drain();
+  const pending = rig.timers.pending();
+  assert.ok(pending.some(function (t) { return t.ms === 3000; }), JSON.stringify(pending));
+  assert.equal((await rig.store.getSettings()).lastError, 'rate_limited');
+  assert.equal((await rig.store.getQueue('acct'))['111'].stars, 4);
+});
