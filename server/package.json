@@ -1,0 +1,19 @@
+{
+  "name": "qs-sync-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Backloggd Quarter Stars V2 companion sync server (Cloudflare Worker + D1).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "npm run test:unit && npm run test:routes",
+    "test:unit": "node --test \"test/unit/*.test.js\"",
+    "test:routes": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1"
+  }
+}
