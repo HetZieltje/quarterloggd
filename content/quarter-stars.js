@@ -2747,7 +2747,6 @@
         const c = cm ? parseInt(cm[1], 10) : 0;
         if (n >= 1 && n <= 10) qc[2 * n] += c;
       });
-      const max = Math.max(1, ...qc.slice(1)); // native scale (before quarter moves)
       exact.forEach(v => {
         const sq = 2 * Math.floor(v * 2); // where the server counted it
         const tq = Math.round(v * 4); // nearest quarter
@@ -2755,6 +2754,13 @@
           qc[sq]--; qc[tq]++;
         }
       });
+      // v1.13.37: scale by the largest DISPLAYED quarter count, i.e. after the
+      // moves above. The peak quarter bar then fills the widget exactly like
+      // the native single-bar histogram; scaling by the pre-split column max
+      // (v1.13.36 and earlier) left the split peak at a fraction of the height
+      // and a band of dead space above the bars. No bar can overflow: max is
+      // taken over the same qc the bars below read.
+      const max = Math.max(1, ...qc.slice(1));
       own.forEach(col => {
         const a = col.querySelector('a[href]');
         const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
