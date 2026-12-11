@@ -635,6 +635,16 @@
         lastError: settings.lastError,
         lastPullAt: lastPullAt,
         queued: queued,
+        // v2-e2e finding (stub): the device list renders from this array;
+        // without it the options page always showed "No devices bound."
+        devices: devices.map(function (d) {
+          return {
+            deviceId: d.deviceId,
+            name: d.username,
+            createdAt: d.boundAt,
+            current: Boolean(device && d.deviceId === device.deviceId),
+          };
+        }),
         device: device ? {
           account: device.account,
           username: device.username,

@@ -208,7 +208,10 @@
       extensionVersion: extensionVersion,
       ratings: ratings,
     };
-    return { ok: true, data: data, json: JSON.stringify(data, null, 2) };
+    // v2-e2e finding (stub): the options page reads response.text / response.ratings
+    // (see options.js), not {data,json} - expose both shapes.
+    const json = JSON.stringify(data, null, 2);
+    return { ok: true, data: data, json: json, text: json, ratings: ratings };
   }
 
   function validImportStars(value) {

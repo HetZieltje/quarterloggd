@@ -88,6 +88,22 @@ test('challenge -> verify binds the device record', async function () {
   );
 });
 
+test('qs2_getStatus reports the devices array with the active device marked current', async function () {
+  const rig = createRig();
+  await rig.bind('acct', { username: 'TestUser', deviceId: 'd1' });
+  await rig.store.setDevice('acct2', {
+    userId: 2, username: 'Other', deviceId: 'd2', serverUrl: 'http://localhost:8787', boundAt: rig.clock.now - 10,
+  });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_getStatus' });
+  assert.equal(res.ok, true);
+  assert.equal(res.status.devices.length, 2);
+  const active = res.status.devices.find(function (d) { return d.deviceId === 'd1'; });
+  assert.equal(active.current, true);
+  assert.equal(active.name, 'TestUser');
+  assert.equal(res.status.devices.find(function (d) { return d.deviceId === 'd2'; }).current, false);
+});
+
 test('qs2_export / qs2_import roundtrip honors updatedAt (LWW)', async function () {
   const rig = createRig();
   await rig.bind('acct', { username: 'TestUser', deviceId: 'd1' });
@@ -101,6 +117,10 @@ test('qs2_export / qs2_import roundtrip honors updatedAt (LWW)', async function 
   assert.equal(exported.data.version, 1);
   assert.equal(exported.data.exportedBy, 'TestUser');
   assert.deepEqual(exported.data.ratings, [{ gameId: '111', stars: 4.25, updatedAt: 500 }]);
+  // options.js reads response.text / response.ratings (v2-e2e finding)
+  assert.equal(typeof exported.text, 'string');
+  assert.deepEqual(JSON.parse(exported.text), exported.data);
+  assert.deepEqual(exported.ratings, exported.data.ratings);
 
   const importDoc = {
     format: 'bgd-qs-ratings',
