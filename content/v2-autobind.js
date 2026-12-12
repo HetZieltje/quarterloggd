@@ -96,34 +96,67 @@
     }
   }
 
-  // FormData from the parsed form replays every field (hidden csrf/_method
-  // inputs, selects, checkbox+hidden pairs, the untouched avatar input), so
-  // the site updates nothing except the bio.
-  function submitForm(form, field, bio) {
+  // The real save path: the settings form never submits natively (all buttons
+  // are type="button") and direct POSTs to /settings or /settings/profile
+  // answer 404. The page's own JS PATCHes /users/<id>/profile/ - the id rides
+  // on the save button as a user_id attribute - with the form's fields and
+  // the CSRF token as a header. Verified against the live site.
+  function patchEndpoint(doc) {
+    var btn = doc.querySelector('button[user_id]');
+    if (!btn) return null;
+    var id = (btn.getAttribute('user_id') || '').trim();
+    if (!/^[0-9]{1,12}$/.test(id)) return null;
+    return '/users/' + id + '/profile/';
+  }
+
+  function submitForm(doc, form, field, bio) {
     field.value = bio;
-    var method = (form.getAttribute('method') || 'post').toUpperCase();
     var enctype = (form.getAttribute('enctype') || '').toLowerCase();
-    var body;
-    if (enctype === 'application/x-www-form-urlencoded') {
-      // Honor an urlencoded form: text fields only (a form with a file input
-      // is multipart, which is the real site's case).
-      body = new URLSearchParams();
-      new FormData(form).forEach(function (value, key) {
-        if (typeof value === 'string') body.append(key, value);
+    var urlencoded = enctype === 'application/x-www-form-urlencoded';
+    var makeBody = function () {
+      if (urlencoded) {
+        var params = new URLSearchParams();
+        new FormData(form).forEach(function (value, key) {
+          if (typeof value === 'string') params.append(key, value);
+        });
+        return params;
+      }
+      return new FormData(form);
+    };
+    var patchPath = patchEndpoint(doc);
+    var csrf = csrfToken(doc, form);
+    var attempt = patchPath && csrf
+      ? fetch(patchPath, {
+          method: 'PATCH',
+          body: makeBody(),
+          credentials: 'include',
+          redirect: 'follow',
+          headers: {
+            'Accept': '*/*',
+            'X-CSRF-Token': csrf,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        }).then(function (res) {
+          // A rejected PATCH (404 on other markup generations) falls through
+          // to the classic form replay below.
+          if (res.ok) return { ok: true, status: res.status };
+          return null;
+        }, function () { return null; })
+      : Promise.resolve(null);
+    return attempt.then(function (patched) {
+      if (patched) return patched;
+      var method = (form.getAttribute('method') || 'post').toUpperCase();
+      return fetch(formAction(form), {
+        method: method,
+        body: makeBody(),
+        credentials: 'include',
+        redirect: 'follow',
+        headers: { 'Accept': 'text/html' },
+      }).then(function (res) {
+        // Rails answers a successful update with a redirect back to /settings.
+        // Accept a plain 200 too, but never a 4xx/5xx.
+        return { ok: res.ok && (res.redirected || res.status === 200), status: res.status };
       });
-    } else {
-      body = new FormData(form);
-    }
-    return fetch(formAction(form), {
-      method: method,
-      body: body,
-      credentials: 'include',
-      redirect: 'follow',
-      headers: { 'Accept': 'text/html' },
-    }).then(function (res) {
-      // Rails answers a successful update with a redirect back to /settings.
-      // Accept a plain 200 too, but never a 4xx/5xx.
-      return { ok: res.ok && (res.redirected || res.status === 200), status: res.status };
     });
   }
 
@@ -199,8 +232,8 @@
         }
         var marker = original.replace(/\s+$/, '') + '\n' + token;
         if (marker.length > BIO_MAX) return { ok: false, reason: 'bio_too_long' };
-        return submitForm(found.form, found.field, marker).then(function (posted) {
-          if (!posted.ok) return { ok: false, reason: 'post_failed' };
+        return submitForm(doc, found.form, found.field, marker).then(function (posted) {
+          if (!posted.ok) return { ok: false, reason: 'post_failed; HTTP ' + (posted.status || 'unknown') };
           savedBio = original;
           savedToken = token;
           if (!username) return { ok: true };
@@ -243,8 +276,8 @@
           savedToken = null;
           return { ok: true, restored: true };
         }
-        return submitForm(found.form, found.field, next).then(function (posted) {
-          if (!posted.ok) return { ok: false, reason: 'post_failed' };
+        return submitForm(doc, found.form, found.field, next).then(function (posted) {
+          if (!posted.ok) return { ok: false, reason: 'post_failed; HTTP ' + (posted.status || 'unknown') };
           savedBio = null;
           savedToken = null;
           if (!username) return { ok: true, restored: true };

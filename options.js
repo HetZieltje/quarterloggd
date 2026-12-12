@@ -39,6 +39,7 @@
     storageMode: $('storage-mode'),
     showOthers: $('show-others'),
     shareRatings: $('share-ratings'),
+    shareRow: $('share-row'),
     settingsResult: $('settings-result'),
     statusUser: $('status-user'),
     statusPull: $('status-pull'),
@@ -159,10 +160,11 @@
 
   function syncControls() {
     var syncMode = els.storageMode.value === 'sync';
+    // Share only exists in sync mode: hide the whole row in local mode (the
+    // popup does the same). The stored preference is untouched and comes back
+    // when sync is selected again.
+    els.shareRow.classList.toggle('hidden', !syncMode);
     els.shareRatings.disabled = !syncMode;
-    // A disabled checkbox must read as locked OFF, not locked ON: in local
-    // mode share is unavailable, so render it unchecked. The stored
-    // preference is untouched and comes back when sync is selected again.
     els.shareRatings.checked = syncMode ? state.settings.shareEnabled : false;
     els.shareRatings.title = syncMode ? '' : 'Share is only available in sync mode.';
   }

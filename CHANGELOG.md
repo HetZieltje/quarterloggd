@@ -2,6 +2,15 @@
 
 ### Fixed
 
+- (2.1.3) The automatic connect now writes the bio through the site's real
+  save path - the settings form never submits natively; the page's JS PATCHes
+  `/users/<id>/profile/` (id from the save button's `user_id` attribute) with
+  an `X-CSRF-Token` header. Direct form POSTs to `/settings` answer 404,
+  which made every automatic attempt fail with `post_failed`. The classic
+  form replay remains as the fallback, and failure reasons carry the HTTP
+  status (e.g. `post_failed; HTTP 404`).
+- (2.1.3) The options page now hides the "Share my ratings" row entirely in
+  local mode (matching the popup) instead of showing a disabled checkbox.
 - (2.1.2) In local mode the options page's disabled "Share my ratings"
   checkbox now renders unchecked (locked off) instead of keeping its stored
   checkmark (which read as locked on); the stored preference is restored
