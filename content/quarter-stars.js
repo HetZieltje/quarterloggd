@@ -1886,6 +1886,38 @@
     } catch (_) { return null; }
   }
 
+  // v2.4.0 session-follow: report the page's sign-in state to the service
+  // worker after each scan. Evidence rules mirror selfUsername():
+  // body[data-authenticated="false"] is a positive signed-out signal, the nav
+  // identity resolves a signed-in name; anything else is UNKNOWN and is never
+  // reported - a missing marker is not evidence of signed-out. Only a changed
+  // (signedIn, username) pair is sent (reset on Turbo: a navigation may flip
+  // the page's auth state without a reload). Fire-and-forget with a catch:
+  // a sleeping worker wakes, a dying context must not throw.
+  let lastSessionReport = null; // last reported {signedIn, username} pair
+  function reportSession() {
+    let report = null;
+    if (document.body && document.body.dataset.authenticated === 'false') {
+      report = { signedIn: false, username: null };
+    } else {
+      const name = selfUsername();
+      if (name) report = { signedIn: true, username: name };
+    }
+    if (!report) return; // unknown - never guess
+    const prev = lastSessionReport;
+    if (prev && prev.signedIn === report.signedIn &&
+        (prev.username || null) === (report.username || null)) return;
+    lastSessionReport = report;
+    try {
+      const p = chrome.runtime.sendMessage({
+        type: 'bgd_qs2_session',
+        signedIn: report.signedIn,
+        username: report.username,
+      });
+      if (p && typeof p.catch === 'function') p.catch(() => {}); // fire-and-forget
+    } catch (_) { /* extension context gone (reload/update) */ }
+  }
+
   // Own-profile-surface gate (audit scope note, CONFIRMED live on /u/TestUser/
   // 2026-12-07: his profile renders 8 .star-ratings-static rows that resolve via
   // the single-card scope walk to game ids — had the logged-in user also rated
@@ -2954,6 +2986,9 @@
       document.querySelectorAll('[data-qs-native]').forEach(f => {
         if (f.style.display !== 'none') f.style.display = 'none';
       });
+      // v2.4.0: every scan (init, Turbo re-scan, observer re-runs) re-evaluates
+      // the browser session report; dedupe keeps unchanged pairs silent.
+      reportSession();
     });
   }
 
@@ -3086,6 +3121,7 @@
     // pending async work must not cross a navigation boundary — bump the epoch
     // so in-flight storage reads/renders from the old page are dropped.
     selfUsernameCache = undefined;
+    lastSessionReport = null; // v2.4.0: re-report the pair after a navigation
     accountScope = ''; // v1.8.2: a Turbo navigation may land on another account/context
     scopeAtLastScan = ''; // v1.11.1: re-detect the scope on the next scan
     interactionEpoch++;

@@ -1,12 +1,17 @@
 // V2 sync engine.
 //
 // States: disabled (local mode) -> unbound -> idle -> pulling -> merging ->
-// pushing -> idle | error(backoff).
+// pushing -> idle | error(backoff) | signed_out (v2.4.0 session-follow).
 //
 // The MV3 service worker is the single arbiter: this engine owns the queue, all
 // signing and all server I/O. It is driven by chrome.storage.onChanged events
 // (V1 stars keys), a 2 s debounce, a dirty-flag re-drain loop after pushes, and
 // a chrome.alarms periodic pull. All HTTP goes through fetchJson().
+//
+// v2.4.0 session-follow: when a browser session was reported (content script
+// -> bgd_qs2_session), it decides which device binding drives sync - only the
+// signed-in username's device pushes or pulls; signed out stops push/pull
+// entirely. With NO session ever reported the legacy rules apply unchanged.
 //
 // Plain script (no bundler): QS2Sync in the service worker, CommonJS under Node.
 (function (root, factory) {
@@ -103,6 +108,31 @@
     if (!b || !Number.isFinite(b.updatedAt)) return true;
     if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt;
     return String(a.deviceId || '') > String(b.deviceId || '');
+  }
+
+  // v2.4.0 session-follow helpers. The session username is the page's display
+  // name; a device binding is stored under the URI-encoded account scope with
+  // the plain username on the record. Match on the record's username first,
+  // then the encoded scope. The SW normalizes reported usernames to
+  // /^[A-Za-z0-9_-]{1,32}$/, which encodeURIComponent never throws on.
+  function isSessionDevice(dev, username) {
+    if (!dev || !username) return false;
+    if (dev.username === username) return true;
+    // A stored session can be foreign-written; encodeURIComponent throws on a
+    // lone surrogate. Treat that as "no match" (the engine then stays unbound)
+    // instead of failing the whole drain/pull.
+    try { return dev.account === encodeURIComponent(username); } catch (_) { return false; }
+  }
+
+  // State after a mode (re)arm. No session ever reported -> legacy rule: the
+  // bindings decide (idle when any exist). Signed out -> signed_out whatever
+  // is bound. Signed in -> idle only while THIS username has a binding, else
+  // unbound (the binding that drives sync does not follow another account).
+  function syncStateFor(devices, session) {
+    if (!session) return devices.length ? 'idle' : 'unbound';
+    if (!session.signedIn) return 'signed_out';
+    return devices.some(function (d) { return isSessionDevice(d, session.username); })
+      ? 'idle' : 'unbound';
   }
 
   function createEngine(options) {
@@ -293,16 +323,26 @@
       if (settings.storageMode !== 'sync') { disableSync(); return; }
       ensureAlarm();
       const devices = await store.listDevices();
-      setState(devices.length ? 'idle' : 'unbound');
+      setState(syncStateFor(devices, await store.getSession()));
     }
 
     async function enableSync() {
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') { disableSync(); return; }
       ensureAlarm();
+      const session = await store.getSession();
+      if (session && !session.signedIn) { setState('signed_out'); return; }
       const devices = await store.listDevices();
+      // The session decides which binding drives sync: its device when
+      // reported (unbound -> nothing to migrate or pull), the active account
+      // otherwise (legacy rule, unchanged).
+      let target = null;
+      if (session && session.signedIn) {
+        target = devices.find(function (d) { return isSessionDevice(d, session.username); }) || null;
+        if (!target) { setState('unbound'); return; }
+      }
       if (!devices.length) { setState('unbound'); return; }
-      const active = await store.getActiveAccount();
+      const active = target ? target.account : await store.getActiveAccount();
       let migratedNow = false;
       if (active) {
         const migration = await migrateIfNeeded(active);
@@ -319,7 +359,9 @@
       if (settings.storageMode !== 'sync') { setState('disabled'); return; }
       ensureAlarm();
       const devices = await store.listDevices();
-      setState(devices.length ? 'idle' : 'unbound');
+      const session = await store.getSession();
+      setState(syncStateFor(devices, session));
+      if (session && !session.signedIn) return; // signed out: nothing to arm
       if (devices.length) {
         await pull().catch(function () {});
         scheduleDrain(0);
@@ -508,7 +550,15 @@
       if (pulling) return { skipped: 'busy' };
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') return { skipped: 'local' };
-      const devices = await store.listDevices();
+      // Session gate (v2.4.0): signed out stops pulls entirely; signed in
+      // pulls only the session account's device; no session ever reported
+      // keeps the legacy all-devices pull.
+      const session = await store.getSession();
+      if (session && !session.signedIn) { setState('signed_out'); return { skipped: 'signed_out' }; }
+      let devices = await store.listDevices();
+      if (session && session.signedIn) {
+        devices = devices.filter(function (d) { return isSessionDevice(d, session.username); });
+      }
       if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
       pulling = true;
       const epoch = syncEpoch;
@@ -661,7 +711,16 @@
       try {
         const settings = await store.getSettings();
         if (settings.storageMode !== 'sync') return { skipped: 'local' };
-        const devices = await store.listDevices();
+        // Session gate (v2.4.0): signed out stops the drain; signed in pushes
+        // only the session account's device (others idle); no session ever
+        // reported keeps the legacy all-devices drain.
+        const session = await store.getSession();
+        if (session && !session.signedIn) { setState('signed_out'); return { skipped: 'signed_out' }; }
+        let devices = await store.listDevices();
+        if (session && session.signedIn) {
+          devices = devices.filter(function (d) { return isSessionDevice(d, session.username); });
+          if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
+        }
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let nextRetryAt = 0;
         const revokedAccounts = new Set();
@@ -672,6 +731,18 @@
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           if ((await store.getSettings()).storageMode !== 'sync') {
             return { ok: false, skipped: 'local' };
+          }
+          // Same re-check for the session: a sign-out (or an account switch
+          // whose new account has no binding) must stop the next POST too.
+          const sessionNow = await store.getSession();
+          if (sessionNow && !sessionNow.signedIn) {
+            setState('signed_out');
+            return { ok: false, skipped: 'signed_out' };
+          }
+          if (sessionNow && sessionNow.signedIn &&
+              !devices.some(function (d) { return isSessionDevice(d, sessionNow.username); })) {
+            setState('unbound');
+            return { ok: false, skipped: 'unbound' };
           }
           let pushedAny = false;
           for (const dev of devices) {
@@ -778,6 +849,11 @@
           // not overwrite that with idle. The drain itself succeeded in the
           // degraded sense: nothing more can be pushed for those accounts.
           await refreshMode();
+        } else if (await store.getSession()) {
+          // Mirror the session at completion: the in-loop checks only run
+          // between iterations, so a flip during the FINAL push (sign-out or
+          // account switch) must not be overwritten with a stale idle.
+          setState(syncStateFor(await store.listDevices(), await store.getSession()));
         } else {
           setState('idle');
         }
@@ -831,10 +907,36 @@
         return;
       }
       if (alarm.name !== PULL_ALARM) return;
-      const devices = await store.listDevices();
-      if (devices.length) await reconcileShare(devices[0]);
+      // Reconciliation is a signed request like any other: only the binding
+      // that drives sync may spend it. No session ever reported keeps the
+      // legacy devices[0] target.
+      const session = await store.getSession();
+      if (!session || session.signedIn) {
+        const devices = await store.listDevices();
+        let target = devices[0] || null;
+        if (session && session.signedIn) {
+          target = devices.find(function (d) { return isSessionDevice(d, session.username); }) || null;
+        }
+        if (target) await reconcileShare(target);
+      }
       await pull();
       await drain();
+    }
+
+    // A session report re-arms the engine: the session decides which binding
+    // drives sync, so every flip must re-evaluate the mode and re-kick the
+    // loop. `activated` (the (signedIn, username) pair actually changed) is
+    // the only trigger for an immediate pull - an unchanged re-report (e.g.
+    // the Turbo-navigation refresh) just re-checks state and drains.
+    async function onSessionChanged(activated) {
+      const settings = await store.getSettings();
+      if (settings.storageMode !== 'sync') return; // disabled: nothing to arm
+      await refreshMode();
+      scheduleDrain(0);
+      const session = await store.getSession();
+      if (activated && session && session.signedIn) {
+        await pull().catch(function () {});
+      }
     }
 
     /* ---------------- status ---------------- */
@@ -842,9 +944,31 @@
     async function status() {
       const settings = await store.getSettings();
       const devices = await store.listDevices();
+      // v2.4.0 session-follow: the reported browser session plus the account
+      // whose binding currently drives sync (display username). No session
+      // ever reported -> legacy rule: the sole device's account, else null.
+      // Signed out -> null. Signed in -> the session's account only while
+      // that username still has a device binding.
+      const session = await store.getSession();
+      let activeAccount = null;
+      if (session) {
+        if (session.signedIn && session.username) {
+          const match = devices.find(function (d) { return isSessionDevice(d, session.username); });
+          if (match) activeAccount = match.username || match.account;
+        }
+      } else if (devices.length === 1) {
+        activeAccount = devices[0].username || devices[0].account;
+      }
       const active = await store.getActiveAccount();
+      // The session account drives sync when reported, so the device-derived
+      // fields (current marker, last pull time) describe THAT binding - the
+      // stored active account may still point at another remembered account.
+      // With no session the legacy selection is unchanged.
       let device = null;
-      if (active) device = devices.find(function (d) { return d.account === active; }) || null;
+      if (activeAccount) {
+        device = devices.find(function (d) { return (d.username || d.account) === activeAccount; }) || null;
+      }
+      if (!device && active) device = devices.find(function (d) { return d.account === active; }) || null;
       if (!device && devices.length) device = devices[0];
       let queued = 0;
       for (const d of devices) queued += await store.queueSize(d.account);
@@ -856,6 +980,8 @@
       return {
         state: state,
         mode: settings.storageMode,
+        session: session,
+        activeAccount: activeAccount,
         lastError: settings.lastError,
         lastPullAt: lastPullAt,
         queued: queued,
@@ -867,6 +993,9 @@
         devices: devices.map(function (d) {
           return {
             deviceId: d.deviceId,
+            // The account scope: the popup's Remembered list and the options
+            // device labels (and per-device revoke) need it, not just a name.
+            account: d.account,
             name: d.username,
             createdAt: d.boundAt,
             current: Boolean(device && d.deviceId === device.deviceId),
@@ -895,6 +1024,7 @@
       refreshMode: refreshMode,
       handleStorageChanged: handleStorageChanged,
       handleAlarm: handleAlarm,
+      onSessionChanged: onSessionChanged,
       pull: pull,
       drain: drain,
       migrateIfNeeded: migrateIfNeeded,
@@ -922,6 +1052,8 @@
     fetchJson: fetchJson,
     validStars: validStars,
     isNewer: isNewer,
+    isSessionDevice: isSessionDevice,
+    syncStateFor: syncStateFor,
     parseRetryAfter: parseRetryAfter,
     createEngine: createEngine,
   };

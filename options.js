@@ -11,7 +11,7 @@
  * qs2_startChallenge      { username }       { token, expiresAt }
  * qs2_verify              { token, carrier?} { username }  (carrier 'list_title' = Read A; default bio)
  * qs2_disconnect          -                  -
- * qs2_revokeDevice        { deviceId }       -
+ * qs2_revokeDevice        { deviceId, account? } -
  * qs2_export              -                  { ratings }
  * qs2_import              { text }           { imported?, skipped? }
  * qs2_getProfileRatings   { username }       { ratings }
@@ -23,8 +23,10 @@
  * Expected payload shapes:
  *   settings: { storageMode: 'local'|'sync', showOthers, shareEnabled }
  *   status:   { boundUser, lastPullAt, lastError, queueDepth, devices: [
- *               { deviceId, name?, createdAt?, lastSeenAt?, current? } ],
- *               pending: { token, username, expiresAt } | null }
+ *               { deviceId, account?, name?, createdAt?, lastSeenAt?, current? } ],
+ *               pending: { token, username, expiresAt } | null,
+ *               session: { username, signedIn, at } | null,   (2.4.0)
+ *               activeAccount: string | null }                (2.4.0)
  *
  * All extension communication goes through the service worker; this page
  * never talks to the API and never reads chrome.storage directly. The
@@ -143,6 +145,25 @@
     return null;
   }
 
+  // Session-aware identity for the Bound user tile (2.4.0). The browser's
+  // Backloggd session (status.session) decides what the tile says now:
+  // signed out pauses sync even with remembered bindings, and a signed-in
+  // user without a binding for that account is not connected yet. Unknown
+  // session (never reported, or an older service worker) and a missing
+  // activeAccount (hybrid build) keep the previous rendering - never guess;
+  // nor for a signed-in session that reports no username.
+  function sessionIdentity(status) {
+    var session = status && status.session;
+    if (!session || typeof session !== 'object' ||
+        typeof session.signedIn !== 'boolean') return null;
+    if (session.signedIn === false) return 'Signed out (sync paused)';
+    var username = typeof session.username === 'string' ? session.username : '';
+    if (!username) return null;
+    if (status.activeAccount === undefined) return null;
+    if (status.activeAccount === username) return username;
+    return username + ' (not connected)';
+  }
+
   function shortId(deviceId) {
     if (!deviceId) return 'unknown id';
     var text = String(deviceId);
@@ -233,11 +254,19 @@
     status = status || {};
     setKeyStorageWarning(status.keyStorage);
     var user = boundUsername();
+    var identity = sessionIdentity(status);
+    var session = status.session;
+    var hasActiveAccount = typeof status.activeAccount === 'string' && status.activeAccount !== '';
     // The connect block (heading, explainer, username row) only makes sense
     // when this browser is not bound yet; once it is, disconnecting is the
-    // way back to it.
-    els.connectBox.classList.toggle('hidden', Boolean(user));
-    els.statusUser.textContent = user || 'Not connected';
+    // way back to it. 2.4.0: with a reported session, a signed-in account
+    // without a binding can connect even while another account stays
+    // remembered (the tile says "<user> (not connected)"), so the block stays
+    // visible for it. Unknown session keeps the previous rule.
+    var connectHidden = Boolean(user) &&
+      !(identity !== null && session.signedIn === true && !hasActiveAccount);
+    els.connectBox.classList.toggle('hidden', connectHidden);
+    els.statusUser.textContent = identity !== null ? identity : (user || 'Not connected');
     els.statusPull.textContent = formatTime(status.lastPullAt);
     var lastError = status.lastError ? String(status.lastError) : 'None';
     els.statusError.textContent = lastError;
@@ -248,7 +277,15 @@
     }
     if (depth === undefined && typeof status.pending === 'number') depth = status.pending;
     els.statusQueue.textContent = typeof depth === 'number' ? String(depth) : '0';
-    els.disconnect.classList.toggle('hidden', !user);
+    // Disconnect removes the binding that drives sync for the current
+    // session, so it only applies while one is active (activeAccount set);
+    // signed out, the remembered bindings stay listed and Revoke in the
+    // device list is the way to drop them. Unknown session or missing
+    // activeAccount: the previous rule (any binding).
+    var showDisconnect = identity !== null
+      ? typeof status.activeAccount === 'string' && status.activeAccount !== ''
+      : Boolean(user);
+    els.disconnect.classList.toggle('hidden', !showDisconnect);
   }
 
   function renderDevices(devices) {
@@ -277,7 +314,12 @@
 
       var meta = document.createElement('span');
       meta.className = 'device-meta';
+      // Each binding is labeled with its account scope so several remembered
+      // accounts stay distinguishable. Records without a scope (older
+      // service worker) just omit the label.
+      var scope = device && typeof device.account === 'string' ? device.account : '';
       meta.textContent = [
+        scope ? 'account ' + scope : '',
         shortId(device.deviceId),
         device.lastSeenAt ? 'last seen ' + formatTime(device.lastSeenAt) : ''
       ].filter(Boolean).join(' - ');
@@ -435,7 +477,7 @@
   function revokeDevice(device) {
     var label = device.name || shortId(device.deviceId);
     if (!window.confirm('Revoke "' + label + '"? That device will have to reconnect.')) return;
-    send({ type: 'qs2_revokeDevice', deviceId: device.deviceId }).then(function (response) {
+    send({ type: 'qs2_revokeDevice', deviceId: device.deviceId, account: device.account }).then(function (response) {
       if (!response.ok) {
         showResult(els.connectResult, false,
           friendly(response.error) || response.error || 'Could not revoke the device.');

@@ -1,5 +1,22 @@
 ## v2 - unreleased
 
+### Added
+
+- (2.4.0) The extension follows your Backloggd login. The signed-in account
+  (read from the page) now drives which remembered device binding is active:
+  switch Backloggd accounts and the extension switches with you, activating
+  that account's binding automatically; sign out of Backloggd and sync pauses
+  with a "Signed out" state until you sign back in. Bindings for other
+  accounts are remembered, listed with their account in Authorized devices,
+  and never push while another account's session is active. When the browser
+  session has never been seen (fresh install, tests), behavior is unchanged.
+  The popup shows the session state ("Syncing as ...", "Signed in as ... -
+  connect to sync", "Signed out of Backloggd - sync paused" with the
+  remembered accounts); the options page marks the session account in the
+  status tile, labels each device with its account scope, targets Disconnect
+  and Revoke at the right binding, and keeps the connect block available when
+  the signed-in account has no binding yet.
+
 ### Fixed
 
 - (2.3.3) The options page no longer shows the "Connect this browser" block

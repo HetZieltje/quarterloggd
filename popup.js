@@ -50,6 +50,8 @@
     msg: $('pp-msg'),
     main: $('pp-main'),
     status: $('pp-status'),
+    session: $('pp-session'),
+    sessionRemembered: $('pp-session-remembered'),
     cleanup: $('pp-cleanup'),
     cleanupText: $('pp-cleanup-text'),
     cleanupLink: $('pp-cleanup-link'),
@@ -182,6 +184,59 @@
 
   function isDiscarded(token) {
     return !!(token && state.discarded[token]);
+  }
+
+  /* ----------------------------------------------------------------- session */
+
+  // Session status line (2.4.0): mirrors the browser's Backloggd session
+  // against the account whose device binding currently drives sync
+  // (status.session + status.activeAccount from qs2_getStatus). Unknown
+  // session (never reported, or an older service worker) renders nothing:
+  // the plain status line above stays exactly what it was before this
+  // feature. A missing activeAccount (hybrid build) is unknown too - and a
+  // signed-in session without a reported username is never guessed at.
+  function sessionLine(status) {
+    if (!status || typeof status !== 'object') return null;
+    var session = status.session;
+    if (!session || typeof session !== 'object' ||
+        typeof session.signedIn !== 'boolean') return null;
+    var username = typeof session.username === 'string' ? session.username : '';
+    if (session.signedIn === false) return 'Signed out of Backloggd - sync paused';
+    if (!username) return null;
+    if (status.activeAccount === undefined) return null;
+    if (status.activeAccount === username) return 'Syncing as ' + username;
+    return 'Signed in as ' + username + ' - connect to sync';
+  }
+
+  // Accounts with a device binding remembered on this browser (bindings
+  // survive sign-out). Only records carrying their account scope count;
+  // duplicates collapse. The display username is shown when the record has
+  // one (the scope is URI-encoded), else the scope. Empty list -> no line.
+  function rememberedAccounts(status) {
+    var devices = status && Array.isArray(status.devices) ? status.devices : [];
+    var seen = {};
+    var out = [];
+    devices.forEach(function (device) {
+      var account = device && typeof device.account === 'string' ? device.account : '';
+      if (!account || seen[account]) return;
+      seen[account] = true;
+      out.push(typeof device.name === 'string' && device.name ? device.name : account);
+    });
+    return out;
+  }
+
+  // Both lines live inside #pp-main, so the wizard (which hides main) hides
+  // them with it; a later render() refreshes them before main shows again.
+  function renderSessionLine() {
+    var line = sessionLine(state.status);
+    els.session.textContent = line || '';
+    els.session.classList.toggle('hidden', !line);
+    var signedOut = !!(line && state.status && state.status.session &&
+      state.status.session.signedIn === false);
+    var remembered = signedOut ? rememberedAccounts(state.status) : [];
+    els.sessionRemembered.textContent =
+      remembered.length ? 'Remembered: ' + remembered.join(', ') : '';
+    els.sessionRemembered.classList.toggle('hidden', !remembered.length);
   }
 
   /* ------------------------------------------------------------------ render */
@@ -454,6 +509,7 @@
       // Cloud clicked while unbound: the wizard drives.
       showWizard();
     }
+    renderSessionLine();
   }
 
   function loadAll() {

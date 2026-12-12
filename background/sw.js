@@ -12,6 +12,12 @@
 // Every response is {ok, error?}; an unknown type is
 // {ok:false, error:'unknown_type'}.
 //
+// Content-script-only message (v2.4.0 session-follow):
+//   bgd_qs2_session {signedIn, username} - the Backloggd page's sign-in state
+// after a scan. Only senders with sender.tab are accepted; the username is
+// normalized to /^[A-Za-z0-9_-]{1,32}$/ (anything else -> null). Stored via
+// store.setSession and re-arms the sync engine. Response {ok:true}.
+//
 // Plain script (no bundler): the factory below is exported to Node for unit
 // tests; the bootstrap at the bottom only runs inside the real service worker.
 (function (root, factory) {
@@ -335,7 +341,22 @@
   }
 
   async function disconnect() {
-    const account = await store.getActiveAccount();
+    const active = await store.getActiveAccount();
+    let account = active;
+    // v2.4.0 session-follow: the options Disconnect button is gated on the
+    // account whose binding drives sync - the reported session's account - so
+    // clear THAT binding, not a stale active pointer to another remembered
+    // account. No session reported keeps the legacy active-account target.
+    const session = await store.getSession();
+    if (session && session.signedIn && session.username) {
+      const devices = await store.listDevices();
+      let encoded = null;
+      try { encoded = encodeURIComponent(session.username); } catch (_) { /* no match */ }
+      const match = devices.find(function (d) {
+        return d.username === session.username || (encoded !== null && d.account === encoded);
+      });
+      if (match) account = match.account;
+    }
     const device = account ? await store.getDevice(account) : null;
     if (device) {
       // Best effort: revoke this device server-side too, but a local
@@ -345,7 +366,7 @@
       } catch (_) { /* ignore: local disconnect proceeds */ }
     }
     if (account) await store.clearDevice(account);
-    await store.setActiveAccount(null);
+    if (active === account) await store.setActiveAccount(null);
     await store.clearPending();
     await engine.refreshMode();
     return { ok: true };
@@ -356,14 +377,20 @@
     if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId)) {
       return { ok: false, error: 'invalid_device_id' };
     }
-    const account = await store.getActiveAccount();
+    let account = await store.getActiveAccount();
+    // v2.4.0: the options list revokes a SPECIFIC remembered binding, so it
+    // sends that device's account scope. Sign with, and clear, that device
+    // instead of whichever account happens to be active. Unknown/absent scope
+    // falls back to the legacy active account.
+    const requested = msg && typeof msg.account === 'string' ? msg.account : '';
+    if (requested && await store.getDevice(requested)) account = requested;
     const device = account ? await store.getDevice(account) : null;
     if (!device) return { ok: false, error: 'not_bound' };
     const res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId));
     if (!res.ok) return { ok: false, error: apiError(res, 'revoke_failed') };
     if (deviceId === device.deviceId) {
       await store.clearDevice(account);
-      await store.setActiveAccount(null);
+      if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
       await engine.refreshMode();
     }
     return { ok: true };
@@ -576,13 +603,36 @@
     return { ok: true, injected: injected };
   }
 
-  async function handle(msg) {
+  // v2.4.0 session-follow: a content script's report of the Backloggd page's
+  // sign-in state. Only content scripts may report (sender.tab required), so
+  // a page, popup or options origin cannot forge the browser's session. The
+  // username is normalized to the site's username charset; a signed-out
+  // report (or anything not matching) stores null - never a guess. The pair
+  // change (not the message count) decides whether the re-arm also pulls:
+  // Turbo navigations re-report the unchanged pair and must stay cheap.
+  const SESSION_USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+  async function sessionReport(msg, sender) {
+    if (!sender || !sender.tab) return { ok: false, error: 'invalid_sender' };
+    const signedIn = !!(msg && msg.signedIn === true);
+    const raw = msg && typeof msg.username === 'string' ? msg.username : '';
+    const username = signedIn && SESSION_USERNAME_RE.test(raw) ? raw : null;
+    const prev = await store.getSession();
+    await store.setSession({ username: username, signedIn: signedIn, at: now() });
+    const changed = !prev || prev.signedIn !== signedIn ||
+      (prev.username || null) !== (username || null);
+    await engine.onSessionChanged(changed);
+    return { ok: true };
+  }
+
+  async function handle(msg, sender) {
     const type = msg && msg.type;
     try {
       switch (type) {
         case 'qs2_getSettings': return await getSettings();
         case 'qs2_setSettings': return await setSettings(msg);
         case 'qs2_getStatus': return await getStatus();
+        case 'bgd_qs2_session': return await sessionReport(msg, sender);
         case 'qs2_startChallenge': return await startChallenge(msg);
         case 'qs2_verify': return await verify(msg);
         case 'qs2_disconnect': return await disconnect();

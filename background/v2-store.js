@@ -20,6 +20,11 @@
   const SETTINGS_KEY = PREFIX + 'settings';
   const PENDING_KEY = PREFIX + 'pending_challenge';
   const ACTIVE_KEY = PREFIX + 'active_account';
+  // v2.4.0 session-follow: the Backloggd page's sign-in state as reported by
+  // the content script (a username + boolean read from the public DOM - never
+  // session material). Null until the first report: the engine then keeps
+  // legacy behavior.
+  const SESSION_KEY = PREFIX + 'session';
   const SHARE_PUSH_PENDING_KEY = PREFIX + 'share_push_pending';
   const DEFAULT_SERVER_URL = 'https://qs-sync.qs-sync.workers.dev';
   // Apply markers are short-lived: a storage event is delivered promptly after
@@ -255,6 +260,32 @@
       else await remove(ACTIVE_KEY);
     }
 
+    /* ---------------- browser session (content-script reports) ---------------- */
+
+    // getSession() returns null when no session was ever reported. A stored
+    // record that lost its shape (foreign writer, partial write) also reads
+    // as null so the engine falls back to legacy behavior instead of gating
+    // on garbage.
+    async function getSession() {
+      const items = await get(SESSION_KEY);
+      const value = items[SESSION_KEY];
+      if (!value || typeof value !== 'object' || typeof value.signedIn !== 'boolean') return null;
+      return {
+        username: typeof value.username === 'string' && value.username ? value.username : null,
+        signedIn: value.signedIn,
+        at: Number.isFinite(value.at) && value.at > 0 ? value.at : 0,
+      };
+    }
+    function setSession(session) {
+      const s = session || {};
+      const record = {
+        username: typeof s.username === 'string' && s.username ? s.username : null,
+        signedIn: s.signedIn === true,
+        at: Number.isFinite(s.at) && s.at > 0 ? s.at : now(),
+      };
+      return set({ [SESSION_KEY]: record });
+    }
+
     /* ---------------- pending challenge (no secrets) ---------------- */
 
     async function getPending() {
@@ -455,6 +486,8 @@
       listDevices: listDevices,
       getActiveAccount: getActiveAccount,
       setActiveAccount: setActiveAccount,
+      getSession: getSession,
+      setSession: setSession,
       getPending: getPending,
       setPending: setPending,
       clearPending: clearPending,
@@ -481,6 +514,7 @@
     SETTINGS_KEY: SETTINGS_KEY,
     PENDING_KEY: PENDING_KEY,
     ACTIVE_KEY: ACTIVE_KEY,
+    SESSION_KEY: SESSION_KEY,
     DEFAULT_SERVER_URL: DEFAULT_SERVER_URL,
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
     ECHO_TTL_MS: ECHO_TTL_MS,
