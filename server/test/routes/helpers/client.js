@@ -255,11 +255,54 @@ export async function bindDevice(opts) {
   };
 }
 
-// ---- Fake Backloggd admin API (from workerd over real HTTP) ----
+/**
+ * Seed a challenge row directly (no API challenge, no verify call) so a test
+ * can drive its own verify-shaped calls (Read A, the relayed Read B pair).
+ * Returns { token, deviceId, keyPair, publicJwk }.
+ */
+export async function seedChallenge(username, opts = {}) {
+  const deviceId = opts.deviceId || nextDeviceId();
+  const keyPair = opts.keyPair || (await generateKeyPair());
+  const publicJwk = await exportPublicJwk(keyPair.publicKey);
+  const token = opts.token || freshToken();
+  const now = Date.now();
+  await testEnv.DB.prepare(
+    `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+     VALUES (?, ?, ?, 'test', ?, ?, ?)`,
+  ).bind(
+    token,
+    username.toLowerCase(),
+    JSON.stringify(publicJwk),
+    now,
+    opts.expiresAt != null ? opts.expiresAt : now + 15 * 60 * 1000,
+    opts.usedAt != null ? opts.usedAt : null,
+  ).run();
+  return { token, deviceId, keyPair, publicJwk };
+}
 
+/** The verify-shaped signed body shared by /v1/verify and /v1/verify-pow/*. */
+export async function signVerifyBody(token, deviceId, keyPair) {
+  const signature = await signCanonical(
+    keyPair.privateKey,
+    buildVerifyCanonical(token, deviceId, WORKER_BASE),
+  );
+  return { token, deviceId, signature };
+}
+
+// ---- Fake Backloggd admin API (from workerd over real HTTP) ----
 export async function adminReset() {
   const res = await fetch(`${FAKE_ADMIN}/reset`, { method: 'POST' });
   if (res.status !== 200) throw new Error(`admin reset failed: ${res.status}`);
+}
+
+/** Register a list fixture (Read A/B surfaces) on the fake Backloggd. */
+export async function adminList(fixture) {
+  const res = await fetch(`${FAKE_ADMIN}/list`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(fixture),
+  });
+  if (res.status !== 200) throw new Error(`admin list failed: ${res.status}`);
 }
 
 export async function adminProfile(fixture) {

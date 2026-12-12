@@ -10,11 +10,14 @@ import {
   nextDeviceId,
   nextUsername,
   adminReset,
+  adminList,
   adminProfile,
   adminRequests,
   profileWithToken,
   freshToken,
   resetRateCounters,
+  seedChallenge,
+  signVerifyBody,
   fetchWorker,
   fetchWorkerStreamed,
 } from './helpers/client.js';
@@ -801,5 +804,120 @@ describe('POST /v1/verify', () => {
     const streamed = await fetchWorkerStreamed('POST', '/v1/verify', big);
     expect(streamed.status).toBe(413);
     expect((await streamed.json()).error).toBe('body_too_large');
+  });
+});
+// Release 2.3.0 "two-reader verify": the list_title carrier (Read A). The
+// Anubis-free turbo list search proves ownership through a PUBLIC list titled
+// exactly the token; the href carries the owner's canonical display case.
+describe('POST /v1/verify carrier list_title (Read A)', () => {
+  /** Register the token list and drive a signed list_title verify. */
+  async function readA(username, listOpts, bodyExtra) {
+    const seeded = await seedChallenge(username);
+    if (listOpts) {
+      await adminList({ owner: username, title: seeded.token, ...listOpts });
+    }
+    const body = {
+      ...(await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair)),
+      carrier: 'list_title',
+      ...bodyExtra,
+    };
+    const res = await postJson('/v1/verify', body);
+    return { ...seeded, res, data: await res.clone().json() };
+  }
+
+  it('verifies through the turbo search and takes the canonical case from the href', async () => {
+    const username = nextUsername('reada');
+    const canonical = username.charAt(0).toUpperCase() + username.slice(1);
+    const { res, data, token, deviceId } = await readA(username, { ownerHref: canonical });
+
+    expect(res.status).toBe(200);
+    expect(data.username).toBe(canonical);
+    expect(data.userId).toBeGreaterThan(0);
+
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(token)
+      .first();
+    expect(challenge.used_at).toBeGreaterThan(0);
+    const device = await testEnv.DB
+      .prepare('SELECT user_id FROM devices WHERE device_id = ?')
+      .bind(deviceId)
+      .first();
+    expect(device.user_id).toBe(data.userId);
+
+    // Read A never touches the Anubis-walled /u/* pages: the turbo search is
+    // the only Backloggd request.
+    const requests = await adminRequests();
+    expect(requests.filter((r) => r.path.startsWith('/u/')).length).toBe(0);
+    expect(requests.filter((r) => r.path === '/search/results.turbo_stream').length).toBe(1);
+  });
+
+  it('404s token_not_found on an empty search without consuming the challenge (never auto-escalates)', async () => {
+    const username = nextUsername('readamiss');
+    // The list exists but is private: invisible to the turbo search, and the
+    // server must NOT escalate to the relayed read on its own.
+    const { res, data, token } = await readA(username, { hidden: true });
+
+    expect(res.status).toBe(404);
+    expect(data.error).toBe('token_not_found');
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at, pow_id FROM verify_challenges WHERE token = ?')
+      .bind(token)
+      .first();
+    expect(challenge.used_at).toBeNull();
+    expect(challenge.pow_id).toBeNull();
+    const requests = await adminRequests();
+    expect(requests.filter((r) => r.path.startsWith('/u/')).length).toBe(0);
+  });
+
+  it('409s username_changed when the matching card resolves under another owner', async () => {
+    const username = nextUsername('readamove');
+    const { res, data, token } = await readA(username, { ownerHref: 'SomeoneElse' });
+
+    expect(res.status).toBe(409);
+    expect(data.error).toBe('username_changed');
+    expect(data.canonicalUsername).toBe('SomeoneElse');
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(token)
+      .first();
+    expect(challenge.used_at).toBeNull();
+  });
+
+  it('verifies even when the list PAGE is Anubis-walled (the turbo surface is Anubis-free)', async () => {
+    const username = nextUsername('readawall');
+    const { res, data } = await readA(username, { anubis: { difficulty: 2 } });
+
+    expect(res.status).toBe(200);
+    expect(data.username.toLowerCase()).toBe(username);
+  });
+
+  it('rejects an unknown carrier with 400 before any fetch', async () => {
+    const username = nextUsername('readacarr');
+    const { res, data } = await readA(username, null, { carrier: 'carrier_pigeon' });
+
+    expect(res.status).toBe(400);
+    expect(data.error).toBe('invalid_carrier');
+    const requests = await adminRequests();
+    expect(requests.length).toBe(0);
+  });
+
+  it('charges the outbound-fetch budget before the turbo request', async () => {
+    const ip = 'unknown';
+    const hourStart = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+    await testEnv.DB.prepare(
+      `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
+       ON CONFLICT(bucket) DO UPDATE SET count = ?`,
+    )
+      .bind(`vff:${ip}:${hourStart}`, hourStart, VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR, VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR)
+      .run();
+
+    const username = nextUsername('readabudget');
+    const { res, data } = await readA(username, null);
+
+    expect(res.status).toBe(429);
+    expect(data.error).toBe('rate_limited');
+    const requests = await adminRequests();
+    expect(requests.filter((r) => r.path === '/search/results.turbo_stream').length).toBe(0);
   });
 });

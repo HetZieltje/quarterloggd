@@ -20,6 +20,10 @@
 
     <section id="pp-main" class="pp-main hidden">
       <p id="pp-status" class="pp-status"></p>
+      <p id="pp-cleanup" class="pp-cleanup hidden" role="status">
+        <span id="pp-cleanup-text"></span>
+        <a id="pp-cleanup-link" class="pp-link" href="https://backloggd.com/lists" target="_blank" rel="noreferrer"></a>
+      </p>
       <label class="pp-check" id="pp-share-row"><input type="checkbox" id="pp-share"> Share my ratings</label>
       <label class="pp-check"><input type="checkbox" id="pp-show-others"> Show others' ratings</label>
       <button id="pp-disconnect" type="button" class="pp-danger hidden">Disconnect this browser</button>
@@ -27,28 +31,39 @@
 
     <section id="pp-wizard" class="pp-wizard hidden">
       <div id="pp-step-user">
-        <p class="pp-hint">Connect your Backloggd account to sync. No password is ever asked: you prove ownership by placing a one-time token on your public profile.</p>
+        <p class="pp-hint">Connect your Backloggd account to sync. No password is ever asked: you prove ownership by placing a one-time token where the server can read it publicly.</p>
         <div class="pp-row">
-          <input id="pp-username" type="text" placeholder="Backloggd username" maxlength="32" spellcheck="false" autocomplete="off">
+          <input id="pp-username" type="text" placeholder="Backloggd username" maxlength="32" spellcheck="false" autocomplete="off" aria-label="Backloggd username">
           <button id="pp-start" type="button">Start</button>
         </div>
         <button id="pp-open-site" type="button" class="pp-link hidden">Open Backloggd to detect my account</button>
       </div>
-      <div id="pp-step-connect" class="hidden">
-        <p class="pp-hint"><span class="pp-spinner" aria-hidden="true"></span><span id="pp-connect-title">Connecting...</span></p>
-        <p id="pp-connect-status" class="pp-hint"></p>
-        <button id="pp-connect-manual" type="button" class="pp-link">Connect manually instead</button>
-      </div>
       <div id="pp-step-token" class="hidden">
         <p id="pp-auto-fail" class="pp-hint pp-warn hidden" role="status"></p>
-        <p class="pp-hint">1. Paste this token anywhere public on <a id="pp-profile-link" href="#" target="_blank" rel="noreferrer">your profile</a> (bio, a status, or a public review):</p>
+        <p class="pp-hint">Your one-time token:</p>
         <div class="pp-row">
-          <code id="pp-token" class="pp-token"></code>
-          <button id="pp-copy" type="button">Copy</button>
+          <code id="pp-token" class="pp-token" tabindex="0" aria-label="One-time connect token"></code>
+          <button id="pp-copy" type="button" aria-label="Copy token">Copy</button>
         </div>
-        <p class="pp-hint">2. Leave it visible until verification succeeds (you can delete it afterwards), then:</p>
-        <button id="pp-verify" type="button" class="pp-primary">Verify and connect</button>
+        <p class="pp-hint">1. On Backloggd, create a <strong>public</strong> list titled exactly
+          <code id="pp-instruct-token" class="pp-inline-token"></code>:</p>
+        <div class="pp-row">
+          <a id="pp-newlist-link" class="pp-link" href="https://backloggd.com/lists/new" target="_blank" rel="noreferrer">Open your lists on Backloggd</a>
+        </div>
+        <p id="pp-connect-live" class="pp-hint pp-live">
+          <span id="pp-live-spinner" class="pp-spinner" aria-hidden="true"></span>
+          <span id="pp-connect-status" role="status" aria-live="polite">Checking Backloggd...</span>
+        </p>
+        <button id="pp-retry" type="button" class="pp-primary hidden">Try again</button>
+        <p class="pp-hint">2. Leave the list visible until verification succeeds - the popup tells you when to delete it.</p>
         <p id="pp-expiry" class="pp-hint pp-exp"></p>
+        <details id="pp-bio-fallback" class="pp-fallback">
+          <summary>Prefer the old bio paste? (fallback)</summary>
+          <p class="pp-hint">Paste the token anywhere public on
+            <a id="pp-profile-link" class="pp-link" href="https://backloggd.com/settings" target="_blank" rel="noreferrer">your profile</a>
+            (bio, a status, or a public review) and keep it visible, then:</p>
+          <button id="pp-verify-bio" type="button" class="pp-secondary">Verify bio paste</button>
+        </details>
         <button id="pp-restart" type="button" class="pp-link">Use a different account</button>
       </div>
     </section>
@@ -58,6 +73,8 @@
       <span class="pp-note">Requests are signed by this device; no passwords or cookies leave the browser.</span>
     </footer>
   </main>
+  <script src="background/v2-connect.js" defer></script>
+  <script src="options/connect-flow.js" defer></script>
   <script src="popup.js" defer></script>
 </body>
 </html>

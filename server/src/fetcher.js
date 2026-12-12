@@ -11,6 +11,8 @@
 // https://backloggd.com) so the Phase A experiment can point the fetcher at
 // the fake profile server in tests, or at a VPS fallback endpoint later.
 
+import { ANUBIS_PAGE_RE } from './anubis.js';
+
 export const DEFAULT_BASE_URL = 'https://backloggd.com';
 
 // A normal desktop Chrome UA - the anti-bot ladder retries with this.
@@ -35,6 +37,10 @@ const DEFAULT_TIMEOUT_MS = 3_000;
 // able to amplify one verify into a fetch storm.
 export const MAX_FETCHES_PER_VERIFY = 3;
 
+// Read A (list_title carrier) hits the Anubis-free turbo search endpoint:
+// one request, retried once on a network-level failure. Never more.
+export const MAX_READ_A_FETCHES = 2;
+
 function envNumber(env, name, fallback) {
   const raw = env && env[name];
   if (raw == null || raw === '') return fallback;
@@ -51,18 +57,8 @@ export function userAgent(env) {
   return (env && env.QS_FETCH_UA) || DEFAULT_USER_AGENT;
 }
 
-// Backloggd fronts all /u/* pages with Anubis proof-of-work (a bare fetch
-// gets the challenge page, not the profile). A clearance cookie obtained by
-// a real browser (the extension solves the PoW and uploads it) short-
-// circuits the challenge. Set via `wrangler secret put ANUBIS_COOKIE`; the
-// value is the cookie header, e.g.
-// "techaro.lol-anubis-auth-<hash>=<jwt>".
-export function anubisCookie(env) {
-  return (env && env.ANUBIS_COOKIE) || '';
-}
-
-// Anubis answers with HTTP 200 and this script; a real profile never has it.
-const ANUBIS_PAGE_RE = /<script id="anubis_challenge"|id="anubis-main"/;
+// Anubis challenge pages are detected by anubis.js's ANUBIS_PAGE_RE (shared
+// with the relayed-read dance, so the two can never drift apart).
 
 export function surfaceTemplates(env) {
   const raw = env && env.QS_SURFACE_TEMPLATES;
@@ -183,14 +179,12 @@ export async function fetchProfileForToken(opts) {
   const retryBase = envNumber(env, 'QS_FETCH_RETRY_BASE_MS', DEFAULT_RETRY_BASE_MS);
   const timeoutMs = envNumber(env, 'QS_FETCH_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
   const ua = userAgent(env);
-  const clearanceCookie = anubisCookie(env);
   const headers = {
     'user-agent': ua,
     accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'accept-language': 'en-US,en;q=0.9',
   };
-  if (clearanceCookie) headers.cookie = clearanceCookie;
 
   let lastStatus = null;
   let networkAttempts = 0;
@@ -271,4 +265,134 @@ export async function fetchProfileForToken(opts) {
     return { found: false, networkError: true, lastStatus };
   }
   return { found: false, notFound: false, lastStatus };
+}
+
+/* ---------------- Read A: the Anubis-free turbo search surface ------------- */
+
+// Card links in the turbo search response. Owner and slug come straight from
+// the href, so the owner's canonical display case is taken from the site, not
+// from client input.
+const LIST_HREF_RE = /<a[^>]+href=["']\/u\/([A-Za-z0-9_-]+)\/list\/([A-Za-z0-9_-]+)\//g;
+
+const TURBO_LIST_PATH = '/search/results.turbo_stream';
+
+/**
+ * Read A: search Backloggd's list cards for the challenge token (the user
+ * proves ownership by creating a PUBLIC list titled exactly the token).
+ *
+ * The turbo endpoint is verified Anubis-free and needs no cookies, but the
+ * response is guarded anyway: an Anubis page here is retryable, never content.
+ *
+ * @param {object} opts
+ * @param {object} opts.env
+ * @param {string} opts.token       challenge token (searched lowercased)
+ * @param {Function} [opts.fetchImpl] injectable fetch (tests)
+ * @returns {Promise<{
+ *   networkError?: boolean,
+ *   anubis?: boolean,
+ *   matches: Array<{ owner: string, slug: string }>,
+ *   fetches: number,
+ * }>}
+ */
+export async function fetchTurboListMatches(opts) {
+  const { env, token } = opts;
+  const fetchImpl = opts.fetchImpl || fetch;
+  const base = baseUrl(env);
+  const query = String(token).toLowerCase();
+  const url =
+    base + TURBO_LIST_PATH + '?' + new URLSearchParams({ query, type: 'lists' }).toString();
+  const timeoutMs = envNumber(env, 'QS_FETCH_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
+  const headers = {
+    'user-agent': userAgent(env),
+    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'accept-language': 'en-US,en;q=0.9',
+  };
+
+  let lastNetwork = false;
+  let fetches = 0;
+  // One attempt, one network-level retry: bounded by MAX_READ_A_FETCHES.
+  for (let attempt = 0; attempt < MAX_READ_A_FETCHES; attempt++) {
+    if (attempt > 0) await sleep(DEFAULT_RETRY_BASE_MS);
+    fetches++;
+    let res;
+    let html = null;
+    try {
+      res = await fetchImpl(url, {
+        method: 'GET',
+        headers,
+        redirect: 'follow',
+        cache: 'no-store', // never persisted, never cached
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.status === 200) html = await res.text();
+    } catch {
+      lastNetwork = true;
+      continue;
+    }
+    if (res.status !== 200) {
+      lastNetwork = false;
+      return { matches: [], fetches, anubis: false };
+    }
+    if (ANUBIS_PAGE_RE.test(html)) {
+      // Never parsed as content (see fetchProfileForToken).
+      return { matches: [], fetches, anubis: true };
+    }
+    const matches = [];
+    for (const m of html.matchAll(LIST_HREF_RE)) {
+      matches.push({ owner: m[1], slug: m[2] });
+    }
+    return { matches, fetches, anubis: false };
+  }
+  return { matches: [], fetches, anubis: false, networkError: lastNetwork };
+}
+
+/* ---------------- list page extraction (relayed Read B) -------------------- */
+
+// The list page's title: h1 first, then the og:title meta.
+const LIST_TITLE_RES = [
+  /<h1[^>]*>([^<]+)<\/h1>/i,
+  /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+  /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
+];
+// Root profile links only (/u/<name>/): the byline's owner link. Deeper
+// surfaces (/u/<name>/games/...) are someone else's navigation, not authorship.
+const OWNER_LINK_RE = /<a[^>]+href=["']\/u\/([A-Za-z0-9_-]+)\/["']/g;
+
+/**
+ * Extract the owner and the title from a Backloggd list page (relayed Read B
+ * carrier). The list URL already pins the owner (/u/<key>/list/<slug>/ is
+ * served from the owner's own space only); the byline link corroborates it
+ * and supplies the canonical display case.
+ *
+ * Returns { owner, title } with owner/title null when absent - the live
+ * markup may need tuning, exactly like the profile extractors above, so the
+ * caller treats a missing owner as "cannot contradict the pinned URL".
+ */
+export function extractListInfo(html) {
+  if (typeof html !== 'string') return { owner: null, title: null };
+  let title = null;
+  for (const re of LIST_TITLE_RES) {
+    const m = html.match(re);
+    if (m && m[1].trim()) {
+      title = m[1].trim().replace(/\s*[-|]\s*Backloggd\s*$/i, '');
+      break;
+    }
+  }
+  // The owner byline repeats; the most frequent root /u/ link is the author.
+  const tally = new Map();
+  for (const m of html.matchAll(OWNER_LINK_RE)) {
+    const key = m[1].toLowerCase();
+    const entry = tally.get(key) || { count: 0, owner: m[1] };
+    entry.count++;
+    tally.set(key, entry);
+  }
+  let owner = null;
+  let best = 0;
+  for (const entry of tally.values()) {
+    if (entry.count > best) {
+      best = entry.count;
+      owner = entry.owner;
+    }
+  }
+  return { owner, title };
 }

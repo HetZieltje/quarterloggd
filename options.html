@@ -58,7 +58,7 @@
       <p id="key-storage-warning" class="disclosure hidden" role="status"></p>
 
       <h3>Connect this browser</h3>
-      <p class="hint">Proves you own the Backloggd account by pasting a one-time token on your public profile. No password or cookie is ever sent.</p>
+      <p class="hint">Proves you own the Backloggd account without any password. The toolbar popup is the primary flow: it gives you a one-time token and checks for it automatically while you create a public list titled with it. This page is the manual fallback: start a challenge, place the token, verify. No password or cookie is ever sent.</p>
       <div class="row">
         <input id="username-input" type="text" placeholder="Backloggd username" maxlength="32" autocomplete="username" spellcheck="false">
         <button id="start-challenge" type="button">Start challenge</button>
@@ -68,9 +68,9 @@
         <p class="challenge-line">Token: <code id="challenge-token-display"></code></p>
         <p id="challenge-expiry" class="hint"></p>
         <ol class="steps">
-          <li>Open your Backloggd profile and paste the token anywhere public: your bio, a status, or a public review.</li>
-          <li>Leave it there until verification succeeds; you can delete it afterwards.</li>
-          <li>Click Verify.</li>
+          <li>On Backloggd, create a <strong>public</strong> list titled exactly with the token (preferred), or paste the token anywhere public on your profile: your bio, a status, or a public review.</li>
+          <li>Leave it visible until verification succeeds; you can delete it afterwards.</li>
+          <li>Click Verify. The popup checks automatically and solves Backloggd's bot-wall for you when needed.</li>
         </ol>
         <div class="row">
           <input id="challenge-token" type="text" placeholder="Token" spellcheck="false" autocomplete="off">
@@ -110,6 +110,7 @@
   </main>
 
   <script src="options/export-core.js" defer></script>
+  <script src="options/connect-flow.js" defer></script>
   <script src="options.js" defer></script>
 </body>
 </html>

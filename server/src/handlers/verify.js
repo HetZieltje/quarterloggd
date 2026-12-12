@@ -1,16 +1,24 @@
 // POST /v1/verify.
 //
-//   { token, deviceId, signature } -> { userId, username }
+//   { token, deviceId, signature, carrier? } -> { userId, username }
 //
 // signature = base64(ECDSA-P256-SHA256(verifyCanonical)) where
 //   verifyCanonical = "QS-VERIFY" \n token \n deviceId \n serverOrigin
 // signed by the challenge's keypair.
 //
-// The server fetches the pinned username's public profile (username from the
-// challenge row, never from this request), searches for the token, consumes
-// the challenge atomically (UPDATE ... WHERE used_at IS NULL, zero rows ->
-// 409) and upserts user + device. The canonical display case of the username
-// is taken from the fetched profile, not from client input.
+// carrier selects where the token is read from (release 2.3.0, "two-reader
+// verify"):
+//   - 'bio' (default): the profile surfaces ladder (bio, status, reviews).
+//   - 'list_title': Read A - the Anubis-free turbo list search. The user
+//     proves ownership by creating a PUBLIC list titled exactly the token.
+//     An empty Read A is NOT escalated server-side: the extension drives the
+//     relayed Read B explicitly (/v1/verify-pow/begin + /complete).
+//
+// The server fetches only pages pinned to the challenge row's username (never
+// from this request), searches for the token, consumes the challenge
+// atomically (UPDATE ... WHERE used_at IS NULL, zero rows -> 409) and upserts
+// user + device. The canonical display case of the username is taken from the
+// fetched page, not from client input.
 //
 // Rename recovery (section 5.1): when the challenge name has no current
 // holder and the presenting device belongs to an existing unverified user
@@ -21,14 +29,16 @@
 //
 // A cheap per-IP counter runs in addition to the signature gate: verify is
 // unauthenticated until the challenge signature checks out, and even a valid
-// signature triggers a profile fetch.
+// signature triggers a Backloggd fetch. The verdict + consumption + binding
+// tail is shared with the relayed Read B (handlers/verify-pow.js) so the two
+// carriers can never drift apart.
 
 import { json, jsonError, clientIp, MAX_UNAUTH_BODY_BYTES } from '../http.js';
 import { readJsonBody } from '../auth.js';
 import { isValidToken } from '../token.js';
 import { isValidDeviceId } from '../validation.js';
 import { buildVerifyCanonical, verifySignature } from '../canonical.js';
-import { fetchProfileForToken } from '../fetcher.js';
+import { fetchProfileForToken, fetchTurboListMatches } from '../fetcher.js';
 import {
   checkAndIncrement,
   VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
@@ -43,11 +53,29 @@ export function serverOriginOf(request, env) {
 }
 
 /** Rename/unverified detection: null the username_key so pushes are blocked. */
-async function unverifyUsernameKey(db, usernameKey) {
+export async function unverifyUsernameKey(db, usernameKey) {
   await db
     .prepare('UPDATE users SET username_key = NULL WHERE username_key = ?')
     .bind(usernameKey)
     .run();
+}
+
+/** The verify carriers, mapped to how the token is read. */
+export const VERIFY_CARRIERS = ['bio', 'list_title'];
+
+/**
+ * Load the pending challenge row and enforce the single-use + TTL rules.
+ * Returns { ok: true, challenge } or { ok: false, code, status }.
+ */
+export async function loadFreshChallenge(db, token, now) {
+  const challenge = await db
+    .prepare('SELECT token, username_key, pubkey_jwk, created_at, expires_at, used_at FROM verify_challenges WHERE token = ?')
+    .bind(token)
+    .first();
+  if (!challenge) return { ok: false, code: 'unknown_token', status: 404 };
+  if (challenge.used_at != null) return { ok: false, code: 'token_used', status: 409 };
+  if (challenge.expires_at <= now) return { ok: false, code: 'expired_token', status: 410 };
+  return { ok: true, challenge };
 }
 
 /**
@@ -72,92 +100,14 @@ export function deviceKeyMatches(storedPubkeyJson, challengePubkeyJwk) {
   );
 }
 
-export async function handleVerify(request, env, now) {
-  const db = env.DB;
-
-  // Cheap per-IP counter in addition to the signature gate (before any body
-  // parsing or D1 challenge lookup).
-  const ip = clientIp(request);
-  const perIp = await checkAndIncrement(
-    db,
-    `vf:${ip}:${windowStart(now)}`,
-    now,
-    VERIFY_PER_IP_PER_HOUR,
-  );
-  if (!perIp.allowed) {
-    return jsonError('rate_limited', request, env, 429, {}, {
-      'retry-after': String(perIp.retryAfter),
-    });
-  }
-
-  const read = await readJsonBody(request, MAX_UNAUTH_BODY_BYTES);
-  if (!read.ok) {
-    return read.tooLarge
-      ? jsonError('body_too_large', request, env, 413)
-      : jsonError('invalid_json', request, env, 400);
-  }
-  const body = read.value;
-  if (body == null || typeof body !== 'object' || Array.isArray(body)) {
-    return jsonError('invalid_body', request, env, 400);
-  }
-
-  const { token, deviceId, signature } = body;
-
-  if (!isValidToken(token)) {
-    return jsonError('invalid_token', request, env, 400);
-  }
-  if (!isValidDeviceId(deviceId)) {
-    return jsonError('invalid_device_id', request, env, 400);
-  }
-  if (typeof signature !== 'string' || signature.length === 0) {
-    // Missing/empty signature is a malformed body (400); a cryptographically
-    // invalid signature is an authentication failure (401) below.
-    return jsonError('invalid_signature', request, env, 400);
-  }
-
-  // Load the challenge row.
-  const challenge = await db
-    .prepare('SELECT token, username_key, pubkey_jwk, created_at, expires_at, used_at FROM verify_challenges WHERE token = ?')
-    .bind(token)
-    .first();
-  if (!challenge) {
-    return jsonError('unknown_token', request, env, 404);
-  }
-  if (challenge.used_at != null) {
-    return jsonError('token_used', request, env, 409);
-  }
-  if (challenge.expires_at <= now) {
-    return jsonError('expired_token', request, env, 410);
-  }
-
-  // Verify the signature over the verify canonical string, using the
-  // challenge's keypair.
-  let pubkeyJwk;
-  try {
-    pubkeyJwk = JSON.parse(challenge.pubkey_jwk);
-  } catch {
-    pubkeyJwk = null;
-  }
-  if (!pubkeyJwk) {
-    return jsonError('stored_key_invalid', request, env, 500);
-  }
-  const verifyCanonical = buildVerifyCanonical(
-    token,
-    deviceId,
-    serverOriginOf(request, env),
-  );
-  const signatureOk = await verifySignature(pubkeyJwk, verifyCanonical, signature);
-  if (!signatureOk) {
-    return jsonError('invalid_signature', request, env, 401);
-  }
-
-  const usernameKey = challenge.username_key;
-
-  // Device conflict pre-check (before consuming the token): device_id is
-  // globally unique, so an existing device can only verify for its own user.
-  // The one exception is rename recovery: the device's user is unverified
-  // (username_key NULL) and the challenge name is free, so it is re-attached
-  // after the token check below.
+/**
+ * Device conflict pre-check (shared with verify-pow): device_id is globally
+ * unique, so an existing device can only verify for its own user. The one
+ * exception is rename recovery: the device's user is unverified (username_key
+ * NULL) and the challenge name is free, so it is re-attached after the token
+ * check in finalizeBinding. Runs BEFORE any outbound fetch.
+ */
+export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
   const existingDevice = await db
     .prepare('SELECT id, user_id, pubkey_jwk, revoked_at FROM devices WHERE device_id = ?')
     .bind(deviceId)
@@ -176,7 +126,7 @@ export async function handleVerify(request, env, now) {
     // unverified (renamed) user's account by presenting a leaked device id
     // with their own challenge key.
     if (!deviceKeyMatches(existingDevice.pubkey_jwk, pubkeyJwk)) {
-      return jsonError('device_key_mismatch', request, env, 403);
+      return { ok: false, response: { code: 'device_key_mismatch', status: 403 } };
     }
     deviceUser = await db
       .prepare('SELECT id, username, username_key FROM users WHERE id = ?')
@@ -190,77 +140,37 @@ export async function handleVerify(request, env, now) {
           deviceUser && deviceUser.username_key == null
             ? 'username_taken'
             : 'device_conflict';
-        return jsonError(error, request, env, 409);
+        return { ok: false, response: { code: error, status: 409 } };
       }
     } else if (!deviceUser || deviceUser.username_key != null) {
-      return jsonError('device_conflict', request, env, 409);
+      return { ok: false, response: { code: 'device_conflict', status: 409 } };
     }
   }
+  return { ok: true, existingUser, existingDevice, deviceUser };
+}
 
-  // Outbound-fetch budget: the profile fetch is the expensive part of verify
-  // (up to fetcher.MAX_FETCHES_PER_VERIFY requests to Backloggd), so charge one
-  // unit per verify against a tighter per-IP counter. The cheap counter above
-  // bounds verify attempts; this one bounds the fetches they amplify into.
-  const fetchBudget = await checkAndIncrement(
-    db,
-    `vff:${ip}:${windowStart(now)}`,
-    now,
-    VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
-  );
-  if (!fetchBudget.allowed) {
-    return jsonError('rate_limited', request, env, 429, {}, {
-      'retry-after': String(fetchBudget.retryAfter),
-    });
-  }
+/**
+ * Verdict tail (shared with verify-pow): takes a POSITIVE verdict
+ * (canonicalUsername from the fetched page) and performs the username_changed
+ * check, atomic single-use consumption, rename recovery, user upsert and
+ * device upsert - exactly the semantics of the original inline verify tail.
+ */
+export async function finalizeBinding(opts) {
+  const { request, env, now, db, token, usernameKey, challenge, deviceId, existingUser, existingDevice, deviceUser } = opts;
+  let { canonicalUsername } = opts;
 
-  // Profile fetch under the pinned username (failure ladder inside).
-  const fetchResult = await fetchProfileForToken({
-    env,
-    username: usernameKey,
-    token,
-  });
-
-  if (fetchResult.networkError) {
-    // Clear error with retry-later; the challenge stays unconsumed.
-    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
-  }
-
-  if (fetchResult.anubis) {
-    // Anubis proof-of-work page instead of the profile: the clearance cookie
-    // is missing or expired. Retryable once a fresh cookie is uploaded; the
-    // challenge stays unconsumed.
-    return jsonError('anubis_blocked', request, env, 503, {}, { 'retry-after': '300' });
-  }
-
-  if (fetchResult.notFound) {
-    // A bare 404 is not a positive rename signal: anti-bot and transient
-    // misses also 404, and nulling username_key here would strand the account
-    // (and hand the recovery path a victim precondition). Only a profile that
-    // RESOLVES under a different name unverifies, below.
-    return jsonError('token_not_found', request, env, 404);
-  }
-
-  if (!fetchResult.found) {
-    // Profile resolved but the token is not on any surface under the pinned
-    // username (e.g. pasted onto someone else's profile).
-    return jsonError('token_not_found', request, env, 404);
-  }
-
-  // Token found. Canonical display case comes from the fetched profile.
-  const canonicalUsername =
-    fetchResult.canonicalUsername ||
+  // Token found. Canonical display case comes from the fetched page.
+  canonicalUsername =
+    canonicalUsername ||
     (existingUser && existingUser.username) ||
     usernameKey;
 
   // "Resolves to a different profile": the page's canonical username differs
   // from the pinned username_key -> unverify and ask for re-verification.
-  if (
-    fetchResult.canonicalUsername &&
-    fetchResult.canonicalUsername.toLowerCase() !== usernameKey
-  ) {
+  if (canonicalUsername.toLowerCase() !== usernameKey) {
     await unverifyUsernameKey(db, usernameKey);
     return jsonError('username_changed', request, env, 409, {
-      canonicalUsername: fetchResult.canonicalUsername,
+      canonicalUsername,
     });
   }
 
@@ -356,4 +266,267 @@ export async function handleVerify(request, env, now) {
   }
 
   return json({ userId, username: canonicalUsername }, request, env, 200);
+}
+
+/** Shared plumbing for both verify carriers: signature + device checks.
+ *  Exported for the relayed Read B pair (handlers/verify-pow.js). */
+export async function gateVerify(request, env, now, body) {
+  const db = env.DB;
+  const { token, deviceId, signature } = body;
+
+  if (!isValidToken(token)) {
+    return { error: jsonError('invalid_token', request, env, 400) };
+  }
+  if (!isValidDeviceId(deviceId)) {
+    return { error: jsonError('invalid_device_id', request, env, 400) };
+  }
+  if (typeof signature !== 'string' || signature.length === 0) {
+    // Missing/empty signature is a malformed body (400); a cryptographically
+    // invalid signature is an authentication failure (401) below.
+    return { error: jsonError('invalid_signature', request, env, 400) };
+  }
+
+  // Load the challenge row.
+  const loaded = await loadFreshChallenge(db, token, now);
+  if (!loaded.ok) {
+    return { error: jsonError(loaded.code, request, env, loaded.status) };
+  }
+  const challenge = loaded.challenge;
+
+  // Verify the signature over the verify canonical string, using the
+  // challenge's keypair.
+  let pubkeyJwk;
+  try {
+    pubkeyJwk = JSON.parse(challenge.pubkey_jwk);
+  } catch {
+    pubkeyJwk = null;
+  }
+  if (!pubkeyJwk) {
+    return { error: jsonError('stored_key_invalid', request, env, 500) };
+  }
+  const verifyCanonical = buildVerifyCanonical(
+    token,
+    deviceId,
+    serverOriginOf(request, env),
+  );
+  const signatureOk = await verifySignature(pubkeyJwk, verifyCanonical, signature);
+  if (!signatureOk) {
+    return { error: jsonError('invalid_signature', request, env, 401) };
+  }
+
+  return { token, deviceId, challenge, pubkeyJwk };
+}
+
+/** Per-IP attempt counter, shared by both carriers and the relayed routes. */
+export async function gateVerifyPerIp(request, env, now) {
+  const ip = clientIp(request);
+  const perIp = await checkAndIncrement(
+    env.DB,
+    `vf:${ip}:${windowStart(now)}`,
+    now,
+    VERIFY_PER_IP_PER_HOUR,
+  );
+  if (!perIp.allowed) {
+    return {
+      error: jsonError('rate_limited', request, env, 429, {}, {
+        'retry-after': String(perIp.retryAfter),
+      }),
+    };
+  }
+  return { ip };
+}
+
+/**
+ * Outbound-fetch budget: the Backloggd fetch is the expensive part of verify,
+ * so charge one unit per verify-shaped operation against a tighter per-IP
+ * counter before any fetch goes out. One unit covers that operation's whole
+ * bounded batch (bio ladder <= 3 fetches, Read A <= 2, relayed complete = 3),
+ * so this still bounds outbound Backloggd fetches at ~60/hour/IP.
+ */
+export async function gateFetchBudget(request, env, now, ip) {
+  const fetchBudget = await checkAndIncrement(
+    env.DB,
+    `vff:${ip}:${windowStart(now)}`,
+    now,
+    VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
+  );
+  if (!fetchBudget.allowed) {
+    return {
+      error: jsonError('rate_limited', request, env, 429, {}, {
+        'retry-after': String(fetchBudget.retryAfter),
+      }),
+    };
+  }
+  return {};
+}
+
+export async function handleVerify(request, env, now) {
+  const db = env.DB;
+
+  // Cheap per-IP counter in addition to the signature gate (before any body
+  // parsing or D1 challenge lookup).
+  const ipGate = await gateVerifyPerIp(request, env, now);
+  if (ipGate.error) return ipGate.error;
+  const ip = ipGate.ip;
+
+  const read = await readJsonBody(request, MAX_UNAUTH_BODY_BYTES);
+  if (!read.ok) {
+    return read.tooLarge
+      ? jsonError('body_too_large', request, env, 413)
+      : jsonError('invalid_json', request, env, 400);
+  }
+  const body = read.value;
+  if (body == null || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonError('invalid_body', request, env, 400);
+  }
+
+  // carrier selects the reader: 'bio' (default, the original ladder) or
+  // 'list_title' (Read A, the turbo list search).
+  const carrier = body.carrier === undefined ? 'bio' : body.carrier;
+  if (!VERIFY_CARRIERS.includes(carrier)) {
+    return jsonError('invalid_carrier', request, env, 400);
+  }
+
+  const gated = await gateVerify(request, env, now, body);
+  if (gated.error) return gated.error;
+  const { token, deviceId, challenge, pubkeyJwk } = gated;
+  const usernameKey = challenge.username_key;
+
+  // Device conflict pre-check (before consuming the token or fetching):
+  // identical rules for both carriers.
+  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  if (!pre.ok) {
+    return jsonError(pre.response.code, request, env, pre.response.status);
+  }
+  const { existingUser, existingDevice, deviceUser } = pre;
+
+  // Outbound-fetch budget: the Backloggd fetch is the expensive part of verify
+  // (up to fetcher.MAX_FETCHES_PER_VERIFY requests to Backloggd), so charge one
+  // unit per verify against a tighter per-IP counter. The cheap counter above
+  // bounds verify attempts; this one bounds the fetches they amplify into.
+  const budget = await gateFetchBudget(request, env, now, ip);
+  if (budget.error) return budget.error;
+
+  if (carrier === 'list_title') {
+    return verifyListTitleCarrier({
+      request,
+      env,
+      now,
+      db,
+      token,
+      deviceId,
+      challenge,
+      usernameKey,
+      existingUser,
+      existingDevice,
+      deviceUser,
+    });
+  }
+
+  // Profile fetch under the pinned username (failure ladder inside).
+  const fetchResult = await fetchProfileForToken({
+    env,
+    username: usernameKey,
+    token,
+  });
+
+  if (fetchResult.networkError) {
+    // Clear error with retry-later; the challenge stays unconsumed.
+    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+  }
+
+  if (fetchResult.anubis) {
+    // Anubis proof-of-work page instead of the profile. Retryable via the
+    // relayed Read B (verify-pow); the challenge stays unconsumed.
+    return jsonError('anubis_blocked', request, env, 503, {}, { 'retry-after': '300' });
+  }
+
+  if (fetchResult.notFound) {
+    // A bare 404 is not a positive rename signal: anti-bot and transient
+    // misses also 404, and nulling username_key here would strand the account
+    // (and hand the recovery path a victim precondition). Only a profile that
+    // RESOLVES under a different name unverifies, below.
+    return jsonError('token_not_found', request, env, 404);
+  }
+
+  if (!fetchResult.found) {
+    // Profile resolved but the token is not on any surface under the pinned
+    // username (e.g. pasted onto someone else's profile).
+    return jsonError('token_not_found', request, env, 404);
+  }
+
+  return finalizeBinding({
+    request,
+    env,
+    now,
+    db,
+    token,
+    usernameKey,
+    challenge,
+    deviceId,
+    canonicalUsername: fetchResult.canonicalUsername || null,
+    existingUser,
+    existingDevice,
+    deviceUser,
+  });
+}
+
+/**
+ * Read A (list_title carrier): the Anubis-free turbo list search. A matching
+ * card under the pinned username proves ownership (the slug is derived from
+ * the list title, and a list only ever lives under its owner's /u/ space);
+ * a card under a DIFFERENT owner means the pinned username now belongs to
+ * someone else. An empty Read A is a plain 404 - the extension decides
+ * whether to escalate to the relayed Read B.
+ */
+async function verifyListTitleCarrier(opts) {
+  const { request, env, now, db, token, deviceId, challenge, usernameKey, existingUser, existingDevice, deviceUser } = opts;
+
+  const read = await fetchTurboListMatches({ env, token });
+
+  if (read.networkError) {
+    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+  }
+  if (read.anubis) {
+    // The turbo surface is Anubis-free; a challenge page here is guarded,
+    // retryable, and never parsed as content.
+    return jsonError('anubis_blocked', request, env, 503, {}, { 'retry-after': '300' });
+  }
+  if (read.httpError) {
+    // A failed search says nothing about the token: retry later, and never
+    // spend the challenge on it.
+    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+  }
+
+  const slug = token.toLowerCase();
+  const match = read.matches.find((m) => m.slug === slug);
+  if (!match) {
+    // Empty Read A: NOT escalated server-side. The extension drives the
+    // relayed Read B explicitly (/v1/verify-pow/begin + /complete); the
+    // challenge stays unconsumed.
+    return jsonError('token_not_found', request, env, 404);
+  }
+
+  // The href carries the owner's canonical display case.
+  if (match.owner.toLowerCase() !== usernameKey) {
+    await unverifyUsernameKey(db, usernameKey);
+    return jsonError('username_changed', request, env, 409, {
+      canonicalUsername: match.owner,
+    });
+  }
+
+  return finalizeBinding({
+    request,
+    env,
+    now,
+    db,
+    token,
+    usernameKey,
+    challenge,
+    deviceId,
+    canonicalUsername: match.owner,
+    existingUser,
+    existingDevice,
+    deviceUser,
+  });
 }

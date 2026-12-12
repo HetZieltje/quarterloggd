@@ -3,9 +3,12 @@
 //
 // The router protocol is binding for the options page (built by another agent):
 //   qs2_getSettings, qs2_setSettings {patch}, qs2_getStatus,
-//   qs2_startChallenge {username}, qs2_verify {token}, qs2_disconnect,
-//   qs2_revokeDevice {deviceId}, qs2_export, qs2_import {text},
-//   qs2_getProfileRatings {username}
+//   qs2_startChallenge {username}, qs2_verify {token, carrier?},
+//   qs2_disconnect, qs2_revokeDevice {deviceId}, qs2_export, qs2_import {text},
+//   qs2_getProfileRatings {username},
+//   qs2_pollList {token}, qs2_verifyPowBegin {token, carrier?},
+//   qs2_verifyPowSolve {randomData, difficulty},
+//   qs2_verifyPowComplete {token, carrier?, pow}
 // Every response is {ok, error?}; an unknown type is
 // {ok:false, error:'unknown_type'}.
 //
@@ -23,7 +26,16 @@
   const chromeApi = deps.chrome;
   const fetchJson = deps.fetchJson;
   const fetchImpl = deps.fetchImpl;
+  // Release 2.3.0: the PoW solver and the connect state machine are injected
+  // (the bootstrap passes the importScripts globals; tests pass the modules).
+  const powApi = deps.pow || globalThis.QS2Pow || null;
+  const connectApi = deps.connect || globalThis.QS2Connect || null;
   const now = deps.now || function () { return Date.now(); };
+
+  // The Backloggd origin the pre-poll reads. Anubis-free surface, no
+  // credentials: the browser cookie jar is never involved.
+  const BACKLOGGD_ORIGIN = 'https://backloggd.com';
+  const TOKEN_RE = /^BQDQS-[0-9A-HJKMNP-TV-Z]{8}$/;
 
   const PROFILE_CACHE_POSITIVE_MS = 5 * 60 * 1000;
   const PROFILE_CACHE_NEGATIVE_MS = 60 * 1000;
@@ -136,12 +148,19 @@
     return { ok: true, token: token, expiresAt: expiresAt, fallbackKey: !!kp.fallback };
   }
 
-  async function verify(msg) {
-    const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
-    if (!token || token.length > 64) return { ok: false, error: 'invalid_token' };
+  // Shared gate for the verify-shaped calls: the pending challenge must be
+  // present, match the token and be unexpired.
+  async function loadPendingForVerify(token) {
+    if (!token || token.length > 64) return { error: 'invalid_token' };
     const pending = await store.getPending();
-    if (!pending || pending.token !== token) return { ok: false, error: 'no_pending_challenge' };
-    if (pending.expiresAt && now() > pending.expiresAt) return { ok: false, error: 'challenge_expired' };
+    if (!pending || pending.token !== token) return { error: 'no_pending_challenge' };
+    if (pending.expiresAt && now() > pending.expiresAt) return { error: 'challenge_expired' };
+    return { pending: pending };
+  }
+
+  // The verify canonical is signed with the CHALLENGE keypair - the same
+  // proof for /v1/verify and the /v1/verify-pow pair (release 2.3.0).
+  async function signVerifyBody(token, pending) {
     const kp = await identity.getKeypair();
     const settings = await store.getSettings();
     const serverUrl = pending.serverUrl || settings.serverUrl;
@@ -151,21 +170,24 @@
       serverOrigin: serverUrl,
     });
     const signature = await identity.signCanonical(kp.privateKey, canonical);
-    const res = await http(serverUrl, '/v1/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: token, deviceId: pending.deviceId, signature: signature }),
-    });
-    if (!res.ok) return { ok: false, error: apiError(res, 'verify_failed') };
-    const username = res.json && res.json.username;
-    if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
-    const userId = res.json && res.json.userId;
+    return {
+      base: { token: token, deviceId: pending.deviceId, signature: signature },
+      serverUrl: serverUrl,
+      settings: settings,
+    };
+  }
+
+  // Post-bind housekeeping shared by every successful verify path: store the
+  // device record, apply the sharing preference, and arm sync.
+  async function adoptBinding(verified, pending, settings) {
+    const username = verified.username;
+    const userId = verified.userId;
     const account = encodeURIComponent(username);
     await store.setDevice(account, {
       userId: userId,
       username: username,
       deviceId: pending.deviceId,
-      serverUrl: serverUrl,
+      serverUrl: pending.serverUrl,
       boundAt: now(),
     });
     await store.setActiveAccount(account);
@@ -176,7 +198,7 @@
     // failed push is retried by the alarm reconciliation (pending flag).
     try {
       const shareRes = await engine.signedRequest(
-        { account: account, deviceId: pending.deviceId, serverUrl: serverUrl },
+        { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
         'PATCH',
         '/v1/me',
         { shareEnabled: settings.shareEnabled },
@@ -187,6 +209,129 @@
     }
     if (settings.storageMode === 'sync') await engine.enableSync();
     return { ok: true, username: username, userId: userId, account: account };
+  }
+
+  async function verify(msg) {
+    const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
+    const gated = await loadPendingForVerify(token);
+    if (gated.error) return { ok: false, error: gated.error };
+    const pending = gated.pending;
+    // carrier: 'bio' (default) or 'list_title' (release 2.3.0 Read A).
+    const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : undefined;
+    const signed = await signVerifyBody(token, pending);
+    const body = carrier
+      ? Object.assign({}, signed.base, { carrier: carrier })
+      : signed.base;
+    const res = await http(signed.serverUrl, '/v1/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return { ok: false, error: apiError(res, 'verify_failed') };
+    const username = res.json && res.json.username;
+    if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
+    return adoptBinding(res.json, pending, signed.settings);
+  }
+
+  // Relayed Read B, step 1 (release 2.3.0): fetch the pinned target page,
+  // receive the worker-issued Anubis challenge for the extension to solve.
+  async function verifyPowBegin(msg) {
+    const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
+    const gated = await loadPendingForVerify(token);
+    if (gated.error) return { ok: false, error: gated.error };
+    const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : 'bio';
+    const signed = await signVerifyBody(token, gated.pending);
+    const res = await http(signed.serverUrl, '/v1/verify-pow/begin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({}, signed.base, { carrier: carrier })),
+    });
+    if (!res.ok) return { ok: false, error: apiError(res, 'pow_begin_failed'), retryAfterMs: res.retryAfterMs || 0 };
+    const challenge = res.json && res.json.challenge;
+    if (!challenge || typeof challenge.id !== 'string' || typeof challenge.randomData !== 'string') {
+      return { ok: false, error: 'invalid_pow_challenge' };
+    }
+    return {
+      ok: true,
+      challenge: {
+        id: challenge.id,
+        randomData: challenge.randomData,
+        difficulty: Number(challenge.difficulty) || 0,
+      },
+      anubisVersion: res.json.anubisVersion || null,
+    };
+  }
+
+  // Relayed Read B, step 2: solve the PoW locally. The chunked pure-JS
+  // sha256 yields between batches, so the worker keeps serving messages.
+  async function verifyPowSolve(msg) {
+    if (!powApi) return { ok: false, error: 'pow_unavailable' };
+    const randomData = msg && typeof msg.randomData === 'string' ? msg.randomData : '';
+    const difficulty = msg && Number(msg.difficulty);
+    if (!randomData || randomData.length > 4096) return { ok: false, error: 'invalid_pow_challenge' };
+    if (!Number.isFinite(difficulty) || difficulty < 1 || difficulty > 32) {
+      return { ok: false, error: 'invalid_pow_challenge' };
+    }
+    try {
+      const solved = await powApi.solve(randomData, difficulty);
+      return { ok: true, nonce: solved.nonce, response: solved.response, hashes: solved.hashes };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) === 'pow_timeout' ? 'pow_timeout' : 'pow_failed' };
+    }
+  }
+
+  // Relayed Read B, step 3: redeem the solution server-side and bind.
+  async function verifyPowComplete(msg) {
+    const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
+    const gated = await loadPendingForVerify(token);
+    if (gated.error) return { ok: false, error: gated.error };
+    const pow = msg && msg.pow && typeof msg.pow === 'object' ? msg.pow : null;
+    if (!pow || typeof pow.id !== 'string' || typeof pow.nonce !== 'string' || typeof pow.response !== 'string') {
+      return { ok: false, error: 'invalid_pow' };
+    }
+    const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : 'bio';
+    const signed = await signVerifyBody(token, gated.pending);
+    const res = await http(signed.serverUrl, '/v1/verify-pow/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({}, signed.base, {
+        carrier: carrier,
+        pow: {
+          id: pow.id,
+          nonce: pow.nonce,
+          response: pow.response,
+          elapsedTimeMs: Number(pow.elapsedTimeMs) > 0 ? Math.floor(Number(pow.elapsedTimeMs)) : 1,
+        },
+      })),
+    });
+    if (!res.ok) return { ok: false, error: apiError(res, 'pow_complete_failed'), retryAfterMs: res.retryAfterMs || 0 };
+    const username = res.json && res.json.username;
+    if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
+    return adoptBinding(res.json, gated.pending, signed.settings);
+  }
+
+  // One pre-poll fetch of the Anubis-free turbo list search, straight from
+  // the browser with credentials omitted: no cookies leave the browser, and
+  // the response only answers "is a list titled <token> visible yet?".
+  async function pollList(msg) {
+    const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
+    if (!TOKEN_RE.test(token)) return { ok: false, error: 'invalid_token' };
+    if (!connectApi) return { ok: false, error: 'connect_unavailable' };
+    const url = BACKLOGGD_ORIGIN + '/search/results.turbo_stream?query='
+      + encodeURIComponent(token.toLowerCase()) + '&type=lists';
+    try {
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+      });
+      if (!res.ok) return { ok: true, visible: false, httpStatus: res.status };
+      const html = await res.text();
+      return { ok: true, visible: connectApi.listVisible(connectApi.parseTurboListMatches(html), token) };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) };
+    }
   }
 
   async function disconnect() {
@@ -446,6 +591,10 @@
         case 'qs2_import': return await importRatings(msg);
         case 'qs2_getProfileRatings': return await getProfileRatings(msg);
         case 'qs2_injectAutobind': return await injectAutobind();
+        case 'qs2_pollList': return await pollList(msg);
+        case 'qs2_verifyPowBegin': return await verifyPowBegin(msg);
+        case 'qs2_verifyPowSolve': return await verifyPowSolve(msg);
+        case 'qs2_verifyPowComplete': return await verifyPowComplete(msg);
         default: return { ok: false, error: 'unknown_type' };
       }
     } catch (err) {
@@ -468,7 +617,8 @@
 // factory above instead).
 if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     chrome.runtime && chrome.runtime.onMessage) {
-  importScripts('v2-store.js', 'v2-identity.js', 'v2-sync.js');
+  importScripts('v2-store.js', 'v2-identity.js', 'v2-sync.js',
+    'v2-pow.js', 'v2-connect.js');
   const store = QS2Store.createStore({ chrome: chrome });
   const identity = QS2Identity.createIdentity({ chrome: chrome });
   const engine = QS2Sync.createEngine({ store: store, identity: identity, chrome: chrome });
@@ -478,6 +628,9 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     engine: engine,
     chrome: chrome,
     fetchJson: QS2Sync.fetchJson,
+    fetchImpl: (typeof fetch === 'function') ? fetch.bind(globalThis) : null,
+    pow: QS2Pow,
+    connect: QS2Connect,
   });
 
   chrome.storage.onChanged.addListener(function (changes, areaName) {

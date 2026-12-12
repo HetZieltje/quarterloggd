@@ -5,6 +5,8 @@
 const QS2Store = require('../../background/v2-store.js');
 const QS2Identity = require('../../background/v2-identity.js');
 const QS2Sync = require('../../background/v2-sync.js');
+const QS2Pow = require('../../background/v2-pow.js');
+const QS2Connect = require('../../background/v2-connect.js');
 const fakes = require('./fakes.js');
 
 function createRig(options) {
@@ -18,10 +20,10 @@ function createRig(options) {
     indexedDB: null, // exercises the documented storage fallback
   });
   const timers = fakes.createFakeTimers();
-  const handler = opts.fetch || async function () {
+  let handlerFn = opts.fetch || async function () {
     return { status: 200, body: { ratings: [], accepted: 0, rejected: 0 } };
   };
-  const fetchFn = fakes.createFakeFetch(handler);
+  const fetchFn = fakes.createFakeFetch(function (call) { return handlerFn(call); });
   const engine = QS2Sync.createEngine({
     store: store,
     identity: identity,
@@ -60,9 +62,14 @@ function createRig(options) {
     engine: engine,
     seed: seed,
     bind: bind,
+    // Swap the fake fetch behavior mid-test (early suites replaced the whole
+    // rig; the relayed-read tests branch per call instead).
+    setFetch: function (fn) { handlerFn = fn; },
     QS2Store: QS2Store,
     QS2Identity: QS2Identity,
     QS2Sync: QS2Sync,
+    QS2Pow: QS2Pow,
+    QS2Connect: QS2Connect,
   };
 }
 

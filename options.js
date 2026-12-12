@@ -9,20 +9,28 @@
  * qs2_setSettings         { patch }          { settings? }
  * qs2_getStatus           -                  { status }
  * qs2_startChallenge      { username }       { token, expiresAt }
- * qs2_verify              { token }          { username }
+ * qs2_verify              { token, carrier?} { username }  (carrier 'list_title' = Read A; default bio)
  * qs2_disconnect          -                  -
  * qs2_revokeDevice        { deviceId }       -
  * qs2_export              -                  { ratings }
  * qs2_import              { text }           { imported?, skipped? }
  * qs2_getProfileRatings   { username }       { ratings }
+ * qs2_pollList            { token }          { visible }        (2.3.0 pre-poll; popup-driven)
+ * qs2_verifyPowBegin      { token, carrier?} { challenge }      (2.3.0 relayed Read B)
+ * qs2_verifyPowSolve      { randomData, difficulty } { nonce, response }
+ * qs2_verifyPowComplete   { token, carrier?, pow } { username }
  *
  * Expected payload shapes:
  *   settings: { storageMode: 'local'|'sync', showOthers, shareEnabled }
  *   status:   { boundUser, lastPullAt, lastError, queueDepth, devices: [
- *               { deviceId, name?, createdAt?, lastSeenAt?, current? } ] }
+ *               { deviceId, name?, createdAt?, lastSeenAt?, current? } ],
+ *               pending: { token, username, expiresAt } | null }
  *
  * All extension communication goes through the service worker; this page
- * never talks to the API and never reads chrome.storage directly.
+ * never talks to the API and never reads chrome.storage directly. The
+ * automatic connect (list-title carrier with pre-poll and PoW relay) lives
+ * in the popup; this page verifies manually, list carrier first with the
+ * bio carrier as a second read.
  */
 'use strict';
 
@@ -138,6 +146,14 @@
     if (!deviceId) return 'unknown id';
     var text = String(deviceId);
     return text.length > 14 ? text.slice(0, 6) + '...' + text.slice(-4) : text;
+  }
+
+  // Raw server error codes read like log lines; translate the ones a user
+  // can act on (shared wording with the popup via options/connect-flow.js).
+  function friendly(error, retryAfterSeconds, opts) {
+    var flow = self.BGDQSConnectFlow;
+    if (flow && flow.friendlyError) return flow.friendlyError(error, retryAfterSeconds, opts);
+    return null;
   }
 
   /* ----------------------------------------------------------------- settings */
@@ -296,23 +312,48 @@
       state.status = status;
       renderStatus(status);
       renderDevices(Array.isArray(status.devices) ? status.devices : []);
+      adoptPendingChallenge(status);
     });
+  }
+
+  // A challenge started in the popup survives it (it lives in the service
+  // worker); surface it here so the user can finish from either surface.
+  // Never clobbers an in-progress local flow: only adopts when the box is
+  // hidden or its input is empty.
+  function adoptPendingChallenge(status) {
+    var pending = status && status.pending;
+    if (!pending || !pending.token) return;
+    var boxVisible = !els.challengeBox.classList.contains('hidden');
+    if (boxVisible && els.challengeToken.value.trim()) return;
+    els.challengeBox.classList.remove('hidden');
+    if (els.challengeTokenDisplay.textContent !== pending.token) {
+      els.challengeTokenDisplay.textContent = pending.token;
+      els.challengeToken.value = pending.token;
+    }
+    if (!els.username.value && pending.username) els.username.value = pending.username;
+    els.challengeExpiry.textContent = pending.expiresAt
+      ? 'Token expires ' + formatTime(pending.expiresAt) + ' (single use).'
+      : 'Token is single use and expires after 15 minutes.';
+    showResult(els.connectResult, true,
+      'A connect challenge is already pending (started in the popup). Verify here or continue there.');
   }
 
   /* ------------------------------------------------------------------ connect */
 
   function startChallenge() {
+    if (els.startChallenge.disabled) return; // Enter key must not bypass the in-flight guard
     var username = els.username.value.trim();
     if (!USERNAME_RE.test(username)) {
-      showResult(els.connectResult, false,
-        'Enter a Backloggd username (letters, digits, underscore or dash, up to 32 characters).');
+      showResult(els.connectResult, false, friendly('invalid_username')
+        || 'Enter a Backloggd username (letters, digits, underscore or dash, up to 32 characters).');
       return;
     }
     els.startChallenge.disabled = true;
     send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
       els.startChallenge.disabled = false;
       if (!response.ok) {
-        showResult(els.connectResult, false, response.error || 'Could not start the challenge.');
+        showResult(els.connectResult, false, friendly(response.error, response.retryAfterSeconds)
+          || (response.error || 'Could not start the challenge.'));
         return;
       }
       var challenge = response.challenge || response;
@@ -324,29 +365,48 @@
         : 'Token is single use and expires after 15 minutes.';
       if (response.fallbackKey) setKeyStorageWarning('storage-fallback');
       showResult(els.connectResult, true,
-        'Challenge created. Paste the token on your public profile, then verify.');
+        'Challenge created. Create a public list titled with the token (or paste it in your bio), then verify. The popup checks automatically.');
     });
   }
 
+  function handleVerifyResponse(response) {
+    els.verifyChallenge.disabled = false;
+    if (!response.ok) {
+      var code = response.error || 'verify_failed';
+      var text = friendly(code, response.retryAfterSeconds, { carrier: 'bio', hasToken: true })
+        || 'Verification failed (' + code + '). Is the token still on your public profile?';
+      showResult(els.connectResult, false, text);
+      return;
+    }
+    var username = response.username || els.username.value.trim();
+    showResult(els.connectResult, true,
+      'Connected as ' + username + '. You can delete the test list (or the bio token) now.');
+    els.challengeBox.classList.add('hidden');
+    els.challengeToken.value = '';
+    els.challengeTokenDisplay.textContent = '';
+    return Promise.all([loadSettings(), loadStatus()]);
+  }
+
   function verifyChallenge() {
+    if (els.verifyChallenge.disabled) return; // Enter key must not bypass the in-flight guard
     var token = els.challengeToken.value.trim();
     if (!token) {
       showResult(els.connectResult, false, 'Enter the token first.');
       return;
     }
     els.verifyChallenge.disabled = true;
-    send({ type: 'qs2_verify', token: token }).then(function (response) {
-      els.verifyChallenge.disabled = false;
-      if (!response.ok) {
-        showResult(els.connectResult, false,
-          response.error || 'Verification failed. Is the token still on your public profile?');
-        return;
+    // 2.3.0 primary carrier is the list title (Read A); the bio paste stays a
+    // documented fallback. A not-visible answer may just mean the user used
+    // the other carrier, so the bio read gets one chance before reporting.
+    send({ type: 'qs2_verify', token: token, carrier: 'list_title' }).then(function (response) {
+      if (response.ok) return handleVerifyResponse(response);
+      var code = response.error || 'verify_failed';
+      if (code === 'token_not_found' || code === 'verify_failed') {
+        return send({ type: 'qs2_verify', token: token }).then(function (bioRes) {
+          handleVerifyResponse(bioRes);
+        });
       }
-      var user = response.user || response;
-      var username = user.username || els.username.value.trim();
-      showResult(els.connectResult, true, 'Connected as ' + username + '.');
-      els.challengeBox.classList.add('hidden');
-      return Promise.all([loadSettings(), loadStatus()]);
+      handleVerifyResponse(response);
     });
   }
 
@@ -354,7 +414,7 @@
     if (!window.confirm('Disconnect this browser from sync? Local ratings stay on this device.')) return;
     send({ type: 'qs2_disconnect' }).then(function (response) {
       if (!response.ok) {
-        showResult(els.connectResult, false, response.error || 'Could not disconnect.');
+        showResult(els.connectResult, false, friendly(response.error) || response.error || 'Could not disconnect.');
         return;
       }
       showResult(els.connectResult, true, 'Disconnected.');
@@ -367,7 +427,8 @@
     if (!window.confirm('Revoke "' + label + '"? That device will have to reconnect.')) return;
     send({ type: 'qs2_revokeDevice', deviceId: device.deviceId }).then(function (response) {
       if (!response.ok) {
-        showResult(els.connectResult, false, response.error || 'Could not revoke the device.');
+        showResult(els.connectResult, false,
+          friendly(response.error) || response.error || 'Could not revoke the device.');
         return;
       }
       showResult(els.connectResult, true, 'Device revoked.');

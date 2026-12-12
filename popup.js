@@ -3,19 +3,39 @@
  * Same message protocol as the options page (see options.js header):
  * every request is { type, ...payload }, every response { ok, ... } or
  * { ok:false, error }. All extension communication goes through the service
- * worker; this popup never talks to the API and never reads chrome.storage
- * directly.
+ * worker; this popup never talks to the API and never reads chrome.storage.
  *
- * UI: a Local/Cloud switch. Cloud connects through the one-time profile
- * challenge (qs2_startChallenge -> token on the public profile -> qs2_verify).
- * When a Backloggd tab is available the token is written and removed
- * automatically (content/v2-autobind.js); the manual paste step is the
- * fallback. The mode flips to 'sync' only after a successful verify.
+ * UI: a Local/Cloud switch. Cloud connects through the one-time challenge
+ * (qs2_startChallenge -> token). Release 2.3.0 carrier: the user creates a
+ * PUBLIC list on Backloggd titled exactly with the token; this popup then
+ * runs the two-reader verify (options/connect-flow.js + background/
+ * v2-connect.js): pre-poll the Anubis-free turbo search (qs2_pollList),
+ * verify (Read A, qs2_verify with carrier 'list_title'), and - when the
+ * direct read is bot-blocked - the relayed PoW read (qs2_verifyPowBegin /
+ * qs2_verifyPowSolve / qs2_verifyPowComplete). Pasting the token in the bio
+ * stays available as a documented fallback (qs2_verify with the default bio
+ * carrier, relayed the same way when blocked).
+ *
+ * The stored pending challenge (service worker) is the single source of
+ * truth: a reopened popup resumes the flow, and a challenge re-issued by the
+ * options page replaces the popup's copy.
  */
 'use strict';
 
 (function () {
   var USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+  // Backloggd surfaces used by the connect flow. The per-user lists page is
+  // verified to exist (profile nav links to it); the global /lists/new path
+  // is a fallback for the rare case the pending username is unknown.
+  var LIST_NEW_URL = 'https://backloggd.com/lists/new';
+  var SETTINGS_URL = 'https://backloggd.com/settings';
+
+  function listsPageUrl(username) {
+    return username
+      ? 'https://backloggd.com/u/' + encodeURIComponent(username) + '/lists'
+      : LIST_NEW_URL;
+  }
 
   function $(id) {
     return document.getElementById(id);
@@ -28,27 +48,31 @@
     msg: $('pp-msg'),
     main: $('pp-main'),
     status: $('pp-status'),
+    cleanup: $('pp-cleanup'),
+    cleanupText: $('pp-cleanup-text'),
+    cleanupLink: $('pp-cleanup-link'),
     shareRow: $('pp-share-row'),
     share: $('pp-share'),
     showOthers: $('pp-show-others'),
     disconnect: $('pp-disconnect'),
     wizard: $('pp-wizard'),
     stepUser: $('pp-step-user'),
-    stepConnect: $('pp-step-connect'),
     stepToken: $('pp-step-token'),
     autoFail: $('pp-auto-fail'),
-    connectTitle: $('pp-connect-title'),
+    liveSpinner: $('pp-live-spinner'),
     connectStatus: $('pp-connect-status'),
-    connectManual: $('pp-connect-manual'),
     username: $('pp-username'),
     start: $('pp-start'),
     openSite: $('pp-open-site'),
+    newlistLink: $('pp-newlist-link'),
     token: $('pp-token'),
+    instructToken: $('pp-instruct-token'),
     copy: $('pp-copy'),
-    restart: $('pp-restart'),
-    profileLink: $('pp-profile-link'),
-    verify: $('pp-verify'),
+    retry: $('pp-retry'),
     expiry: $('pp-expiry'),
+    profileLink: $('pp-profile-link'),
+    verifyBio: $('pp-verify-bio'),
+    restart: $('pp-restart'),
     openOptions: $('pp-open-options')
   };
 
@@ -61,28 +85,20 @@
     // stored challenge is pending (reopened popup resumes the flow) and while
     // the user is in the wizard; an explicit Local click clears it.
     wizardOpen: false,
-    // The automatic flow is skipped once the user chooses the manual wizard:
-    // showWizard then stays on the user/token step instead of starting a new
-    // challenge. A failed automatic attempt does NOT set this - a fresh Cloud
-    // click must retry automatically.
-    manualMode: false,
-    // Why the last automatic attempt failed, shown on the manual token step
-    // until the user restarts, a retry succeeds, or a fresh Cloud click.
-    autoFailReason: null,
-    // One automatic attempt per Cloud click: a later render must not start a
-    // second challenge behind the user's back.
-    autoAttempted: false,
-    connecting: false,
-    // Generation counter: a newer action (manual fallback, restart, Local)
-    // invalidates the in-flight automatic flow so its late promises cannot
-    // repaint the wizard.
-    connectSeq: 0,
-    // Token this popup's automatic flow wrote into the profile bio; kept so a
-    // later successful verify (manual or automatic) can restore the bio.
-    autoWroteToken: null,
-    autoUsername: null,
+    // Tokens the user explicitly discarded (Use a different account): a later
+    // status refresh must not adopt the stored-but-abandoned challenge back.
+    discarded: {},
+    // Last wizard step that was visible; focus only moves on a step CHANGE
+    // so background refreshes never steal the caret mid-edit.
+    lastStep: null,
     loaded: false
   };
+
+  // The connect run for the current token: idle | running | failed | success.
+  // One run per token; a re-render never restarts a finished one silently.
+  var run = { phase: 'idle', token: null, gen: 0, failText: '', failCode: '' };
+  // The username prefill (active-tab detection) runs at most once per popup.
+  var detectAttempted = false;
 
   /* ---------------------------------------------------------------- messaging */
 
@@ -109,6 +125,13 @@
         resolve({ ok: false, error: error.message || String(error) });
       }
     });
+  }
+
+  // Fire-and-forget wrapper: a stray rejection must never surface unhandled
+  // (an unhandled rejection can kill later UI updates in the popup's short
+  // lifetime). Chains that only refresh state or repaint get this.
+  function guard(promise) {
+    return promise.catch(function () {});
   }
 
   /* -------------------------------------------------------------------- utils */
@@ -149,22 +172,61 @@
     return null;
   }
 
+  function friendly(error, retryAfterSeconds, opts) {
+    var flow = self.BGDQSConnectFlow;
+    if (flow && flow.friendlyError) return flow.friendlyError(error, retryAfterSeconds, opts);
+    return null;
+  }
+
+  function isDiscarded(token) {
+    return !!(token && state.discarded[token]);
+  }
+
   /* ------------------------------------------------------------------ render */
 
   function currentMode() {
     return state.settings && state.settings.storageMode === 'sync' ? 'cloud' : 'local';
   }
 
+  function setStep(name) {
+    var changed = state.lastStep !== name;
+    state.lastStep = name;
+    els.stepToken.classList.toggle('hidden', name !== 'token');
+    els.stepUser.classList.toggle('hidden', name !== 'user');
+    if (!changed) return;
+    if (name === 'user') {
+      els.openSite.classList.toggle('hidden', !!els.username.value);
+      if (els.username.value) els.start.focus();
+      else els.username.focus();
+      // One silent detection attempt per popup lifetime: the active Backloggd
+      // tab can prefill the username (bgd_qs_get_username, content script).
+      if (!detectAttempted && !els.username.value) {
+        detectAttempted = true;
+        prefillUsername().then(function (detected) {
+          if (detected) {
+            els.openSite.classList.toggle('hidden', !!els.username.value);
+            if (document.activeElement === els.username) els.start.focus();
+          }
+        });
+      }
+    } else if (name === 'token') {
+      // Move focus to the first actionable control of the step.
+      els.copy.focus();
+    }
+  }
+
   // The wizard step depends on whether a challenge is pending. The pending
   // challenge lives in storage (the service worker clears it on verify,
   // disconnect, or replacement), so a reopened popup resumes exactly where
-  // the user left off instead of dropping the token they already pasted.
+  // the user left off instead of dropping the token they already placed.
   function showWizard() {
     els.main.classList.add('hidden');
     els.wizard.classList.remove('hidden');
     els.disconnect.classList.add('hidden');
     var pending = (state.status && state.status.pending) || null;
-    if (state.pendingToken && pending && pending.expiresAt && Date.now() > pending.expiresAt) {
+    if (state.pendingToken && pending && pending.token === state.pendingToken &&
+        pending.expiresAt && Date.now() > pending.expiresAt) {
+      // Expired: neither carrier can use it; a fresh Start replaces it.
       state.pendingToken = null;
       state.pendingUsername = null;
     }
@@ -172,61 +234,153 @@
       showTokenStep(pending);
       return;
     }
-    if (state.manualMode) {
-      showUserStep();
-      return;
-    }
-    if (state.autoAttempted) {
-      // Already tried for this Cloud click: no silent second challenge.
-      showUserStep();
-      return;
-    }
-    // Automatic connect: detect the signed-in user on the active Backloggd
-    // tab, then write the token into the bio, verify and restore it. The
-    // manual wizard remains one click away (and is the failure fallback).
-    state.autoAttempted = true;
-    showConnectStep('Connecting...', 'Looking for your Backloggd tab...');
-    prefillUsername().then(function (username) {
-      if (state.pendingToken || state.manualMode) return; // the user moved on
-      if (username) autoConnect(username);
-      else showUserStep();
-    });
+    showUserStep();
+  }
+
+  function setLiveStatus(text, busy) {
+    els.connectStatus.textContent = text;
+    els.liveSpinner.classList.toggle('hidden', !busy);
   }
 
   function showTokenStep(pending) {
-    var exp = pending && pending.expiresAt;
-    els.token.textContent = state.pendingToken;
-    els.profileLink.href = 'https://backloggd.com/settings';
-    els.expiry.textContent = exp
-      ? 'Token expires ' + formatTime(exp) + ' and is single use.'
+    var token = state.pendingToken || '';
+    var mine = pending && pending.token === token ? pending : null;
+    els.token.textContent = token;
+    els.instructToken.textContent = token;
+    els.newlistLink.href = listsPageUrl(mine && mine.username);
+    els.profileLink.href = SETTINGS_URL;
+    els.expiry.textContent = mine && mine.expiresAt
+      ? 'Token expires ' + formatTime(mine.expiresAt) + ' and is single use.'
       : 'The token is single use and expires after 15 minutes.';
-    if (state.autoFailReason) {
-      els.autoFail.textContent = state.autoFailReason
-        + ' Refresh your Backloggd tab(s), then flip Local and Cloud to retry automatically.';
+    els.copy.disabled = !token;
+    setStep('token');
+    // Resume or start the automatic list check exactly once per token:
+    // re-renders (loadAll after saves) must not restart a finished or
+    // in-flight run behind the user's back. The guards are token-scoped so a
+    // freshly adopted token always gets its own run.
+    if (run.phase === 'running' && run.token === token) return;
+    if ((run.phase === 'failed' || run.phase === 'success') && run.token === token) {
+      if (run.phase === 'failed') renderRunFailure();
+      return;
+    }
+    startListRun(token);
+  }
+
+  function showUserStep() {
+    setStep('user');
+  }
+
+  /* ------------------------------------------------- connect runs (2.3.0) */
+
+  function onRunStatus(stage, info) {
+    if (run.phase !== 'running') return;
+    var flow = self.BGDQSConnectFlow;
+    setLiveStatus(flow ? flow.statusText(stage, info) : 'Working...', true);
+  }
+
+  function beginRun(kind, token) {
+    run.token = token;
+    run.phase = 'running';
+    run.gen += 1;
+    var myGen = run.gen;
+    run.failText = '';
+    run.failCode = '';
+    els.retry.classList.add('hidden');
+    if (run.controller.degraded()) {
+      // Build mismatch (background/v2-connect.js not loaded): say why the
+      // automatic polling/relay is unavailable instead of failing silently.
+      els.autoFail.textContent = 'Automatic list checking is unavailable in this '
+        + 'build (reload the extension). Create the list, then use the check below.';
       els.autoFail.classList.remove('hidden');
     } else {
       els.autoFail.classList.add('hidden');
     }
-    els.stepUser.classList.add('hidden');
-    els.stepConnect.classList.add('hidden');
-    els.stepToken.classList.remove('hidden');
+    setLiveStatus('Checking Backloggd...', true);
+    var promise = kind === 'bio'
+      ? run.controller.runBio(token)
+      : run.controller.runList(token);
+    promise.then(function (res) {
+      if (myGen !== run.gen || run.token !== token || run.phase !== 'running') return; // superseded
+      if (res && res.ok) onRunSuccess(res, kind);
+      else onRunFailure(res, kind);
+    }).catch(function () {
+      // The controller never rejects; belt and braces so a stray throw can
+      // never kill the wizard as an unhandled rejection.
+      if (run.phase === 'running') onRunFailure({ error: 'verify_failed' }, kind);
+    });
   }
 
-  function showUserStep() {
-    els.stepToken.classList.add('hidden');
-    els.stepConnect.classList.add('hidden');
-    els.stepUser.classList.remove('hidden');
-    els.openSite.classList.toggle('hidden', !!els.username.value);
-    if (els.username.value) els.start.focus();
-    else els.username.focus();
+  function startListRun(token) {
+    if (!token || (run.phase === 'running' && run.token === token)) return;
+    beginRun('list', token);
   }
 
-  function showConnectStep(title, statusText) {
-    els.stepUser.classList.add('hidden');
-    els.stepToken.classList.add('hidden');
-    els.stepConnect.classList.remove('hidden');
-    els.connectTitle.textContent = title;
-    els.connectStatus.textContent = statusText || '';
+  function startBioRun(token) {
+    if (!token) return;
+    if (run.phase === 'running' && run.token === token) {
+      // The user explicitly chose the bio fallback: it takes over from
+      // the automatic list check instead of being silently dropped.
+      run.controller.cancel();
+    }
+    beginRun('bio', token);
+  }
+
+  function onRunFailure(res, kind) {
+    run.phase = 'failed';
+    var code = res && res.error ? String(res.error) : 'verify_failed';
+    run.failCode = code;
+    run.failText = friendly(code, res && res.retryAfterSeconds,
+      { carrier: kind === 'bio' ? 'bio' : 'list', hasToken: true })
+      || 'Connect failed (' + code + '). Try again, or use a different account.';
+    renderRunFailure();
+    // Refresh the adopted state: another surface (options page) may have
+    // replaced the challenge while this run was failing.
+    loadAll();
+  }
+
+  function renderRunFailure() {
+    if (run.phase !== 'failed') return;
+    els.autoFail.textContent = run.failText;
+    els.autoFail.classList.remove('hidden');
+    var flow = self.BGDQSConnectFlow;
+    var retryable = !(flow && flow.isTerminalError && flow.isTerminalError(run.failCode));
+    els.retry.classList.toggle('hidden', !retryable);
+    els.retry.textContent = run.controller.degraded() ? 'Verify now' : 'Try again';
+    setLiveStatus('Connect check stopped.', false);
+  }
+
+  function onRunSuccess(res, kind) {
+    run.phase = 'success';
+    var username = (res && res.username) || state.pendingUsername || '';
+    state.pendingToken = null;
+    state.pendingUsername = null;
+    state.wizardOpen = false;
+    setLiveStatus('', false);
+    showMsg(true, 'Connected as ' + username + '.');
+    showCleanup(kind, username);
+    send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
+      if (!setRes.ok) {
+        var text = friendly(setRes.error) || setRes.error || 'unknown error';
+        showMsg(false, 'Connected as ' + username + ', but turning on sync failed: ' + text + '.');
+      }
+      return loadAll();
+    }).catch(function () { /* the connect already succeeded; nothing to undo */ });
+  }
+
+  // Post-success hint: the carrier has served its purpose and can be removed
+  // (deep link included). Session-scoped: it reappears only after a connect
+  // in this popup lifetime.
+  function showCleanup(kind, username) {
+    if (kind === 'bio') {
+      els.cleanupText.textContent = 'Connected - you can delete the token from your bio now.';
+      els.cleanupLink.textContent = 'Open profile settings';
+      els.cleanupLink.href = SETTINGS_URL;
+    } else {
+      els.cleanupText.textContent = 'Connected - you can delete the test list now.';
+      els.cleanupLink.textContent = 'Open my lists';
+      els.cleanupLink.href = 'https://backloggd.com/u/' + encodeURIComponent(username || '') + '/lists';
+    }
+    els.cleanup.classList.remove('hidden');
   }
 
   // Ask the active tab's content script for the signed-in username so the
@@ -257,176 +411,6 @@
       } catch (_) { finish(null); }
       // Never let a sleeping tab hold the wizard hostage.
       setTimeout(function () { finish(null); }, 1500);
-    });
-  }
-
-  /* -------------------------------------------------- automatic connect */
-
-  // Sends a message to the active Backloggd tab; when that tab has no content
-  // script, tries every other tab and skips the ones that fail. tab.url is not
-  // readable without the tabs permission, so candidates are filtered only when
-  // Chrome exposes a url; sendMessage errors count as "not the site tab".
-  function tryTab(tab, message) {
-    return new Promise(function (resolve) {
-      if (!tab || typeof tab.id !== 'number') { resolve(null); return; }
-      try {
-        chrome.tabs.sendMessage(tab.id, message, function (response) {
-          if (chrome.runtime.lastError) { resolve(null); return; }
-          resolve(response && typeof response === 'object' ? response : { ok: false, reason: 'no_response' });
-        });
-      } catch (_) { resolve(null); }
-    });
-  }
-
-  function sendToBackloggdTab(message) {
-    return new Promise(function (resolve) {
-      var finish = function (res) { resolve(res || { ok: false, reason: 'no_site_tab' }); };
-      try {
-        chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-          var active = tabs && tabs[0];
-          tryTab(active, message).then(function (res) {
-            if (res) { finish(res); return; }
-            try {
-              chrome.tabs.query({}, function (all) {
-                var queue = (all || []).filter(function (t) {
-                  return t && t.id !== (active && active.id) &&
-                    (!t.url || t.url.indexOf('backloggd.com') !== -1);
-                });
-                var next = function (i) {
-                  if (i >= queue.length) { finish(null); return; }
-                  tryTab(queue[i], message).then(function (r) {
-                    if (r) finish(r);
-                    else next(i + 1);
-                  });
-                };
-                next(0);
-              });
-            } catch (_) { finish(null); }
-          });
-        });
-      } catch (_) { finish(null); }
-    });
-  }
-
-  function cancelAutoConnect() {
-    state.connectSeq++;
-    state.connecting = false;
-  }
-
-  // Raw server error codes read like log lines; translate the ones a user
-  // can act on. Unknown codes fall through to the raw text.
-  function friendlyConnectError(error, retryAfterSeconds) {
-    var code = String(error || '');
-    if (code === 'rate_limited') {
-      var mins = retryAfterSeconds > 0 ? Math.max(1, Math.round(retryAfterSeconds / 60)) : null;
-      return 'The server is limiting new tokens right now'
-        + (mins ? ' - try again in about ' + mins + ' minute' + (mins === 1 ? '' : 's') : '')
-        + (state.pendingToken
-          ? '. Your pending token below is still valid: verify it, or flip Local and Cloud to retry with it.'
-          : '.');
-    }
-    if (code === 'challenges_outstanding') {
-      return 'The server still holds an older pending token for your username; it expires within 15 minutes.';
-    }
-    if (code === 'challenge_expired') return 'The pending token has expired - start the challenge again.';
-    if (code === 'anubis_blocked') {
-      return 'Backloggd is bot-blocking the sync server from reading profiles right now. Try again in a few minutes'
-        + (state.pendingToken ? ' - your pending token below stays valid until it expires.' : '.');
-    }
-    return null;
-  }
-
-  function autoConnect(username, reuseToken) {
-    var seq = ++state.connectSeq;
-    state.connecting = true;
-    state.autoUsername = username;
-    var alive = function () { return seq === state.connectSeq; };
-    var setStatus = function (text) { if (alive()) els.connectStatus.textContent = text; };
-
-    var fail = function (message) {
-      if (!alive()) return;
-      state.connecting = false;
-      state.autoFailReason = message;
-      showMsg(false, message + ' Connect manually below.');
-      showWizard();
-    };
-
-    var bind = function (token) {
-      state.pendingUsername = username;
-      state.pendingToken = token;
-      setStatus('Adding the token to your Backloggd profile...');
-      // Tabs opened before the last extension reload still run old content
-      // scripts; the service worker (re)injects the current autobind script
-      // into every tab it can before the write.
-      return send({ type: 'qs2_injectAutobind' }).catch(function () {}).then(function () {
-        return sendToBackloggdTab({ type: 'bgd_qs_autobind_write', token: token, username: username });
-      }).then(function (write) {
-        if (!alive()) return;
-        if (!write || !write.ok) {
-          return fail('Could not update your Backloggd profile (' + ((write && write.reason) || 'no site tab') + ').');
-        }
-        state.autoWroteToken = token;
-        // Record the write so a later page load can self-heal an abandoned
-        // flow (popup died before verify/restore): the autobind content
-        // script strips the marker once no live pending challenge matches.
-        try {
-          chrome.storage.local.set({ bgd_qs2_autobind_marker: { token: token, username: username, at: Date.now() } });
-        } catch (_) { /* best effort: in-tab restore paths still apply */ }
-        setStatus('Verifying...');
-        return send({ type: 'qs2_verify', token: token }).then(function (verified) {
-          if (!alive()) return;
-          if (!verified.ok) return fail(verified.error || 'Verification failed.');
-          state.pendingToken = null;
-          state.connecting = false;
-          state.wizardOpen = false;
-          state.autoFailReason = null;
-          showMsg(true, 'Connected as ' + (verified.username || username) + '. Turning on sync...');
-          return send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
-            if (setRes.ok && setRes.settings) state.settings = setRes.settings;
-            if (!setRes.ok) {
-              showMsg(false, 'Connected as ' + (verified.username || username)
-                + ', but turning on sync failed: ' + (setRes.error || 'unknown error') + '.');
-            }
-            return loadAll().then(function () { restoreProfile(token, username); });
-          });
-        });
-      });
-    };
-
-    showConnectStep('Connecting as ' + username + '...',
-      reuseToken ? 'Reusing your pending token...' : 'Starting the challenge...');
-    if (reuseToken) {
-      return bind(reuseToken).catch(function () { fail('Could not connect automatically.'); });
-    }
-    send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
-      if (!alive()) return;
-      if (!response.ok) {
-        return fail(friendlyConnectError(response.error, response.retryAfterSeconds)
-          || (response.error || 'Could not start the challenge.'));
-      }
-      var challenge = response.challenge || response;
-      var token = challenge.token || '';
-      if (!token) return fail('The server did not return a token.');
-      return bind(token);
-    }).catch(function () { fail('Could not connect automatically.'); });
-  }
-
-  // Fire and forget: the connect is already complete, the bio cleanup must
-  // never block or undo it. Only a successful restore is reported.
-  function restoreProfile(token, username) {
-    if (!token) return;
-    sendToBackloggdTab({ type: 'bgd_qs_autobind_restore', token: token, username: username }).then(function (res) {
-      if (!res || !res.ok) return;
-      // ok:true covers restored:true and restored:false (marker already
-      // gone / bio changed since): either way nothing of ours is left.
-      try { chrome.storage.local.remove('bgd_qs2_autobind_marker'); } catch (_) { /* best effort */ }
-      if (res.restored === false) return;
-      if (state.autoWroteToken === token) state.autoWroteToken = null;
-      var base = els.status.textContent;
-      els.status.textContent = base + ' Profile restored.';
-      setTimeout(function () {
-        if (els.status.textContent === base + ' Profile restored.') els.status.textContent = base;
-      }, 4000);
     });
   }
 
@@ -476,13 +460,7 @@
         if (results[0].ok) state.settings = results[0].settings || results[0];
         if (results[1].ok) {
           state.status = results[1].status || results[1];
-          // Adopt a challenge that was started in a previous popup lifetime;
-          // drop the in-memory copy when the service worker no longer has one.
-          var pending = state.status && state.status.pending;
-          if (!boundUser()) {
-            state.pendingToken = pending && pending.token ? (state.pendingToken || pending.token) : null;
-            if (state.pendingToken && !state.pendingUsername) state.pendingUsername = pending.username || null;
-          }
+          adoptPending();
           // First load only: a stored challenge means the user is mid-connect
           // (the popup was closed on them) - resume the wizard. Later loads
           // keep whatever surface the user chose.
@@ -492,66 +470,82 @@
           }
         }
         render();
+      })
+      .catch(function () {
+        // Every caller treats this as a fire-and-forget refresh; a stray
+        // throw must not surface as an unhandled rejection (which would
+        // kill later UI updates in the popup's short lifetime).
       });
+  }
+
+  // The service worker's stored challenge is the single source of truth.
+  // Adopt it whenever it diverges from the popup's copy and no run is in
+  // flight: another surface (the options page, a newer popup) may have
+  // re-issued the challenge, and verifying a token the worker no longer
+  // holds would fail with no_pending_challenge. Discarded tokens are never
+  // re-adopted.
+  function adoptPending() {
+    var pending = (state.status && state.status.pending) || null;
+    if (run.controller && run.controller.isActive()) return;
+    if (pending && pending.token && !isDiscarded(pending.token)) {
+      if (state.pendingToken !== pending.token) {
+        state.pendingToken = pending.token;
+        run.phase = 'idle';
+        run.token = null;
+      }
+      if (!state.pendingUsername) state.pendingUsername = pending.username || null;
+    } else if (!pending || isDiscarded(pending.token)) {
+      if (state.pendingToken) {
+        state.pendingToken = null;
+        state.pendingUsername = null;
+      }
+    }
   }
 
   /* --------------------------------------------------------------------- mode */
 
+  function cancelRun() {
+    if (run.controller) run.controller.cancel();
+    run.phase = 'idle';
+    run.token = null;
+  }
+
   function applyMode(mode) {
     if (mode === 'sync' && !boundUser()) {
       clearMsg();
-      if (!state.wizardOpen) {
-        state.manualMode = false;
-        state.autoAttempted = false;
-        state.autoFailReason = null;
-        state.wizardOpen = true;
-        // A fresh Cloud click retries the automatic flow. An expired (or
-        // missing) pending token must not hold the wizard on the manual
-        // step, so it is discarded; a still-valid one is REUSED - the
-        // server rate-limits challenge issuance per hour, and retry
-        // cycles must not burn that budget. The stored challenge is read
-        // fresh from the service worker: the popup's cached status can be
-        // older than the last startChallenge.
-        send({ type: 'qs2_getStatus' }).then(function (st) {
-          if (st && st.ok) state.status = st.status || st;
-          var pending = (state.status && state.status.pending) || null;
-          var typed = els.username.value.trim();
-          var reusable = !!(state.pendingToken && pending && pending.expiresAt
-            && Date.now() < pending.expiresAt && state.pendingUsername
-            && (!typed || typed === state.pendingUsername));
-          if (reusable) {
-            state.autoAttempted = true;
-            autoConnect(state.pendingUsername, state.pendingToken);
-          } else {
-            state.pendingToken = null;
-            state.pendingUsername = null;
-            showWizard();
-          }
-        });
+      state.wizardOpen = true;
+      if (run.controller && run.controller.isActive()) {
+        showWizard();
         return;
       }
-      state.wizardOpen = true;
-      showWizard();
+      // Read the stored challenge fresh from the service worker: the popup's
+      // cached status can be older than the last startChallenge (issued by
+      // the options page). A still-valid, non-discarded token is reused - the
+      // server rate-limits challenge issuance per hour - while an expired
+      // (or missing) one is dropped. A failed run is NOT silently restarted:
+      // the token step keeps its Try again button.
+      guard(send({ type: 'qs2_getStatus' }).then(function (st) {
+        if (st && st.ok) state.status = st.status || st;
+        adoptPending();
+        showWizard();
+      }));
       return;
     }
     if (mode === 'local') {
       state.wizardOpen = false;
-      cancelAutoConnect();
-      if (state.autoWroteToken) {
-        restoreProfile(state.autoWroteToken, state.autoUsername);
-        state.autoWroteToken = null;
-      }
+      cancelRun();
     }
-    send({ type: 'qs2_setSettings', patch: { storageMode: mode } }).then(function (response) {
+    guard(send({ type: 'qs2_setSettings', patch: { storageMode: mode } }).then(function (response) {
       if (!response.ok) {
-        showMsg(false, response.error || 'Could not switch mode.');
+        var text = friendly(response.error) || response.error || 'Could not switch mode.';
+        showMsg(false, text);
         return loadAll();
       }
       if (response.settings) state.settings = response.settings;
       else state.settings.storageMode = mode;
       showMsg(true, mode === 'sync' ? 'Cloud sync is on.' : 'Local mode: ratings stay in this browser.');
       return loadAll();
-    });
+    }));
   }
 
   /* ------------------------------------------------------------------ connect */
@@ -564,95 +558,61 @@
       return;
     }
     els.start.disabled = true;
-    send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
+    guard(send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
       els.start.disabled = false;
       if (!response.ok) {
-        showMsg(false, friendlyConnectError(response.error, response.retryAfterSeconds)
-          || (response.error || 'Could not start the challenge.'));
+        var text = friendly(response.error, response.retryAfterSeconds) || response.error
+          || 'Could not start the challenge.';
+        showMsg(false, text);
         return;
       }
       var challenge = response.challenge || response;
       state.pendingUsername = username;
       state.pendingToken = challenge.token || '';
-      els.token.textContent = state.pendingToken;
-      els.profileLink.href = 'https://backloggd.com/settings';
-      els.expiry.textContent = challenge.expiresAt
-        ? 'Token expires ' + formatTime(challenge.expiresAt) + ' and is single use.'
-        : 'The token is single use and expires after 15 minutes.';
-      els.stepUser.classList.add('hidden');
-      els.stepToken.classList.remove('hidden');
+      delete state.discarded[state.pendingToken];
+      run.phase = 'idle';
+      run.token = null;
       clearMsg();
-    });
+      showWizard();
+    }));
   }
 
   // Back to the username step: the popup drops its copy of the pending
-  // token; the next Start overwrites the stored challenge (last writer
-  // wins), so the abandoned one simply expires unused.
+  // token and records the discard so a status refresh cannot adopt the
+  // abandoned challenge back; the next Start overwrites the stored one
+  // (last writer wins) and the abandoned one simply expires unused.
   function restartWizard() {
-    cancelAutoConnect();
-    if (state.autoWroteToken) {
-      restoreProfile(state.autoWroteToken, state.autoUsername);
-      state.autoWroteToken = null;
-    }
-    state.manualMode = true;
+    cancelRun();
+    if (state.pendingToken) state.discarded[state.pendingToken] = true;
     state.pendingToken = null;
     state.pendingUsername = null;
-    state.autoFailReason = null;
     clearMsg();
     showWizard();
-  }
-
-  function verify() {
-    var token = (state.pendingToken || '').trim();
-    if (!token) {
-      showMsg(false, 'Start the challenge first.');
-      return;
-    }
-    els.verify.disabled = true;
-    send({ type: 'qs2_verify', token: token }).then(function (response) {
-      els.verify.disabled = false;
-      if (!response.ok) {
-        showMsg(false, response.error || 'Verification failed. Is the token still visible on your profile?');
-        // A dead challenge (expired, consumed elsewhere, replaced) must not
-        // trap the wizard on the token step: reload state; the wizard re-derives
-        // its step from the service worker's pending challenge.
-        return loadAll();
-      }
-      state.pendingToken = null;
-      state.wizardOpen = false;
-      state.autoFailReason = null;
-      showMsg(true, 'Connected as ' + (response.username || state.pendingUsername) + '. Turning on sync...');
-      return send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
-        if (setRes.ok && setRes.settings) state.settings = setRes.settings;
-        if (!setRes.ok) {
-          showMsg(false, 'Connected as ' + (response.username || state.pendingUsername)
-            + ', but turning on sync failed: ' + (setRes.error || 'unknown error') + '.');
-        }
-        return loadAll().then(function () {
-          // The token has served its purpose (single use): remove the marker
-          // from the bio whether this popup wrote it automatically or the
-          // user pasted it. Restore only strips an exact marker line.
-          restoreProfile(token, response.username || state.pendingUsername || state.autoUsername);
-          state.autoWroteToken = null;
-        });
-      });
-    });
   }
 
   function copyToken() {
     var text = state.pendingToken || els.token.textContent || '';
     if (!text) return;
     var done = function () {
-      showMsg(true, 'Token copied. Paste it on your public profile.');
+      showMsg(true, 'Token copied. Paste it as the title of a new public list.');
     };
     var fail = function () {
-      // Fallback for clipboard API restrictions: select the text instead.
-      var range = document.createRange();
-      range.selectNodeContents(els.token);
-      var selection = window.getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-      showMsg(true, 'Copy manually: the token is selected.');
+      // Fallback for clipboard API restrictions: select the text (and try the
+      // deprecated exec path once) instead of failing silently.
+      try {
+        var range = document.createRange();
+        range.selectNodeContents(els.token);
+        var selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        var copied = false;
+        try { copied = !!document.execCommand('copy'); } catch (_) { copied = false; }
+        showMsg(true, copied
+          ? 'Token copied (via selection fallback).'
+          : 'Copy manually: the token is selected - press Ctrl+C.');
+      } catch (_) {
+        showMsg(false, 'Could not copy - select the token and press Ctrl+C.');
+      }
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, fail);
@@ -678,30 +638,35 @@
       return;
     }
     disarmDisconnect();
-    send({ type: 'qs2_disconnect' }).then(function (response) {
+    guard(send({ type: 'qs2_disconnect' }).then(function (response) {
       if (!response.ok) {
-        showMsg(false, response.error || 'Could not disconnect.');
+        var text = friendly(response.error) || response.error || 'Could not disconnect.';
+        showMsg(false, text);
         return;
       }
       state.status = null;
       state.wizardOpen = false;
+      state.discarded = {};
+      cancelRun();
+      els.cleanup.classList.add('hidden');
       showMsg(true, 'Disconnected.');
       return loadAll();
-    });
+    }));
   }
 
   /* ---------------------------------------------------------------- settings */
 
   function saveSetting(patch, successText) {
-    return send({ type: 'qs2_setSettings', patch: patch }).then(function (response) {
+    return guard(send({ type: 'qs2_setSettings', patch: patch }).then(function (response) {
       if (!response.ok) {
-        showMsg(false, response.error || 'Could not save.');
+        var text = friendly(response.error) || response.error || 'Could not save.';
+        showMsg(false, text);
         return loadAll();
       }
       if (response.settings) state.settings = response.settings;
       if (successText) showMsg(true, successText);
       return loadAll();
-    });
+    }));
   }
 
   /* -------------------------------------------------------------------- init */
@@ -709,23 +674,52 @@
   function init() {
     els.version.textContent = manifestVersion();
 
+    // The connect run controller: QS2Connect (background/v2-connect.js) drives
+    // the two-reader verify when this build ships it; without it the controller
+    // degrades to a single direct verify (the UI says so). If even the flow
+    // module itself is missing, a minimal inline fallback keeps the popup
+    // alive (plain verifies, no statuses, no relay).
+    run.controller = self.BGDQSConnectFlow
+      ? self.BGDQSConnectFlow.createController({
+        send: send,
+        connectApi: self.QS2Connect || null,
+        onStatus: onRunStatus
+      })
+      : (function () {
+        function direct(message, via) {
+          return send(message).then(function (r) {
+            return r && r.ok
+              ? { ok: true, username: r.username, via: via }
+              : { ok: false, error: (r && r.error) || 'verify_failed' };
+          });
+        }
+        return {
+          runList: function (token) { return direct({ type: 'qs2_verify', token: token, carrier: 'list_title' }, 'read_a'); },
+          runBio: function (token) { return direct({ type: 'qs2_verify', token: token }, 'bio'); },
+          cancel: function () {},
+          isActive: function () { return false; },
+          degraded: function () { return true; }
+        };
+      })();
+
     els.modeLocal.addEventListener('click', function () { applyMode('local'); });
     els.modeCloud.addEventListener('click', function () { applyMode('sync'); });
     els.start.addEventListener('click', startChallenge);
     els.username.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') startChallenge();
     });
-    els.connectManual.addEventListener('click', function () {
-      cancelAutoConnect();
-      state.manualMode = true;
-      showWizard();
-    });
     els.openSite.addEventListener('click', function () {
       try { chrome.tabs.create({ url: 'https://backloggd.com/' }); } catch (_) { /* popup closing */ }
     });
     els.copy.addEventListener('click', copyToken);
+    els.retry.addEventListener('click', function () {
+      if (run.phase === 'running') return;
+      startListRun(state.pendingToken || '');
+    });
+    els.verifyBio.addEventListener('click', function () {
+      startBioRun(state.pendingToken || '');
+    });
     els.restart.addEventListener('click', restartWizard);
-    els.verify.addEventListener('click', verify);
     els.disconnect.addEventListener('click', disconnect);
     els.share.addEventListener('change', function () {
       saveSetting({ shareEnabled: els.share.checked },

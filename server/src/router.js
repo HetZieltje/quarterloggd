@@ -2,6 +2,11 @@
 //
 //   POST   /v1/challenge                  unauthenticated (rate-limited)
 //   POST   /v1/verify                     signed-proved by challenge keypair
+//   POST   /v1/verify-pow/begin           relayed Read B: issue the Anubis
+//                                          challenge for the extension to solve
+//   POST   /v1/verify-pow/complete        relayed Read B: redeem the solution,
+//                                          read the target, bind (or retryable
+//                                          503 anubis_blocked)
 //   GET    /v1/me                         signed, owner-scoped
 //   PATCH  /v1/me                         signed, owner-scoped
 //   GET    /v1/ratings?cursor=..&since=.. signed, owner-scoped
@@ -11,13 +16,18 @@
 //   DELETE /v1/account                    signed, owner-scoped
 //   GET    /v1/users/{username}/ratings   READ TIER (anonymous or signed)
 //
-// Every endpoint except /v1/challenge and the anonymous read tier requires a
-// signed request (section 5.2). OPTIONS preflight is answered everywhere.
+// Every endpoint except /v1/challenge, /v1/verify, the verify-pow pair and
+// the anonymous read tier requires a signed request (section 5.2). OPTIONS
+// preflight is answered everywhere.
 
 import { jsonError, preflight } from './http.js';
 import { authenticate, hasSigningHeaders } from './auth.js';
 import { handleChallenge } from './handlers/challenge.js';
 import { handleVerify } from './handlers/verify.js';
+import {
+  handleVerifyPowBegin,
+  handleVerifyPowComplete,
+} from './handlers/verify-pow.js';
 import { handleGetMe, handlePatchMe } from './handlers/me.js';
 import {
   handleGetRatings,
@@ -55,6 +65,11 @@ export async function route(request, env, ctx) {
   }
   if (segments.length === 2 && segments[1] === 'verify' && method === 'POST') {
     return handleVerify(request, env, now);
+  }
+  if (segments.length === 3 && segments[1] === 'verify-pow' && method === 'POST') {
+    if (segments[2] === 'begin') return handleVerifyPowBegin(request, env, now);
+    if (segments[2] === 'complete') return handleVerifyPowComplete(request, env, now);
+    return jsonError('not_found', request, env, 404);
   }
 
   // ---- Anonymous read tier (signed devices get the higher limit tier) ----

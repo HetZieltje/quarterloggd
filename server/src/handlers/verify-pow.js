@@ -1,0 +1,354 @@
+// POST /v1/verify-pow/begin + /complete (release 2.3.0 "two-reader verify":
+// the relayed Read B).
+//
+// The bio surfaces and the turbo list search sit behind Anubis per-surface
+// policy: the Worker cannot solve the proof-of-work itself (10 ms CPU), so
+// the EXTENSION solves it and the worker redeems the solution in ONE
+// invocation (see anubis.js). Two calls, both gated like /v1/verify:
+//
+//   begin    { token, deviceId, signature, carrier? }
+//         -> { challenge: { id, randomData, difficulty }, anubisVersion }
+//            The worker fetches the pinned target page (list:
+//            /u/<key>/list/<token-lowercase>/ ; bio: /u/<key>/), receives
+//            challenge #1 and stores it on the challenge row. NO cookies in
+//            the response.
+//
+//   complete { token, deviceId, signature, carrier?, pow: { id, nonce,
+//              response, elapsedTimeMs } } -> { userId, username }
+//            Garbage is rejected locally BEFORE any Backloggd fetch (the
+//            stored random data must hash with the given nonce to a hex
+//            string with the stored difficulty of leading zeros), the
+//            solution is spent atomically (pow_spent NULL -> 1; zero rows
+//            changed -> 409 double-submit), then the worker redeems the
+//            solution and reads the target page. Verdict + consumption +
+//            binding are exactly the /v1/verify semantics (shared tail in
+//            handlers/verify.js).
+//
+// Any Anubis failure is retryable 503 anubis_blocked (retry-after: 5): the
+// extension still holds a solvable position and re-begins. The clearance
+// cookie never leaves the invocation; nothing Anubis-related is persisted
+// beyond the public challenge parameters.
+
+import { json, jsonError, MAX_UNAUTH_BODY_BYTES } from '../http.js';
+import { readJsonBody } from '../auth.js';
+import { sha256HexOfString } from '../canonical.js';
+import { ANUBIS_PAGE_RE, parseChallengePage, redeemAndFetch } from '../anubis.js';
+import {
+  baseUrl,
+  extractCanonicalUsername,
+  extractListInfo,
+  extractOwnedText,
+  userAgent,
+} from '../fetcher.js';
+import {
+  VERIFY_CARRIERS,
+  finalizeBinding,
+  gateFetchBudget,
+  gateVerify,
+  gateVerifyPerIp,
+  precheckBinding,
+  unverifyUsernameKey,
+} from './verify.js';
+
+const POW_RESPONSE_RE = /^[0-9a-f]{64}$/;
+const POW_NONCE_RE = /^\d{1,20}$/;
+
+/** The pinned target page for a carrier (always worker-chosen). */
+function targetUrlFor(env, carrier, usernameKey, token) {
+  const base = baseUrl(env);
+  if (carrier === 'list_title') {
+    return base + '/u/' + encodeURIComponent(usernameKey) + '/list/' + encodeURIComponent(token.toLowerCase()) + '/';
+  }
+  return base + '/u/' + encodeURIComponent(usernameKey) + '/';
+}
+
+function logRun(fields) {
+  // Structured, username-free: challenge ids and Anubis versions only. Never
+  // cookies, never page HTML.
+  console.log(JSON.stringify({ event: 'anubis_pow', ...fields }));
+}
+
+/** Shared body parsing + gate ordering for both relayed routes. */
+async function gateRelayed(request, env, now) {
+  // Cheap per-IP counter in addition to the signature gate (before any body
+  // parsing or D1 challenge lookup).
+  const ipGate = await gateVerifyPerIp(request, env, now);
+  if (ipGate.error) return { error: ipGate.error };
+  const ip = ipGate.ip;
+
+  const read = await readJsonBody(request, MAX_UNAUTH_BODY_BYTES);
+  if (!read.ok) {
+    return {
+      error: read.tooLarge
+        ? jsonError('body_too_large', request, env, 413)
+        : jsonError('invalid_json', request, env, 400),
+    };
+  }
+  const body = read.value;
+  if (body == null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: jsonError('invalid_body', request, env, 400) };
+  }
+
+  const carrier = body.carrier === undefined ? 'bio' : body.carrier;
+  if (!VERIFY_CARRIERS.includes(carrier)) {
+    return { error: jsonError('invalid_carrier', request, env, 400) };
+  }
+
+  // Signature gate FIRST: identical canonical string and key as /v1/verify.
+  const gated = await gateVerify(request, env, now, body);
+  if (gated.error) return { error: gated.error };
+
+  return { ip, carrier, body, ...gated };
+}
+
+export async function handleVerifyPowBegin(request, env, now) {
+  const db = env.DB;
+  const gate = await gateRelayed(request, env, now);
+  if (gate.error) return gate.error;
+  const { ip, carrier, token, deviceId, challenge, pubkeyJwk } = gate;
+  const usernameKey = challenge.username_key;
+
+  // Device conflict pre-check before the outbound fetch (same rules, same
+  // order as /v1/verify).
+  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  if (!pre.ok) {
+    return jsonError(pre.response.code, request, env, pre.response.status);
+  }
+
+  // Outbound-fetch budget: begin spends one fetch on the challenge page.
+  const budget = await gateFetchBudget(request, env, now, ip);
+  if (budget.error) return budget.error;
+
+  // Fetch the pinned target page to receive challenge #1. Worker-issued
+  // exclusively: the pass validates the challenge against the PASSING
+  // request's policy hash, and complete re-fetches in the same invocation,
+  // so both contexts match.
+  const targetUrl = targetUrlFor(env, carrier, usernameKey, token);
+  let res;
+  let html = null;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'GET',
+      headers: {
+        'user-agent': userAgent(env),
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'accept-language': 'en-US,en;q=0.9',
+      },
+      redirect: 'follow',
+      cache: 'no-store', // never persisted, never cached
+    });
+    if (res.status === 200) html = await res.text();
+  } catch {
+    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+  }
+
+  if (res.status === 404) {
+    // Only a resolving miss counts (see /v1/verify: a bare 404 is not a
+    // rename signal). For the list carrier this is "list not visible yet".
+    return jsonError('token_not_found', request, env, 404);
+  }
+  if (res.status !== 200) {
+    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+  }
+
+  const parsed = parseChallengePage(html);
+  if (!parsed) {
+    if (ANUBIS_PAGE_RE.test(html)) {
+      // An Anubis page whose challenge could not be parsed (format drift):
+      // retryable, and NEVER parsed as content.
+      logRun({ phase: 'begin', carrier, outcome: 'unparseable_challenge' });
+      return jsonError('anubis_blocked', request, env, 503, {}, { 'retry-after': '5' });
+    }
+    // Real content instead of a challenge: nothing to solve here - the
+    // extension should use the plain /v1/verify read path instead.
+    return jsonError('anubis_not_required', request, env, 409);
+  }
+
+  // Persist the challenge for complete's local sanity + atomic spend.
+  // Overwriting (and resetting pow_spent) is safe: only the newest solution
+  // is redeemable, and a spent row with an unconsumed token is exactly the
+  // failed-complete state a re-begin must recover from.
+  const stored = await db
+    .prepare(
+      `UPDATE verify_challenges
+       SET pow_id = ?, pow_random_data = ?, pow_difficulty = ?, pow_spent = NULL
+       WHERE token = ? AND used_at IS NULL`,
+    )
+    .bind(parsed.challenge.id, parsed.challenge.randomData, parsed.challenge.difficulty, token)
+    .run();
+  if (!stored.meta || stored.meta.changes === 0) {
+    return jsonError('token_used', request, env, 409);
+  }
+
+  logRun({
+    phase: 'begin',
+    carrier,
+    difficulty: parsed.challenge.difficulty,
+    anubisVersion: parsed.anubisVersion,
+  });
+
+  return json(
+    {
+      challenge: {
+        id: parsed.challenge.id,
+        randomData: parsed.challenge.randomData,
+        difficulty: parsed.challenge.difficulty,
+      },
+      anubisVersion: parsed.anubisVersion,
+    },
+    request,
+    env,
+    200,
+  );
+}
+
+export async function handleVerifyPowComplete(request, env, now) {
+  const db = env.DB;
+  const gate = await gateRelayed(request, env, now);
+  if (gate.error) return gate.error;
+  const { ip, carrier, token, deviceId, challenge, pubkeyJwk, body } = gate;
+  const usernameKey = challenge.username_key;
+
+  // The solution to redeem.
+  const pow = body && typeof body.pow === 'object' && !Array.isArray(body.pow) ? body.pow : null;
+  if (
+    !pow ||
+    typeof pow.id !== 'string' ||
+    !pow.id ||
+    typeof pow.nonce !== 'string' ||
+    !POW_NONCE_RE.test(pow.nonce) ||
+    typeof pow.response !== 'string' ||
+    !POW_RESPONSE_RE.test(pow.response)
+  ) {
+    return jsonError('invalid_pow', request, env, 400);
+  }
+
+  // The row must carry a begin-issued challenge.
+  const row = await db
+    .prepare(
+      'SELECT pow_id, pow_random_data, pow_difficulty FROM verify_challenges WHERE token = ?',
+    )
+    .bind(token)
+    .first();
+  if (!row || !row.pow_id || !row.pow_random_data || row.pow_difficulty == null) {
+    return jsonError('pow_not_issued', request, env, 409);
+  }
+
+  // Local sanity BEFORE spending any Backloggd fetch: the claimed response
+  // must BE sha256(stored random data + nonce), and that digest must carry
+  // the stored difficulty of leading zero hex digits, for the stored
+  // challenge id. Garbage never reaches Backloggd.
+  const digest = await sha256HexOfString(row.pow_random_data + pow.nonce);
+  if (
+    pow.id !== row.pow_id ||
+    pow.response !== digest ||
+    !digest.startsWith('0'.repeat(row.pow_difficulty))
+  ) {
+    return jsonError('invalid_pow', request, env, 400);
+  }
+
+  // Atomic single-use spend of the solution: NULL -> 1, zero rows changed
+  // means it was already redeemed (double submit).
+  const spent = await db
+    .prepare('UPDATE verify_challenges SET pow_spent = 1 WHERE token = ? AND pow_spent IS NULL')
+    .bind(token)
+    .run();
+  if (!spent.meta || spent.meta.changes === 0) {
+    return jsonError('pow_already_spent', request, env, 409);
+  }
+
+  // Device conflict pre-check before the outbound fetches.
+  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  if (!pre.ok) {
+    return jsonError(pre.response.code, request, env, pre.response.status);
+  }
+
+  // Outbound-fetch budget: complete is 3 fetches (challenge, pass, target).
+  const budget = await gateFetchBudget(request, env, now, ip);
+  if (budget.error) return budget.error;
+
+  const targetUrl = targetUrlFor(env, carrier, usernameKey, token);
+  const result = await redeemAndFetch({
+    env,
+    targetUrl,
+    pow: {
+      id: pow.id,
+      nonce: pow.nonce,
+      response: pow.response,
+      elapsedTimeMs: pow.elapsedTimeMs,
+    },
+  });
+
+  const failAnubis = () => {
+    logRun({ phase: 'complete', carrier, outcome: 'anubis_blocked', reason: result.reason, anubisVersion: result.anubisVersion });
+    // The extension holds a solvable position: it re-begins.
+    return jsonError('anubis_blocked', request, env, 503, {}, { 'retry-after': '5' });
+  };
+
+  if (!result.ok) {
+    if (result.reason === 'network') {
+      logRun({ phase: 'complete', carrier, outcome: 'network_error', anubisVersion: result.anubisVersion });
+      return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+    }
+    if (result.reason === 'no_challenge' && result.status === 404) {
+      // The cleared origin answered 404 for the pinned target: the list is
+      // not public yet / the profile does not resolve. Not a rename signal.
+      logRun({ phase: 'complete', carrier, outcome: 'not_found', anubisVersion: result.anubisVersion });
+      return jsonError('token_not_found', request, env, 404);
+    }
+    return failAnubis();
+  }
+
+  if (result.status !== 200) {
+    if (result.status === 404) {
+      logRun({ phase: 'complete', carrier, outcome: 'not_found', anubisVersion: result.anubisVersion });
+      return jsonError('token_not_found', request, env, 404);
+    }
+    logRun({ phase: 'complete', carrier, outcome: 'http_' + result.status, anubisVersion: result.anubisVersion });
+    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+  }
+
+  // Verdict from the fetched page - the same owned-text rules as /v1/verify.
+  let canonicalUsername = null;
+  if (carrier === 'list_title') {
+    const info = extractListInfo(result.html);
+    if (info.owner && info.owner.toLowerCase() !== usernameKey) {
+      // The list page resolves under a different owner: the pinned username
+      // now belongs to someone else.
+      await unverifyUsernameKey(db, usernameKey);
+      logRun({ phase: 'complete', carrier, outcome: 'username_changed', anubisVersion: result.anubisVersion });
+      return jsonError('username_changed', request, env, 409, {
+        canonicalUsername: info.owner,
+      });
+    }
+    if (info.title && !info.title.toLowerCase().includes(token.toLowerCase())) {
+      // The page resolved but its title is not the token: never consume.
+      logRun({ phase: 'complete', carrier, outcome: 'title_mismatch', anubisVersion: result.anubisVersion });
+      return jsonError('token_not_found', request, env, 404);
+    }
+    canonicalUsername = info.owner || null;
+  } else {
+    if (!extractOwnedText(result.html, usernameKey).includes(token)) {
+      logRun({ phase: 'complete', carrier, outcome: 'token_absent', anubisVersion: result.anubisVersion });
+      return jsonError('token_not_found', request, env, 404);
+    }
+    canonicalUsername = extractCanonicalUsername(result.html) || null;
+  }
+
+  logRun({ phase: 'complete', carrier, outcome: 'verified', anubisVersion: result.anubisVersion });
+
+  return finalizeBinding({
+    request,
+    env,
+    now,
+    db,
+    token,
+    usernameKey,
+    challenge,
+    deviceId,
+    canonicalUsername,
+    existingUser: pre.existingUser,
+    existingDevice: pre.existingDevice,
+    deviceUser: pre.deviceUser,
+  });
+}
