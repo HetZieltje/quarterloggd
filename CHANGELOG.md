@@ -1,5 +1,19 @@
 ## v2 - unreleased
 
+### Fixed
+
+- (2.1.1) A failed automatic connect no longer traps the wizard on the manual
+  token step: the failure reason stays visible there, and a fresh Cloud click
+  always retries the automatic flow (a stale pending token is discarded and
+  startChallenge replaces it).
+- (2.1.1) Tabs opened before an extension reload keep running the previous
+  version's content scripts, which made the automatic connect fail with "no
+  site tab". The service worker now (re)injects the current autobind script
+  into open tabs on install/update and before every automatic write
+  (`chrome.scripting`, new `scripting` permission + explicit backloggd.com
+  host permission); the script is inert outside backloggd.com and on repeat
+  injections.
+
 ### Added
 
 - Automatic Cloud connect (2.1.0): clicking Cloud with a Backloggd tab open detects the signed-in

@@ -36,6 +36,7 @@
     stepUser: $('pp-step-user'),
     stepConnect: $('pp-step-connect'),
     stepToken: $('pp-step-token'),
+    autoFail: $('pp-auto-fail'),
     connectTitle: $('pp-connect-title'),
     connectStatus: $('pp-connect-status'),
     connectManual: $('pp-connect-manual'),
@@ -60,10 +61,14 @@
     // stored challenge is pending (reopened popup resumes the flow) and while
     // the user is in the wizard; an explicit Local click clears it.
     wizardOpen: false,
-    // The automatic flow is skipped once the user chooses the manual wizard
-    // (or after a failed automatic attempt): showWizard then stays on the
-    // user/token step instead of starting a new challenge.
+    // The automatic flow is skipped once the user chooses the manual wizard:
+    // showWizard then stays on the user/token step instead of starting a new
+    // challenge. A failed automatic attempt does NOT set this - a fresh Cloud
+    // click must retry automatically.
     manualMode: false,
+    // Why the last automatic attempt failed, shown on the manual token step
+    // until the user restarts, a retry succeeds, or a fresh Cloud click.
+    autoFailReason: null,
     // One automatic attempt per Cloud click: a later render must not start a
     // second challenge behind the user's back.
     autoAttempted: false,
@@ -195,6 +200,13 @@
     els.expiry.textContent = exp
       ? 'Token expires ' + formatTime(exp) + ' and is single use.'
       : 'The token is single use and expires after 15 minutes.';
+    if (state.autoFailReason) {
+      els.autoFail.textContent = state.autoFailReason
+        + ' Refresh your Backloggd tab(s), then flip Local and Cloud to retry automatically.';
+      els.autoFail.classList.remove('hidden');
+    } else {
+      els.autoFail.classList.add('hidden');
+    }
     els.stepUser.classList.add('hidden');
     els.stepConnect.classList.add('hidden');
     els.stepToken.classList.remove('hidden');
@@ -311,7 +323,7 @@
     var fail = function (message) {
       if (!alive()) return;
       state.connecting = false;
-      state.manualMode = true;
+      state.autoFailReason = message;
       showMsg(false, message + ' Connect manually below.');
       showWizard();
     };
@@ -326,7 +338,12 @@
       state.pendingUsername = username;
       state.pendingToken = token;
       setStatus('Adding the token to your Backloggd profile...');
-      return sendToBackloggdTab({ type: 'bgd_qs_autobind_write', token: token, username: username }).then(function (write) {
+      // Tabs opened before the last extension reload still run old content
+      // scripts; the service worker (re)injects the current autobind script
+      // into every tab it can before the write.
+      return send({ type: 'qs2_injectAutobind' }).catch(function () {}).then(function () {
+        return sendToBackloggdTab({ type: 'bgd_qs_autobind_write', token: token, username: username });
+      }).then(function (write) {
         if (!alive()) return;
         if (!write || !write.ok) {
           return fail('Could not update your Backloggd profile (' + ((write && write.reason) || 'no site tab') + ').');
@@ -339,6 +356,7 @@
           state.pendingToken = null;
           state.connecting = false;
           state.wizardOpen = false;
+          state.autoFailReason = null;
           showMsg(true, 'Connected as ' + (verified.username || username) + '. Turning on sync...');
           return send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
             if (setRes.ok && setRes.settings) state.settings = setRes.settings;
@@ -437,6 +455,13 @@
       if (!state.wizardOpen) {
         state.manualMode = false;
         state.autoAttempted = false;
+        // A fresh Cloud click always retries the automatic flow: a pending
+        // token from an earlier attempt (automatic and failed, or a manual
+        // challenge that was never verified) must not hold the wizard on the
+        // manual step. startChallenge overwrites the stored challenge.
+        state.pendingToken = null;
+        state.pendingUsername = null;
+        state.autoFailReason = null;
       }
       state.wizardOpen = true;
       showWizard();
@@ -504,6 +529,7 @@
     state.manualMode = true;
     state.pendingToken = null;
     state.pendingUsername = null;
+    state.autoFailReason = null;
     clearMsg();
     showWizard();
   }
@@ -526,6 +552,7 @@
       }
       state.pendingToken = null;
       state.wizardOpen = false;
+      state.autoFailReason = null;
       showMsg(true, 'Connected as ' + (response.username || state.pendingUsername) + '. Turning on sync...');
       return send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
         if (setRes.ok && setRes.settings) state.settings = setRes.settings;

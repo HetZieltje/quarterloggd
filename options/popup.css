@@ -107,6 +107,7 @@ body {
 .pp-wizard { margin-top: 10px; }
 .pp-hint { margin: 0 0 6px; font-size: 12px; color: var(--pp-muted); }
 .pp-exp { margin-top: 6px; }
+.pp-warn { color: var(--pp-err); }
 
 /* Automatic connect step: a small spinning ring while the extension talks to
    the Backloggd tab, the sync server and back. */

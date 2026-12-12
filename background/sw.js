@@ -395,6 +395,34 @@
     return { ok: true, ratings: ratings, cached: false };
   }
 
+  // (Re)inject the current autobind content script into every open tab.
+  // Tabs opened before an extension reload keep running the content scripts
+  // of the previously loaded version; without this, the automatic connect
+  // cannot reach them. Tabs it cannot script (other origins, extension
+  // pages, discarded tabs) are skipped silently - v2-autobind.js itself is
+  // inert outside backloggd.com and on repeat injections.
+  async function injectAutobind() {
+    if (!chrome.scripting || !chrome.tabs) return { ok: false, error: 'no_scripting' };
+    let tabs = [];
+    try {
+      tabs = await chrome.tabs.query({});
+    } catch (err) {
+      return { ok: false, error: 'tabs_query_failed' };
+    }
+    let injected = 0;
+    for (const tab of tabs) {
+      if (typeof tab.id !== 'number' || tab.id < 0) continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['content/v2-autobind.js'],
+        });
+        injected++;
+      } catch (_) { /* not a scriptable origin */ }
+    }
+    return { ok: true, injected: injected };
+  }
+
   async function handle(msg) {
     const type = msg && msg.type;
     try {
@@ -409,6 +437,7 @@
         case 'qs2_export': return await exportRatings();
         case 'qs2_import': return await importRatings(msg);
         case 'qs2_getProfileRatings': return await getProfileRatings(msg);
+        case 'qs2_injectAutobind': return await injectAutobind();
         default: return { ok: false, error: 'unknown_type' };
       }
     } catch (err) {
@@ -454,6 +483,14 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
       sendResponse({ ok: false, error: String(err && err.message || err) });
     });
     return true; // async response
+  });
+
+  // After an install, update, or unpacked reload: open Backloggd tabs still
+  // run the previous version's content scripts. Refresh them with the
+  // current autobind script so the automatic connect works without the user
+  // having to reload every tab by hand.
+  chrome.runtime.onInstalled.addListener(function () {
+    router.handle({ type: 'qs2_injectAutobind' }, null).catch(function () {});
   });
 
   engine.start().catch(function () {});

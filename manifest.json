@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Backloggd Quarter Stars",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": [
     "storage",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -52,7 +53,8 @@
   },
   "host_permissions": [
     "http://localhost:8787/*",
-    "https://qs-sync.qs-sync.workers.dev/*"
+    "https://qs-sync.qs-sync.workers.dev/*",
+    "https://backloggd.com/*"
   ],
-  "//_host_permissions": "http://localhost:8787 is the local dev API origin; https://qs-sync.qs-sync.workers.dev is the production sync server."
+  "//_host_permissions": "http://localhost:8787 is the local dev API origin; https://qs-sync.qs-sync.workers.dev is the production sync server; https://backloggd.com allows chrome.scripting to refresh the autobind content script in tabs opened before an extension reload."
 }

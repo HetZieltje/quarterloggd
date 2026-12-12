@@ -13,6 +13,16 @@
 'use strict';
 
 (function () {
+  // Only ever act on the real site: this script is also injected
+  // programmatically into every tab by the service worker, and must stay
+  // inert on extension pages and anywhere else.
+  if (location.protocol !== 'https:' ||
+      !/(^|\.)backloggd\.com$/.test(location.hostname)) return;
+  // Programmatic injections can repeat; the first copy in this tab's
+  // isolated world owns the listeners and the saved-bio state.
+  if (self.__bgdQsAutobindLoaded) return;
+  self.__bgdQsAutobindLoaded = true;
+
   var TOKEN_RE = /^BQDQS-[0-9A-HJKMNP-TV-Z]{8}$/;
   var USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
   var BIO_MAX = 1024; // the site's textarea maxlength
