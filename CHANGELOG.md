@@ -31,6 +31,28 @@
 
 ### Fixed
 
+- (2.5.3) Half-star ratings on another user's "when added" collection view now
+  show their exact hover tooltip too. The 2.5.2 card patch wrote its ownership
+  mark only when the exact value differed from the site's floored data-rating,
+  so a card landing exactly on a half star (0.5, 1.0, ...) never got marked and
+  its tooltip kept the site's raw percentage fill instead of the pixel-exact
+  quarter geometry every other surface gets. The mark is now written
+  unconditionally - the own-profile card patch's long-standing contract - so the
+  tooltip gate pixel-exacts half-star cards too. The gate is hardened to check
+  the marked value against the synced map and the live attribute before
+  painting, and the show-others undo now validates the preserved value and
+  always clears both attributes - including for rows the site hydrates under an
+  already-patched card - so a spoofed, tampered or stale attribute can never
+  become the card's rating or survive a toggle-off.
+
+- (2.5.3) Toggling show-others off now also invalidates an in-flight profile
+  read: the response that was already on its way when the flip landed is
+  dropped instead of re-painting the page the user just cleaned (and
+  re-publishing the sort authority). An open rating tooltip now follows its
+  reference card instead of keeping a stale clip width until the next hover:
+  exact quarter after a re-patch, the site's percentage look after the undo,
+  exact again after toggle-on.
+
 - (2.5.2) Another user's quarter stars now show on the "when added" view of
   their collection too. That view - the collection default, and the one sort
   whose screen kept showing the site's floored values - renders rated cards

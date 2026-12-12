@@ -1800,12 +1800,27 @@
     // Race#18 / Surface#5: tooltips are rating displays like any other - never
     // repaint them outside surfaces we own (defense-in-depth; the gate is cheap
     // and poppers can in principle appear anywhere). v2.5.2: a foreign surface
-    // is owned when the V2 client patched the reference card itself - its
-    // qsLocalWritten mark is the ownership proof, and the exact data-rating it
-    // wrote is what tipStarsOf reads back.
+    // is owned when the V2 client patched the reference card itself.
+    // v2.5.3 (security review MINOR): the mark alone is page-writable, so the
+    // gate checks the VALUE against state the page cannot see - the client's
+    // fetched map lives in this same isolated world. The mark must equal the
+    // live data-rating (the wipe cycle can floor the attribute while the mark
+    // stands), the map must hold the same value for this game, and the value
+    // must be a valid quarter before anything is painted.
     const ref = tipRefOf(box);
     if (!ref) return false;
-    if (!isOwnProfileSurface() && ref.dataset.qsLocalWritten == null) return false;
+    if (!isOwnProfileSurface()) {
+      const v = parseFloat(ref.dataset.qsLocalWritten);
+      const cur = parseFloat(ref.getAttribute('data-rating'));
+      const gid = ref.getAttribute('game_id');
+      const client = window.__bgdQS2Client;
+      const map = client && typeof client.fetched === 'function' ? client.fetched() : null;
+      if (!Number.isFinite(v) || !Number.isFinite(cur) || v !== cur) return false;
+      if (!map || map.get(gid) !== v / 2) return false;
+      const stars = v / 2;
+      if (!(stars >= 0.25 && stars <= 5)) return false; // clampQuarter contract
+      return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
+    }
     const stars = tipStarsOf(ref);
     if (stars == null) return false; // unrated card: keep stock rendering
     return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
@@ -1817,6 +1832,28 @@
       childList: true, subtree: true, attributes: true, attributeFilter: ['style'],
     });
   }
+  // Race review NIT: an open popper is cloned from the hidden template at show
+  // time and its own observer only sees mutations INSIDE the popper, so a
+  // re-patch of the reference card (or a toggle-off undo) changes the card
+  // without touching the open clip. The V2 client calls this hook right after
+  // it rewrites a reference card: siteLook=false re-runs the gate (exact
+  // quarter while ownership holds), siteLook=true forces the site's percentage
+  // look for the card's current data-rating (the undo shape).
+  function refixOpenTips(ref, siteLook) {
+    if (!ref || ref.nodeType !== 1) return;
+    const tipId = ref.getAttribute('aria-describedby');
+    if (!tipId) return;
+    document.querySelectorAll('.tippy-box').forEach(box => {
+      if (box.id !== tipId) return;
+      const row = box.querySelector('.star-ratings-static');
+      if (!row) return;
+      if (!siteLook && fixTipPopper(box)) return; // gate passed: exact quarter
+      const cur = parseFloat(ref.getAttribute('data-rating'));
+      const top = row.querySelector('.stars-top');
+      if (top && Number.isFinite(cur) && cur > 0) top.style.width = (cur * 10) + '%';
+    });
+  }
+  window.__bgdQS2RefixTips = refixOpenTips;
   const tipMo = new MutationObserver(records => {
     records.forEach(rec => {
       for (const node of rec.addedNodes) {

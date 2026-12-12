@@ -132,22 +132,35 @@
   // width is the ONLY server-value source serverStarsOf can read. Record the
   // server value on the row before the first paint - same data-qs-server-rating
   // contract V1 uses on cards, 0-10 scale - so the sort's server-value fallback
-  // and cache key never depend on a width we destroyed. Idempotent: once the
-  // column carries the attribute (or the value is unreadable), skip.
+  // and cache key never depend on a width we destroyed. Idempotent per row:
+  // once THE ROW carries the attribute (or the value is unreadable), skip.
+  // v2.5.3 (vision review MAJOR): the guard is per-ROW, not per-column - the
+  // card now carries the same attribute (patchCards), and in a late-hydration
+  // shape the card can be stamped before the row's first preservation. When
+  // the column already holds the preserved value, it is authoritative: read
+  // it from there instead of the card's data-rating, which the patch may have
+  // overwritten with the exact value.
   function preserveServerRating(row) {
     const col = row.closest('.col-cus-user-games');
-    if (!col || col.querySelector('[data-qs-server-rating]')) return;
+    if (!col || row.hasAttribute('data-qs-server-rating')) return;
     let val = null;
-    const rated = col.querySelector('[data-rating]');
-    if (rated) {
-      const r = parseFloat(rated.getAttribute('data-rating'));
-      if (Number.isFinite(r)) val = r; // already the site's 0-10 scale
-    } else {
-      const top = row.querySelector('.stars-top');
-      const w = top && top.style.width;
-      if (w && /%$/.test(w)) {
-        const pct = parseFloat(w);
-        if (Number.isFinite(pct)) val = pct / 10; // width% = (0-10 value) * 10
+    const kept = col.querySelector('[data-qs-server-rating]');
+    if (kept) {
+      const p = parseFloat(kept.getAttribute('data-qs-server-rating'));
+      if (Number.isFinite(p)) val = p;
+    }
+    if (val == null) {
+      const rated = col.querySelector('[data-rating]');
+      if (rated) {
+        const r = parseFloat(rated.getAttribute('data-rating'));
+        if (Number.isFinite(r)) val = r; // already the site's 0-10 scale
+      } else {
+        const top = row.querySelector('.stars-top');
+        const w = top && top.style.width;
+        if (w && /%$/.test(w)) {
+          const pct = parseFloat(w);
+          if (Number.isFinite(pct)) val = pct / 10; // width% = (0-10 value) * 10
+        }
       }
     }
     if (val != null) row.setAttribute('data-qs-server-rating', String(val));
@@ -165,6 +178,10 @@
   // undo path can recognise our attribute.
   function patchCards() {
     document.querySelectorAll('.col-cus-user-games [game_id][data-rating]').forEach(card => {
+      // Security review NIT: a nested duplicate inside a matching ancestor is
+      // not the rendered card - the ancestor owns the patch.
+      const outer = card.parentElement && card.parentElement.closest('[game_id][data-rating]');
+      if (outer) return;
       const gid = card.getAttribute('game_id');
       const stars = fetched.get(gid);
       if (stars == null) return; // not in the shared map: server truth stands
@@ -173,10 +190,17 @@
       // v1.9.4/1.9.5 contract: a value we did not write ourselves is the
       // server's - keep it accurate before patching.
       if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
-      if (cur !== exact) {
-        card.setAttribute('data-rating', exact);
-        card.dataset.qsLocalWritten = exact;
-      }
+      if (cur !== exact) card.setAttribute('data-rating', exact);
+      // Security review MINOR (V1 parity): the ownership mark is written
+      // UNCONDITIONALLY - a half-star card (exact value === the site floor)
+      // never changes data-rating, but the tooltip gate and the undo path
+      // still need to recognise the card as ours.
+      card.dataset.qsLocalWritten = exact;
+      // Race review NIT: an open tooltip cloned from this card keeps its old
+      // clip width (the popper observer only sees mutations inside the
+      // popper) - re-fix it now that the reference carries the exact value.
+      const refix = window.__bgdQS2RefixTips;
+      if (typeof refix === 'function') refix(card, false);
     });
   }
 
@@ -264,10 +288,25 @@
       if (!top || !Number.isFinite(val)) return;
       top.style.width = (val * 10) + '%';
     });
-    document.querySelectorAll('.col-cus-user-games [game_id][data-qs-server-rating]').forEach(card => {
-      const val = card.getAttribute('data-qs-server-rating');
-      if (card.getAttribute('data-rating') !== val) card.setAttribute('data-rating', val);
+    // Security review MINOR: restore only when we still own the current value
+    // (the mark equals the live data-rating) and the preserved value is a valid
+    // site-scale number - a page-tampered attribute must not become the card's
+    // rating. Both our attributes are dropped unconditionally afterwards, so a
+    // stale preserved value can never overwrite a newer site value on a later
+    // toggle-off, and the tooltip gate stops claiming the card.
+    document.querySelectorAll('.col-cus-user-games [game_id][data-qs-local-written], .col-cus-user-games [game_id][data-qs-server-rating]').forEach(card => {
+      const mark = card.dataset.qsLocalWritten;
+      const cur = card.getAttribute('data-rating');
+      if (mark != null && mark === cur) {
+        const val = parseFloat(card.getAttribute('data-qs-server-rating'));
+        if (Number.isFinite(val) && val >= 0 && val <= 10) card.setAttribute('data-rating', String(val));
+      }
       delete card.dataset.qsLocalWritten;
+      card.removeAttribute('data-qs-server-rating');
+      // Race review NIT: the open tooltip of an undone card must drop back to
+      // the site's percentage look, not keep the exact-quarter clip.
+      const refix = window.__bgdQS2RefixTips;
+      if (typeof refix === 'function') refix(card, true);
     });
   }
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -279,6 +318,12 @@
     if (wasShow === isShow) return; // showOthers did not flip
     if (!isShow) {
       console.info(LOG, 'v2-client: show-others turned off - paint undone');
+      // Race review MINOR: a load() started before the flip captured its req
+      // number already; bump reqSeq so its late response is dropped instead
+      // of re-applying the paint (and the sort authority) the user just
+      // removed. The SW reads showOthers before its network round trip, so a
+      // flip mid-flight otherwise returns ratings and re-paints them.
+      reqSeq++;
       fetched = null;
       fetchedFor = '';
       clearProfileRatings();
@@ -351,7 +396,10 @@
     if (!fetched || !fetched.size || ownSurface()) return;
     for (const rec of records) {
       const t = rec.target;
-      if (t.nodeType === 1 && t.hasAttribute('game_id') && t.hasAttribute('data-rating')) {
+      // Security review NIT: only the collection scope patchCards cares about -
+      // a data-rating mutation anywhere else must not run the full pass.
+      if (t.nodeType === 1 && t.hasAttribute('game_id') && t.hasAttribute('data-rating') &&
+          t.closest('.col-cus-user-games')) {
         renderRows();
         return;
       }
