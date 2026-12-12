@@ -81,17 +81,17 @@
     status: null,
     pendingUsername: null,
     pendingToken: null,
-    // True while the connect wizard is the active surface. Set on init when a
-    // stored challenge is pending (reopened popup resumes the flow) and while
-    // the user is in the wizard; an explicit Local click clears it.
+    // True while the user is in the connect wizard in this popup lifetime
+    // (an explicit Cloud click). A stored pending challenge does NOT reopen
+    // the wizard: the popup opens on the selected mode, and clicking Cloud
+    // resumes the stored challenge. An explicit Local click clears it.
     wizardOpen: false,
     // Tokens the user explicitly discarded (Use a different account): a later
     // status refresh must not adopt the stored-but-abandoned challenge back.
     discarded: {},
     // Last wizard step that was visible; focus only moves on a step CHANGE
     // so background refreshes never steal the caret mid-edit.
-    lastStep: null,
-    loaded: false
+    lastStep: null
   };
 
   // The connect run for the current token: idle | running | failed | success.
@@ -417,9 +417,9 @@
   function render() {
     var mode = currentMode();
     var user = boundUser();
-    // While the connect wizard is the active surface (e.g. a resumed pending
-    // challenge in a reopened popup), the wizard IS the Cloud flow: highlight
-    // Cloud even though storageMode stays local until verify succeeds.
+    // While the connect wizard is the active surface, the wizard IS the
+    // Cloud flow: highlight Cloud even though storageMode stays local until
+    // verify succeeds.
     var visualMode = state.wizardOpen && !user ? 'cloud' : mode;
     els.modeLocal.classList.toggle('on', visualMode === 'local');
     els.modeCloud.classList.toggle('on', visualMode === 'cloud');
@@ -449,7 +449,7 @@
         : 'Ratings stay in this browser.';
       els.disconnect.classList.add('hidden');
     } else {
-      // Cloud clicked while unbound (or a resumed challenge): wizard drives.
+      // Cloud clicked while unbound: the wizard drives.
       showWizard();
     }
   }
@@ -461,13 +461,6 @@
         if (results[1].ok) {
           state.status = results[1].status || results[1];
           adoptPending();
-          // First load only: a stored challenge means the user is mid-connect
-          // (the popup was closed on them) - resume the wizard. Later loads
-          // keep whatever surface the user chose.
-          if (!state.loaded) {
-            state.wizardOpen = !boundUser() && !!(state.status && state.status.pending);
-            state.loaded = true;
-          }
         }
         render();
       })

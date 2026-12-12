@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- (2.3.1) The popup opens on the mode you have selected: a stored pending
+  challenge no longer reopens the connect wizard on its own. Clicking Cloud
+  picks the challenge back up at the token step (same token, the automatic
+  list check restarts), so mid-connect state survives close/reopen without
+  hijacking the open.
+
 - (2.2.3) The profile bio is now guaranteed to come back even when the
   connect flow is abandoned: if the popup dies after the token was written
   but before verify/restore (closed, crashed, browser quit), the autobind
@@ -79,6 +85,17 @@
 
 ### Added
 
+- Two-reader Cloud connect (2.3.0): the popup's token step now runs the check by itself. Read A
+  pre-polls Backloggd's Anubis-free turbo list search
+  (`/search/results.turbo_stream?query=<token>&type=lists`) - no cookies, no credentials - and
+  verifies with the list-title carrier as soon as a public list titled with the token shows up.
+  When the direct read is bot-blocked, Read B relays: the extension solves the worker-issued
+  Anubis proof-of-work challenge locally (pure-JS sha256) and the worker redeems it and fetches in
+  one invocation. The bio carrier stays available as a manual fallback (it now takes over from the
+  automatic check on demand); the popup itself never writes or reads the bio - no cookies or
+  passwords leave the browser, only signed API calls. Server: /v1/verify-pow/begin|complete with
+  atomic challenge spend, a challenge-page parser, and D1 migration 0003 (pow columns on
+  verify_challenges).
 - Automatic Cloud connect (2.1.0): clicking Cloud with a Backloggd tab open detects the signed-in
   username, starts the challenge, writes the one-time token into the profile bio through the site's
   own settings form, verifies, and restores the original bio - no manual paste. A manual wizard
