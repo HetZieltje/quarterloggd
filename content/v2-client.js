@@ -155,7 +155,10 @@
   // the OLD profile, so drop them and re-request for the new pathname.
   document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; load(); });
   // Lazy-rendered rows (pagination / infinite scroll) arrive as childList
-  // additions; re-paint only when a real static row actually appeared.
+  // additions; re-paint only when a real static row actually appeared. The
+  // site's re-render pass can also replace the clip layer itself — a fresh
+  // .stars-top carries the server width set BEFORE insertion, so no style
+  // attribute ever fires and the childList observer is the only witness.
   const rowMo = new MutationObserver(records => {
     if (!fetched || !fetched.size || ownSurface()) return;
     let relevant = false;
@@ -163,7 +166,8 @@
       for (const node of rec.addedNodes) {
         if (node.nodeType !== 1 || !node.querySelectorAll) continue;
         if (node.classList && node.classList.contains('star-ratings-static')) { relevant = true; break; }
-        if (node.querySelector('.star-ratings-static')) { relevant = true; break; }
+        if (node.classList && node.classList.contains('stars-top')) { relevant = true; break; }
+        if (node.querySelector('.star-ratings-static') || node.querySelector('.stars-top')) { relevant = true; break; }
       }
       if (relevant) break;
     }

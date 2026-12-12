@@ -19,6 +19,16 @@
 
 ### Fixed
 
+- (2.4.6) Another user's quarter stars also survive the site's node-rebuild
+  pass. The 2.4.5 fix re-paints rows whose star clip was RESTYLED back to the
+  server floor, but the site can also rebuild the clip element itself - a
+  fresh .stars-top inserted with the server width already baked in, which
+  fires no style event at all. The content script's child-list observer now
+  treats an added clip layer as a re-paint trigger too, so both wipe shapes
+  (restyled and replaced) are restored. Profile-suite ordering stamps moved
+  to performance.now so a same-millisecond wipe + re-paint can no longer
+  tie the ordering assertions.
+
 - (2.4.5) Another user's quarter-star rating stays painted on the default
   "when added" profile sort. The site rewrites the rating rows in place a
   moment after they render (a hydration pass resets each star clip's inline
