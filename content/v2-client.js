@@ -10,9 +10,12 @@
  * UI stays untouched.
  *
  * Failure semantics (binding): unregistered target, sharing off, show-others
- * off, or an unreachable server all leave the page looking exactly like V1.
- * Fetched star values are clamped to valid quarters before rendering (defense
- * in depth — the SW already sanitizes). Non-profile pages: nothing happens.
+ * off, or an unreachable server all leave the page looking exactly like V1;
+ * every outcome is logged to the page console (warn on a failed read, info
+ * when show-others is off or nothing is shared) so a blank profile is
+ * diagnosable. Fetched star values are clamped to valid quarters before
+ * rendering (defense in depth — the SW already sanitizes). Non-profile pages:
+ * nothing happens.
  *
  * The own profile stays V1's territory: when quarter-stars.js's
  * isOwnProfileSurface() gate is true, the V1 storage path owns the rows and
@@ -124,7 +127,15 @@
     if (req !== reqSeq) return; // a newer navigation owns the page now
     // Failure (unregistered, sharing off, show-others off, server down) or a
     // malformed response: the page keeps the V1 render untouched.
-    if (!resp || resp.ok !== true || !Array.isArray(resp.ratings)) return;
+    if (!resp || resp.ok !== true) {
+      console.warn(LOG, 'v2-client: profile read failed for /u/' + username + '/', resp && resp.error);
+      return;
+    }
+    if (resp.disabled) {
+      console.info(LOG, 'v2-client: show-others is off');
+      return;
+    }
+    if (!Array.isArray(resp.ratings)) return;
     const map = new Map();
     resp.ratings.forEach(rec => {
       if (!rec || typeof rec !== 'object') return;
@@ -137,6 +148,7 @@
     fetchedFor = username;
     renderRows();
     if (map.size) console.log(LOG, 'v2-client: rendered', map.size, 'fetched rating(s) for /u/' + username + '/');
+    else console.info(LOG, 'v2-client: no shared ratings for /u/' + username + '/');
   }
 
   // Turbo navigations swap the document under us: the fetched values belong to

@@ -10,7 +10,8 @@
 //   qs2_verifyPowSolve {randomData, difficulty},
 //   qs2_verifyPowComplete {token, carrier?, pow}
 // Every response is {ok, error?}; an unknown type is
-// {ok:false, error:'unknown_type'}.
+// {ok:false, error:'unknown_type'}. qs2_getProfileRatings answers
+// {ok:true, ratings, cached?, disabled?, notShared?}.
 //
 // Content-script-only message (v2.4.0 session-follow):
 //   bgd_qs2_session {signedIn, username} - the Backloggd page's sign-in state
@@ -540,9 +541,18 @@
     const path = '/v1/users/' + encodeURIComponent(username) + '/ratings';
     // Bound installs use the signed read tier (higher server limits); only an
     // unbound install falls back to the anonymous lookup.
-    let res = device
-      ? await engine.signedRequest(device, 'GET', path)
-      : await http(settings.serverUrl, path, { method: 'GET' });
+    let res;
+    if (!device) {
+      res = await http(settings.serverUrl, path, { method: 'GET' });
+    } else {
+      try {
+        res = await engine.signedRequest(device, 'GET', path);
+      } catch (_) {
+        // A dead server URL or an unreadable keypair must not blank the page:
+        // fall through to the anonymous lookup like an unbound install.
+        res = { ok: false, status: 0 };
+      }
+    }
     if (device && res.status === 401 && res.json &&
         (res.json.error === 'revoked_device' || res.json.error === 'unknown_device')) {
       // The device died server-side (revoked elsewhere, cleaned up).
@@ -553,10 +563,16 @@
       if (activeNow === account) await store.setActiveAccount(null);
       await engine.refreshMode();
       res = await http(settings.serverUrl, path, { method: 'GET' });
+    } else if (device && (res.status === 401 || res.status === 429 || res.status === 0)) {
+      // Signed-tier failures that say nothing about the binding (bad
+      // signature, clock skew, rate limit, network error) keep the device:
+      // a transient failure must never force a reconnect. Read anonymously
+      // once so the page still shows what the public tier has.
+      res = await http(settings.serverUrl, path, { method: 'GET' });
     }
     if (res.status === 404) {
       cachePut(lookupKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
-      return { ok: true, ratings: [], cached: false };
+      return { ok: true, ratings: [], cached: false, notShared: true };
     }
     if (!res.ok) return { ok: false, error: apiError(res, 'profile_lookup_failed') };
     const userId = res.json && res.json.userId;

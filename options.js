@@ -14,7 +14,7 @@
  * qs2_revokeDevice        { deviceId, account? } -
  * qs2_export              -                  { ratings }
  * qs2_import              { text }           { imported?, skipped? }
- * qs2_getProfileRatings   { username }       { ratings }
+ * qs2_getProfileRatings   { username }       { ratings, cached?, disabled?, notShared? }
  * qs2_pollList            { token }          { visible }        (2.3.0 pre-poll; popup-driven)
  * qs2_verifyPowBegin      { token, carrier?} { challenge }      (2.3.0 relayed Read B)
  * qs2_verifyPowSolve      { randomData, difficulty } { nonce, response }

@@ -296,6 +296,7 @@ test('qs2_import works without a bound account and rejects updatedAt 0', async f
 
 test('profile lookup degrades to anonymous when the bound device is revoked', async function () {
   let signedLookups = 0;
+  let anonymousLookups = 0;
   const rig = createRig({
     fetch: async function (call) {
       if (call.url.indexOf('/v1/users/') >= 0) {
@@ -304,6 +305,7 @@ test('profile lookup degrades to anonymous when the bound device is revoked', as
           signedLookups++;
           return { status: 401, body: { error: 'revoked_device' } };
         }
+        anonymousLookups++;
         return { status: 200, body: { userId: 9, ratings: [{ gameId: '42', stars: 4.5, updatedAt: 1, deviceId: 'x' }] } };
       }
       return { status: 200, body: { ratings: [] } };
@@ -315,8 +317,118 @@ test('profile lookup degrades to anonymous when the bound device is revoked', as
   assert.equal(res.ok, true);
   assert.deepEqual(res.ratings, [{ gameId: '42', stars: 4.5 }]);
   assert.equal(signedLookups, 1, 'exactly one signed attempt, then the fallback');
+  assert.equal(anonymousLookups, 1, 'exactly one anonymous retry');
   assert.equal(await rig.store.getDevice('acct'), null, 'stale binding cleared');
   assert.equal(await rig.store.getActiveAccount(), null);
+});
+
+test('profile lookup is disabled without any fetch when show-others is off', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ showOthers: false });
+  const router = makeRouter(rig);
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' }),
+    { ok: true, ratings: [], disabled: true }
+  );
+  assert.equal(rig.fetchFn.calls.length, 0);
+});
+
+test('profile 404 -> notShared and negative-cached until the TTL expires', async function () {
+  let calls = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        calls++;
+        return { status: 404, body: { error: 'not_found' } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  const router = makeRouter(rig);
+  const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.deepEqual(first, { ok: true, ratings: [], cached: false, notShared: true });
+  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterstar' });
+  assert.equal(second.cached, true);
+  assert.equal(calls, 1, 'negative entry served from the cache');
+  rig.clock.now += 60 * 1000 + 1; // past PROFILE_CACHE_NEGATIVE_MS
+  await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.equal(calls, 2, 'expired negative entry refetched');
+});
+
+test('profile signed 401 invalid_signature falls back anonymously and keeps the binding', async function () {
+  const calls = [];
+  const rig = createRig({
+    fetch: async function (call) {
+      calls.push(call);
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        if (call.headers['X-QS-Device'] !== undefined) {
+          return { status: 401, body: { error: 'invalid_signature' } };
+        }
+        return { status: 200, body: { ratings: [{ gameId: '42', stars: 4.5 }] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ratings, [{ gameId: '42', stars: 4.5 }]);
+  const lookups = calls.filter(function (c) { return c.url.indexOf('/v1/users/') >= 0; });
+  assert.equal(lookups.length, 2, 'one signed attempt, one anonymous retry');
+  assert.ok(lookups[0].headers['X-QS-Device']);
+  assert.equal(lookups[1].headers['X-QS-Device'], undefined);
+  assert.ok(await rig.store.getDevice('acct'), 'binding retained');
+  assert.equal(await rig.store.getActiveAccount(), 'acct');
+});
+
+test('profile signed 429 falls back anonymously and keeps the binding', async function () {
+  const calls = [];
+  const rig = createRig({
+    fetch: async function (call) {
+      calls.push(call);
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        if (call.headers['X-QS-Device'] !== undefined) {
+          return { status: 429, body: { error: 'device_rate_limited' } };
+        }
+        return { status: 200, body: { ratings: [{ gameId: '42', stars: 3.25 }] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ratings, [{ gameId: '42', stars: 3.25 }]);
+  const lookups = calls.filter(function (c) { return c.url.indexOf('/v1/users/') >= 0; });
+  assert.equal(lookups.length, 2, 'one signed attempt, one anonymous retry');
+  assert.ok(lookups[0].headers['X-QS-Device']);
+  assert.equal(lookups[1].headers['X-QS-Device'], undefined);
+  assert.ok(await rig.store.getDevice('acct'), 'binding retained');
+  assert.equal(await rig.store.getActiveAccount(), 'acct');
+});
+
+test('profile signed network failure falls back anonymously and keeps the binding', async function () {
+  let anonymous = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        if (call.headers['X-QS-Device'] !== undefined) throw new Error('network_down');
+        anonymous++;
+        return { status: 200, body: { ratings: [{ gameId: '7', stars: 3 }] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ratings, [{ gameId: '7', stars: 3 }]);
+  assert.equal(anonymous, 1, 'one anonymous retry after the throw');
+  assert.ok(await rig.store.getDevice('acct'), 'binding retained');
+  assert.equal(await rig.store.getActiveAccount(), 'acct');
 });
 
 test('setSettings records a pending share push when the PATCH fails', async function () {

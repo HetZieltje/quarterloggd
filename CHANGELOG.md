@@ -19,6 +19,16 @@
 
 ### Fixed
 
+- (2.4.4) A bound install no longer shows a blank profile page when the
+  signed read tier is unhealthy. A profile lookup that fails with a bad
+  signature, clock skew, a device rate limit, or a network error (for
+  example a stale server URL) now falls back to the anonymous read tier
+  once, keeping the device binding — a transient failure must not force a
+  reconnect. The service worker marks 404 lookups with notShared, and the
+  content script logs every outcome (failed read, show-others off, no
+  shared ratings) to the page console, so an empty profile is diagnosable
+  instead of silent.
+
 - (2.4.3) The options page puts spacing between the Authorized devices list
   and the "Disconnect this browser" button, which sat flush against the
   last device card.
