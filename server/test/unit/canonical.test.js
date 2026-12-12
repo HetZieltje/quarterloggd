@@ -133,6 +133,8 @@ test('malformed signatures and keys fail closed (false, not throw)', async () =>
   assert.equal(await verifySignature(publicJwk, canonical, ''), false);
   assert.equal(await verifySignature(publicJwk, canonical, '!!!not-base64!!!'), false);
   assert.equal(await verifySignature(publicJwk, canonical, 'AAAA'), false);
+  // Absurd signature lengths are rejected before base64 decoding.
+  assert.equal(await verifySignature(publicJwk, canonical, 'A'.repeat(100_000)), false);
   assert.equal(await verifySignature({ kty: 'EC', crv: 'P-256', x: '%%', y: '%%' }, canonical, 'AAAA'), false);
   assert.equal(await verifySignature(null, canonical, 'AAAA'), false);
 });

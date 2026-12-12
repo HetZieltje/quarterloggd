@@ -16,6 +16,7 @@ import {
   freshToken,
   resetRateCounters,
   fetchWorker,
+  fetchWorkerStreamed,
 } from './helpers/client.js';
 import {
   generateKeyPair,
@@ -23,9 +24,27 @@ import {
   signCanonical,
   buildVerifyCanonical,
 } from '../../src/canonical.js';
-import { HOUR_MS, VERIFY_PER_IP_PER_HOUR } from '../../src/ratelimit.js';
+import { MAX_FETCHES_PER_VERIFY } from '../../src/fetcher.js';
+import { MAX_UNAUTH_BODY_BYTES } from '../../src/http.js';
+import {
+  HOUR_MS,
+  VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
+  VERIFY_PER_IP_PER_HOUR,
+} from '../../src/ratelimit.js';
 
 const WORKER_BASE = 'https://qs-sync.test';
+
+// Positive rename signal: the profile resolves under a different canonical
+// name. A bare 404 is NOT a rename signal and must not unverify an account.
+async function detectRename(username) {
+  const token = freshToken();
+  await adminProfile({
+    username,
+    canonical: `${username}Renamed`,
+    tokens: [{ token }],
+  });
+  return bindDevice({ username, token });
+}
 
 beforeEach(async () => {
   await adminReset();
@@ -218,7 +237,32 @@ describe('POST /v1/verify', () => {
     expect(paths.some((p) => p.startsWith(`/u/${other}/`))).toBe(false);
   });
 
-  it('retries the profile surface with backoff and a browser UA, then uses the status surface (anti-bot ladder)', async () => {
+  it('ignores a token that only appears in another user\'s comment', async () => {
+    const username = nextUsername('comment');
+    const token = freshToken();
+    // The token is on the pinned profile's page, but inside a comment written
+    // by someone else: not owner-authored, so it must not satisfy the challenge.
+    await adminProfile({
+      username,
+      canonical: username,
+      tokens: [],
+      commentTokens: [{ token }],
+    });
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(404);
+    expect((await bound.verifyResponse.json()).error).toBe('token_not_found');
+
+    // Positive control: the same surface still verifies when the token is in
+    // the owner's bio.
+    const bioUser = nextUsername('bio');
+    const bioToken = freshToken();
+    await profileWithToken(bioUser, bioToken);
+    const control = await bindDevice({ username: bioUser, token: bioToken });
+    expect(control.verifyResponse.status).toBe(200);
+  });
+
+  it('tries the profile surface with a browser UA, then the status surface (anti-bot ladder)', async () => {
     const username = nextUsername('antibot');
     const token = freshToken();
     // Profile surface is 403 (anti-bot); the token sits on the status surface.
@@ -236,8 +280,8 @@ describe('POST /v1/verify', () => {
     const requests = await adminRequests();
     const profileHits = requests.filter((r) => r.path === `/u/${username}/`);
     const statusHits = requests.filter((r) => r.path === `/u/${username}/status/`);
-    // Retried the blocked profile surface (3 attempts), then moved on.
-    expect(profileHits.length).toBe(3);
+    // One attempt per surface: the 3-fetch budget is shared by the ladder.
+    expect(profileHits.length).toBe(1);
     expect(statusHits.length).toBe(1);
     // Every fetch used a normal browser UA.
     for (const r of requests) {
@@ -259,9 +303,29 @@ describe('POST /v1/verify', () => {
     const bound = await bindDevice({ username, token });
     expect(bound.verifyResponse.status).toBe(200);
     const requests = await adminRequests();
-    expect(requests.filter((r) => r.path === `/u/${username}/`).length).toBe(3);
-    expect(requests.filter((r) => r.path === `/u/${username}/status/`).length).toBe(3);
+    expect(requests.filter((r) => r.path === `/u/${username}/`).length).toBe(1);
+    expect(requests.filter((r) => r.path === `/u/${username}/status/`).length).toBe(1);
     expect(requests.filter((r) => r.path === `/u/${username}/reviews/`).length).toBe(1);
+  });
+
+  it('caps outbound profile fetches at 3 per verify attempt', async () => {
+    const username = nextUsername('fetchcap');
+    const token = freshToken();
+    // Every surface is anti-bot blocked: the ladder must stop at the budget.
+    await adminProfile({
+      username,
+      canonical: username,
+      antiBot: { profile: true, status: true, reviews: true },
+    });
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(404);
+    expect((await bound.verifyResponse.json()).error).toBe('token_not_found');
+
+    const requests = await adminRequests();
+    expect(
+      requests.filter((r) => r.path.startsWith(`/u/${username}/`)).length,
+    ).toBe(MAX_FETCHES_PER_VERIFY);
   });
 
   it('503 retry_later when every surface fails at the network level', async () => {
@@ -283,24 +347,32 @@ describe('POST /v1/verify', () => {
     expect(challenge.used_at).toBeNull();
   });
 
-  it('detects a rename when the profile no longer resolves: username_key goes NULL', async () => {
-    const username = nextUsername('rename');
-    // Bind first while the profile resolves.
+  it('a transient 404 during verify does not unverify; a later verify still succeeds', async () => {
+    const username = nextUsername('flaky404');
     const bound = await bindDevice({ username, canonical: username });
     expect(bound.verifyResponse.status).toBe(200);
 
-    // Now the username stops resolving entirely.
+    // Anti-bot and transient misses also 404: not a positive rename signal.
     await adminProfile({ username, canonical: username, notFound: true });
     const token = freshToken();
-    const again = await bindDevice({ username, token });
-    expect(again.verifyResponse.status).toBe(404);
-    expect((await again.verifyResponse.json()).error).toBe('token_not_found');
+    const flaky = await bindDevice({ username, token });
+    expect(flaky.verifyResponse.status).toBe(404);
+    expect((await flaky.verifyResponse.json()).error).toBe('token_not_found');
 
     const user = await testEnv.DB
-      .prepare('SELECT * FROM users WHERE id = ?')
+      .prepare('SELECT username_key FROM users WHERE id = ?')
       .bind(bound.userId)
       .first();
-    expect(user.username_key).toBeNull();
+    expect(user.username_key).toBe(username.toLowerCase());
+
+    // The profile resolves again: the same device verifies without re-binding.
+    const again = await bindDevice({
+      username,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(again.verifyResponse.status).toBe(200);
+    expect(again.userId).toBe(bound.userId);
   });
 
   it('detects a rename when the profile resolves to a different canonical name', async () => {
@@ -443,10 +515,10 @@ describe('POST /v1/verify', () => {
     });
     expect(pushed.status).toBe(200);
 
-    // Rename detected: the old name no longer resolves -> username_key NULL.
-    await adminProfile({ username: oldName, canonical: oldName, notFound: true });
-    const stale = await bindDevice({ username: oldName, token: freshToken() });
-    expect(stale.verifyResponse.status).toBe(404);
+    // Rename detected: the old name resolves to a different profile.
+    const stale = await detectRename(oldName);
+    expect(stale.verifyResponse.status).toBe(409);
+    expect((await stale.verifyResponse.json()).error).toBe('username_changed');
 
     // Re-verify under the new name with the SAME device: the user is
     // re-attached instead of stranding its ratings under a dead account.
@@ -510,9 +582,8 @@ describe('POST /v1/verify', () => {
     });
     expect(pushed.status).toBe(200);
 
-    await adminProfile({ username: victimName, canonical: victimName, notFound: true });
-    const stale = await bindDevice({ username: victimName, token: freshToken() });
-    expect(stale.verifyResponse.status).toBe(404);
+    const stale = await detectRename(victimName);
+    expect(stale.verifyResponse.status).toBe(409);
 
     // Attacker: own key, own free username, victim's deviceId.
     const attackerName = nextUsername('takeoverAttacker');
@@ -560,9 +631,8 @@ describe('POST /v1/verify', () => {
       .prepare('UPDATE devices SET revoked_at = ? WHERE device_id = ?')
       .bind(revokedAt, bound.deviceId)
       .run();
-    await adminProfile({ username: oldName, canonical: oldName, notFound: true });
-    const stale = await bindDevice({ username: oldName, token: freshToken() });
-    expect(stale.verifyResponse.status).toBe(404);
+    const stale = await detectRename(oldName);
+    expect(stale.verifyResponse.status).toBe(409);
 
     // Same key, same device id: still rejected - revocation is not lifted by
     // the rename-recovery path.
@@ -583,9 +653,8 @@ describe('POST /v1/verify', () => {
     expect(victim.verifyResponse.status).toBe(200);
 
     // Rename detected -> the victim's account is unverified.
-    await adminProfile({ username: oldName, canonical: oldName, notFound: true });
-    const stale = await bindDevice({ username: oldName, token: freshToken() });
-    expect(stale.verifyResponse.status).toBe(404);
+    const stale = await detectRename(oldName);
+    expect(stale.verifyResponse.status).toBe(409);
 
     // Another active user holds the target name.
     const targetName = nextUsername('squatTarget');
@@ -625,9 +694,8 @@ describe('POST /v1/verify', () => {
     expect(original.verifyResponse.status).toBe(200);
 
     // Rename detected -> the original account is unverified and keeps its data.
-    await adminProfile({ username: name, canonical: name, notFound: true });
-    const stale = await bindDevice({ username: name, token: freshToken() });
-    expect(stale.verifyResponse.status).toBe(404);
+    const stale = await detectRename(name);
+    expect(stale.verifyResponse.status).toBe(409);
 
     // The freed name resolves again; a fresh device binds it as a NEW user.
     await adminProfile({ username: name, canonical: name, tokens: [] });
@@ -665,5 +733,48 @@ describe('POST /v1/verify', () => {
     expect(res.status).toBe(429);
     expect((await res.json()).error).toBe('rate_limited');
     expect(res.headers.get('retry-after')).toBeTruthy();
+  });
+
+  it('rate-limits the outbound profile fetches per IP with a separate budget', async () => {
+    const ip = 'unknown'; // no cf-connecting-ip header in these tests
+    const username = nextUsername('fetchbudget');
+    const token = freshToken();
+    await profileWithToken(username, token);
+
+    const hourStart = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+    await testEnv.DB.prepare(
+      `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
+       ON CONFLICT(bucket) DO UPDATE SET count = ?`,
+    )
+      .bind(
+        `vff:${ip}:${hourStart}`,
+        hourStart,
+        VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
+        VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
+      )
+      .run();
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(429);
+    expect((await bound.verifyResponse.json()).error).toBe('rate_limited');
+
+    // The budget is charged before the fetch: no outbound request happened.
+    const requests = await adminRequests();
+    expect(requests.filter((r) => r.path.startsWith(`/u/${username}/`)).length).toBe(0);
+  });
+
+  it('rejects /v1/verify bodies over the 16 KB cap with 413 body_too_large', async () => {
+    const big = 'x'.repeat(MAX_UNAUTH_BODY_BYTES + 1);
+    const res = await fetchWorker('POST', '/v1/verify', {
+      body: big,
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(res.status).toBe(413);
+    expect((await res.json()).error).toBe('body_too_large');
+
+    // No Content-Length (streamed): the byte limit still applies.
+    const streamed = await fetchWorkerStreamed('POST', '/v1/verify', big);
+    expect(streamed.status).toBe(413);
+    expect((await streamed.json()).error).toBe('body_too_large');
   });
 });

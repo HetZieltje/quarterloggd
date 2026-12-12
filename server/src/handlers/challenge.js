@@ -9,7 +9,8 @@
 // probed at verify time via the profile fetch), so there is no registration
 // oracle and no timing difference to mask.
 
-import { json, jsonError } from '../http.js';
+import { json, jsonError, clientIp, MAX_UNAUTH_BODY_BYTES } from '../http.js';
+import { readJsonBody } from '../auth.js';
 import { generateToken, TOKEN_PREFIX } from '../token.js';
 import { isValidUsername, normalizePublicJwk } from '../validation.js';
 import { importPublicKey } from '../canonical.js';
@@ -19,18 +20,17 @@ import {
   CHALLENGE_OUTSTANDING_CAP,
   CHALLENGE_PER_IP_PER_HOUR,
   CHALLENGE_PER_USERNAME_PER_HOUR,
-  retryAfterSeconds,
   windowStart,
 } from '../ratelimit.js';
-import { clientIp } from '../http.js';
 
 export async function handleChallenge(request, env, now) {
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return jsonError('invalid_json', request, env, 400);
+  const read = await readJsonBody(request, MAX_UNAUTH_BODY_BYTES);
+  if (!read.ok) {
+    return read.tooLarge
+      ? jsonError('body_too_large', request, env, 413)
+      : jsonError('invalid_json', request, env, 400);
   }
+  const body = read.value;
   if (body == null || typeof body !== 'object' || Array.isArray(body)) {
     return jsonError('invalid_body', request, env, 400);
   }
@@ -79,7 +79,10 @@ export async function handleChallenge(request, env, now) {
     });
   }
 
-  // Cap outstanding unused challenges per username.
+  // Cap outstanding unused challenges per username by evicting the oldest.
+  // Rejecting at the cap would let anyone lock a victim out of binding for an
+  // hour by filling it with challenges for the victim's name; keeping the
+  // newest rows means the next ask always gets a fresh challenge.
   const outstanding = await env.DB
     .prepare(
       'SELECT COUNT(*) AS n FROM verify_challenges WHERE username_key = ? AND used_at IS NULL AND expires_at > ?',
@@ -87,9 +90,17 @@ export async function handleChallenge(request, env, now) {
     .bind(usernameKey, now)
     .first();
   if (outstanding && outstanding.n >= CHALLENGE_OUTSTANDING_CAP) {
-    return jsonError('challenges_outstanding', request, env, 429, {}, {
-      'retry-after': String(retryAfterSeconds(now)),
-    });
+    await env.DB
+      .prepare(
+        `DELETE FROM verify_challenges WHERE token IN (
+           SELECT token FROM verify_challenges
+           WHERE username_key = ? AND used_at IS NULL AND expires_at > ?
+           ORDER BY created_at ASC, token ASC
+           LIMIT ?
+         )`,
+      )
+      .bind(usernameKey, now, outstanding.n - CHALLENGE_OUTSTANDING_CAP + 1)
+      .run();
   }
 
   // Generate a unique token (collisions are astronomically unlikely; retry anyway).

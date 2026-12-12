@@ -26,7 +26,7 @@ import {
   retryAfterSeconds,
   windowStart,
 } from './ratelimit.js';
-import { jsonError } from './http.js';
+import { jsonError, readBodyCapped, MAX_SIGNED_BODY_BYTES } from './http.js';
 
 export const DEVICE_HEADERS = {
   device: 'x-qs-device',
@@ -93,8 +93,18 @@ export async function authenticate(request, env, now) {
     return { ok: false, response: jsonError('revoked_device', request, env, 401) };
   }
 
-  // 2. Signature valid over the canonical request string.
-  const rawBody = bodyToBytes(await request.arrayBuffer().then((b) => new Uint8Array(b)));
+  // 2. Signature valid over the canonical request string. The body is read
+  // under a byte cap first: nothing downstream may buffer an unbounded body.
+  const read = await readBodyCapped(request, MAX_SIGNED_BODY_BYTES);
+  if (!read.ok) {
+    return {
+      ok: false,
+      response: read.tooLarge
+        ? jsonError('body_too_large', request, env, 413)
+        : jsonError('invalid_json', request, env, 400),
+    };
+  }
+  const rawBody = bodyToBytes(read.bytes);
   const canonical = await buildRequestCanonical({
     method: request.method,
     pathAndQuery: pathAndQueryOf(url),
@@ -166,14 +176,29 @@ export async function authenticate(request, env, now) {
   return { ok: true, device, rawBody };
 }
 
-/** Parse a JSON body from the exact bytes the client signed. */
-export function parseJsonBody(rawBody) {
+/**
+ * Parse a JSON body from the exact bytes the client signed, refusing anything
+ * over the signed-endpoint cap (the middleware already enforces it at read
+ * time; this keeps every parse path capped too).
+ */
+export function parseJsonBody(rawBody, maxBytes = MAX_SIGNED_BODY_BYTES) {
+  if (rawBody.length > maxBytes) return { ok: false, tooLarge: true };
   if (rawBody.length === 0) return { ok: true, value: null };
   try {
     return { ok: true, value: JSON.parse(new TextDecoder().decode(rawBody)) };
   } catch {
     return { ok: false };
   }
+}
+
+/**
+ * Read and parse a JSON request body under a byte cap (unauthenticated
+ * endpoints). Returns { ok: true, value } or { ok: false, tooLarge }.
+ */
+export async function readJsonBody(request, maxBytes) {
+  const read = await readBodyCapped(request, maxBytes);
+  if (!read.ok) return read;
+  return parseJsonBody(read.bytes, maxBytes);
 }
 
 export { retryAfterSeconds, HOUR_MS };

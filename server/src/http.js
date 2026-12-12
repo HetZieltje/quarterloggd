@@ -6,6 +6,12 @@
 
 const DEFAULT_ALLOWED_ORIGINS = ['https://backloggd.com'];
 
+// Request-body caps (bytes): JSON payloads are small, so anything larger is
+// abuse. Unauthenticated endpoints (challenge, verify) get the tight cap; the
+// signed endpoints are already rate-limited per device and get more room.
+export const MAX_UNAUTH_BODY_BYTES = 16 * 1024;
+export const MAX_SIGNED_BODY_BYTES = 256 * 1024;
+
 const ALLOWED_METHODS = 'GET, POST, PATCH, DELETE, OPTIONS';
 const ALLOWED_HEADERS =
   'Content-Type, X-QS-Device, X-QS-Timestamp, X-QS-Nonce, X-QS-Signature';
@@ -88,4 +94,49 @@ export function clientIp(request) {
     if (hops.length > 0) return hops[hops.length - 1];
   }
   return 'unknown';
+}
+
+/**
+ * Read a request body under a byte cap.
+ *
+ * A declared Content-Length over the cap is rejected before reading, but the
+ * header is only a hint: when it is absent (chunked/streamed bodies) the
+ * stream itself is counted, so an unbounded body can never be buffered.
+ * Returns { ok: true, bytes } or { ok: false, tooLarge } - the caller answers
+ * 413 body_too_large when tooLarge, 400 invalid_json otherwise.
+ */
+export async function readBodyCapped(request, maxBytes) {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > maxBytes) return { ok: false, tooLarge: true };
+  }
+  if (!request.body) return { ok: true, bytes: new Uint8Array(0) };
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    // Truncated or failed body read: a malformed request, not a 500.
+    return { ok: false, tooLarge: false };
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return { ok: true, bytes };
 }

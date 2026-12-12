@@ -68,6 +68,29 @@ export function postJson(pathAndQuery, body, headers) {
   return fetchWorker('POST', pathAndQuery, { body, headers });
 }
 
+/**
+ * Fetch the worker with a streamed body: no Content-Length header, so this
+ * exercises the read-with-byte-limit path rather than the declared-length one.
+ */
+export function fetchWorkerStreamed(method, pathAndQuery, text) {
+  const bytes = new TextEncoder().encode(text);
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+  return worker.fetch(
+    new Request(WORKER_BASE + pathAndQuery, {
+      method,
+      body,
+      headers: { 'content-type': 'application/json' },
+    }),
+    testEnv,
+    {},
+  );
+}
+
 /** Build the signing headers + signature for a request. */
 export async function signRequest({
   method,

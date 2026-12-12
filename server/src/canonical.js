@@ -90,6 +90,10 @@ function bytesToBase64(bytes) {
 
 const ECDSA_ALG = { name: 'ECDSA', hash: 'SHA-256' };
 
+// A P-256 ECDSA signature is ~70-72 DER bytes (~96 base64 chars). Anything far
+// beyond that is malformed input; reject it before atob allocates for it.
+const MAX_SIGNATURE_B64_LENGTH = 256;
+
 /** Import an EC P-256 public JWK for verification. Throws on malformed keys. */
 export async function importPublicKey(jwk) {
   return crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
@@ -110,7 +114,13 @@ export async function importPrivateKey(jwk) {
  */
 export async function verifySignature(jwk, canonical, signatureB64) {
   try {
-    if (typeof signatureB64 !== 'string' || signatureB64.length === 0) return false;
+    if (
+      typeof signatureB64 !== 'string' ||
+      signatureB64.length === 0 ||
+      signatureB64.length > MAX_SIGNATURE_B64_LENGTH
+    ) {
+      return false;
+    }
     const key = await importPublicKey(jwk);
     const sig = base64ToBytes(signatureB64);
     const data = encoder.encode(canonical);

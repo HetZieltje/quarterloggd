@@ -23,13 +23,15 @@
 // unauthenticated until the challenge signature checks out, and even a valid
 // signature triggers a profile fetch.
 
-import { json, jsonError, clientIp } from '../http.js';
+import { json, jsonError, clientIp, MAX_UNAUTH_BODY_BYTES } from '../http.js';
+import { readJsonBody } from '../auth.js';
 import { isValidToken } from '../token.js';
 import { isValidDeviceId } from '../validation.js';
 import { buildVerifyCanonical, verifySignature } from '../canonical.js';
 import { fetchProfileForToken } from '../fetcher.js';
 import {
   checkAndIncrement,
+  VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
   VERIFY_PER_IP_PER_HOUR,
   windowStart,
 } from '../ratelimit.js';
@@ -88,12 +90,13 @@ export async function handleVerify(request, env, now) {
     });
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return jsonError('invalid_json', request, env, 400);
+  const read = await readJsonBody(request, MAX_UNAUTH_BODY_BYTES);
+  if (!read.ok) {
+    return read.tooLarge
+      ? jsonError('body_too_large', request, env, 413)
+      : jsonError('invalid_json', request, env, 400);
   }
+  const body = read.value;
   if (body == null || typeof body !== 'object' || Array.isArray(body)) {
     return jsonError('invalid_body', request, env, 400);
   }
@@ -194,6 +197,22 @@ export async function handleVerify(request, env, now) {
     }
   }
 
+  // Outbound-fetch budget: the profile fetch is the expensive part of verify
+  // (up to fetcher.MAX_FETCHES_PER_VERIFY requests to Backloggd), so charge one
+  // unit per verify against a tighter per-IP counter. The cheap counter above
+  // bounds verify attempts; this one bounds the fetches they amplify into.
+  const fetchBudget = await checkAndIncrement(
+    db,
+    `vff:${ip}:${windowStart(now)}`,
+    now,
+    VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR,
+  );
+  if (!fetchBudget.allowed) {
+    return jsonError('rate_limited', request, env, 429, {}, {
+      'retry-after': String(fetchBudget.retryAfter),
+    });
+  }
+
   // Profile fetch under the pinned username (failure ladder inside).
   const fetchResult = await fetchProfileForToken({
     env,
@@ -207,8 +226,10 @@ export async function handleVerify(request, env, now) {
   }
 
   if (fetchResult.notFound) {
-    // The stored username no longer resolves: rename/unverified detection.
-    await unverifyUsernameKey(db, usernameKey);
+    // A bare 404 is not a positive rename signal: anti-bot and transient
+    // misses also 404, and nulling username_key here would strand the account
+    // (and hand the recovery path a victim precondition). Only a profile that
+    // RESOLVES under a different name unverifies, below.
     return jsonError('token_not_found', request, env, 404);
   }
 

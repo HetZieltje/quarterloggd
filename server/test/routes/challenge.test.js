@@ -4,6 +4,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   testEnv,
   fetchWorker,
+  fetchWorkerStreamed,
   postJson,
   nextUsername,
   adminReset,
@@ -11,6 +12,7 @@ import {
   resetRateCounters,
 } from './helpers/client.js';
 import { generateKeyPair, exportPublicJwk } from '../../src/canonical.js';
+import { MAX_UNAUTH_BODY_BYTES } from '../../src/http.js';
 import { TOKEN_RE } from '../../src/token.js';
 import { CHALLENGE_TTL_MS } from '../../src/lww.js';
 import {
@@ -141,18 +143,62 @@ describe('POST /v1/challenge', () => {
     expect((await res.json()).error).toBe('invalid_json');
   });
 
-  it('caps outstanding unused challenges per username at 3', async () => {
+  it('rejects request bodies over the 16 KB cap with 413 body_too_large', async () => {
+    const big = 'x'.repeat(MAX_UNAUTH_BODY_BYTES + 1);
+    const res = await fetchWorker('POST', '/v1/challenge', {
+      body: big,
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(res.status).toBe(413);
+    expect((await res.json()).error).toBe('body_too_large');
+
+    // No Content-Length (streamed): the byte limit still applies.
+    const streamed = await fetchWorkerStreamed('POST', '/v1/challenge', big);
+    expect(streamed.status).toBe(413);
+    expect((await streamed.json()).error).toBe('body_too_large');
+  });
+
+  it('keeps the outstanding cap by evicting the oldest challenge, not locking the name', async () => {
     const username = nextUsername('outstanding');
     const { jwk } = await pubkey();
 
-    for (let i = 0; i < CHALLENGE_OUTSTANDING_CAP; i++) {
-      const res = await postJson('/v1/challenge', { username, pubkeyJwk: jwk });
-      expect(res.status).toBe(200);
+    // Three stale outstanding rows, oldest first (distinct ages make the
+    // eviction deterministic).
+    const now = Date.now();
+    const staleTokens = ['BQDQS-STALE001', 'BQDQS-STALE002', 'BQDQS-STALE003'];
+    for (let i = 0; i < staleTokens.length; i++) {
+      await testEnv.DB.prepare(
+        `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+         VALUES (?, ?, ?, 'test', ?, ?, NULL)`,
+      )
+        .bind(
+          staleTokens[i],
+          username.toLowerCase(),
+          JSON.stringify(jwk),
+          now - (staleTokens.length - i) * 60_000,
+          now + CHALLENGE_TTL_MS,
+        )
+        .run();
     }
+
+    // The fourth creation succeeds: an attacker who fills the cap can no
+    // longer lock the real owner out of binding.
     const fourth = await postJson('/v1/challenge', { username, pubkeyJwk: jwk });
-    expect(fourth.status).toBe(429);
-    expect((await fourth.json()).error).toBe('challenges_outstanding');
-    expect(fourth.headers.get('retry-after')).toBeTruthy();
+    expect(fourth.status).toBe(200);
+    const { token } = await fourth.json();
+
+    const rows = await testEnv.DB
+      .prepare(
+        'SELECT token FROM verify_challenges WHERE username_key = ? AND used_at IS NULL',
+      )
+      .bind(username.toLowerCase())
+      .all();
+    const tokens = rows.results.map((r) => r.token);
+    expect(tokens).not.toContain(staleTokens[0]);
+    expect(tokens).toContain(staleTokens[1]);
+    expect(tokens).toContain(staleTokens[2]);
+    expect(tokens).toContain(token);
+    expect(tokens).toHaveLength(CHALLENGE_OUTSTANDING_CAP);
   });
 
   it('counts only unused, unexpired challenges toward the outstanding cap', async () => {

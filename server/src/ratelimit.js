@@ -17,6 +17,10 @@ export const READ_SIGNED_PER_HOUR = 120;
 export const READ_SIGNED_USERNAMES_PER_HOUR = 30;
 export const DEVICE_REQUESTS_PER_HOUR = 600; // section 5.2 "per-device rate limits"
 export const VERIFY_PER_IP_PER_HOUR = 60; // cheap per-IP cap on /v1/verify attempts
+// Per-IP budget for verifies that reach the profile fetch, charged once per
+// verify's outbound batch. Each verify is capped at fetcher.MAX_FETCHES_PER_VERIFY
+// (3) fetches, so this bounds outbound Backloggd fetches at 60/hour/IP.
+export const VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR = 20;
 
 /** Start of the fixed window containing `now`. */
 export function windowStart(now, windowMs = HOUR_MS) {

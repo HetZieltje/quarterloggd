@@ -7,7 +7,8 @@
 //   - notFound: every surface 404s (username does not resolve)
 //   - antiBot: per-surface 403 (the anti-bot case from the failure ladder)
 //   - networkError: sockets destroyed (network-level failure)
-//   - tokens: challenge tokens placed on a chosen surface
+//   - tokens: challenge tokens placed on a chosen surface (bio/status/review)
+//   - commentTokens: tokens placed in a comment authored by another user
 //
 // An admin API (POST/GET /__admin/*) lets the workerd-side tests configure
 // fixtures and inspect the request log (paths + user agents).
@@ -21,16 +22,34 @@ const REQUEST_LOG_CAP = 1000;
 
 function htmlFor(profile, surface, tokens) {
   const tokenText = tokens.map((t) => t.token).join(' ');
-  return [
+  const commentText = profile.commentTokens.map((t) => t.token).join(' ');
+  const parts = [
     '<!doctype html>',
     '<html><head>',
     `<meta name="username" content="${profile.canonical}">`,
     `<title>${profile.canonical} - Backloggd</title>`,
     '</head><body>',
     `<h1>${profile.canonical}</h1>`,
-    `<div class="qs-bio" data-surface="${surface}">${tokenText}</div>`,
-    '</body></html>',
-  ].join('\n');
+    `<div class="user-bio">${surface === 'profile' ? tokenText : ''}</div>`,
+    `<div class="user-status">${surface === 'status' ? tokenText : ''}</div>`,
+    // A comment by someone else: never owner-authored, however it looks.
+    '<div class="comments">',
+    '<div class="comment">',
+    '<a class="comment-author" href="/u/otheruser/">otheruser</a>',
+    `<div class="comment-body">${commentText}</div>`,
+    '</div>',
+    '</div>',
+  ];
+  if (surface === 'reviews') {
+    parts.push(
+      '<div class="review-card">',
+      `<a class="review-author" href="/u/${profile.username}/">${profile.canonical}</a>`,
+      `<div class="review-text">${tokenText}</div>`,
+      '</div>',
+    );
+  }
+  parts.push('</body></html>');
+  return parts.join('\n');
 }
 
 export function createFakeBackloggdServer() {
@@ -58,6 +77,7 @@ export function createFakeBackloggdServer() {
         reviews: Boolean(fixture.antiBot && fixture.antiBot.reviews),
       },
       tokens: Array.isArray(fixture.tokens) ? fixture.tokens : [],
+      commentTokens: Array.isArray(fixture.commentTokens) ? fixture.commentTokens : [],
     });
   }
 

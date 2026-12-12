@@ -16,6 +16,7 @@ import {
   signRequest,
 } from './helpers/client.js';
 import { generateKeyPair } from '../../src/canonical.js';
+import { MAX_SIGNED_BODY_BYTES } from '../../src/http.js';
 import { CLOCK_WINDOW_MS, NONCE_PURGE_MS } from '../../src/lww.js';
 
 beforeEach(async () => {
@@ -140,6 +141,21 @@ describe('auth middleware', () => {
     });
     expect(res.status).toBe(401);
     expect((await res.json()).error).toBe('invalid_signature');
+  });
+
+  it('rejects signed request bodies over the 256 KB cap with 413', async () => {
+    const bound = await bindDevice({ username: nextUsername('bigbody') });
+    const big = 'x'.repeat(MAX_SIGNED_BODY_BYTES + 1);
+
+    const res = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: big,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(res.status).toBe(413);
+    expect((await res.json()).error).toBe('body_too_large');
   });
 
   it('bodyless requests sign the empty-string hash', async () => {

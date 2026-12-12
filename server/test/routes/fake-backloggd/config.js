@@ -10,6 +10,6 @@ export const TEST_ENV_OVERRIDES = {
   QS_BACKLOGGD_BASE_URL: FAKE_BASE_URL,
   QS_FETCH_RETRY_BASE_MS: '2',
   QS_FETCH_ATTEMPTS: '3',
-  QS_FETCH_TIMEOUT_MS: '5000',
+  QS_FETCH_TIMEOUT_MS: '3000',
   QS_CORS_ORIGINS: 'chrome-extension://testextension',
 };

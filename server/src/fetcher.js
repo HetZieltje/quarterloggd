@@ -28,7 +28,12 @@ export const DEFAULT_SURFACE_TEMPLATES = [
 
 const DEFAULT_ATTEMPTS_PER_SURFACE = 3;
 const DEFAULT_RETRY_BASE_MS = 250;
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = 3_000;
+
+// Hard budget on outbound fetches per verify attempt: the ladder may retry
+// and try alternate surfaces, but an unauthenticated caller must never be
+// able to amplify one verify into a fetch storm.
+export const MAX_FETCHES_PER_VERIFY = 3;
 
 function envNumber(env, name, fallback) {
   const raw = env && env[name];
@@ -96,6 +101,48 @@ export function extractCanonicalUsername(html) {
   return null;
 }
 
+// Owner-authored regions of a profile page: the bio, the status, and review
+// cards. Everything else (comments, other users' reviews, page chrome) is
+// authored by other people.
+const OWNER_TEXT_RE =
+  /<(?:div|p|span)[^>]*class=["'][^"']*\b(?:bio|status)\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|p|span)>/gi;
+const REVIEW_CARD_RE =
+  /<(?:div|article)[^>]*class=["'][^"']*\breview(?:-card)?\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|article)>/gi;
+const REVIEW_AUTHOR_RE =
+  /class=["'][^"']*\breview-author\b[^"']*["'][^>]*>([^<]*)</i;
+
+/** Visible text of a markup fragment (tags stripped, whitespace collapsed). */
+function visibleText(fragment) {
+  return fragment
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Extract the profile text the OWNER controls: bio, status and the owner's own
+ * public reviews. The challenge token is only ever searched here, so content
+ * authored by others (comments on the profile, reviews by other users) can
+ * never satisfy a challenge pinned to this username.
+ *
+ * Regex-based on purpose: the real markup is tuned by the Phase A experiment.
+ */
+export function extractOwnedText(html, username) {
+  if (typeof html !== 'string') return '';
+  const owned = [];
+  for (const match of html.matchAll(OWNER_TEXT_RE)) owned.push(visibleText(match[1]));
+
+  const usernameKey = String(username || '').toLowerCase();
+  for (const match of html.matchAll(REVIEW_CARD_RE)) {
+    const block = match[1];
+    const author = block.match(REVIEW_AUTHOR_RE);
+    if (author && author[1].trim().toLowerCase() === usernameKey) {
+      owned.push(visibleText(block));
+    }
+  }
+  return owned.join('\n');
+}
+
 /**
  * Fetch the pinned username's public surfaces looking for the challenge token.
  *
@@ -125,18 +172,22 @@ export async function fetchProfileForToken(opts) {
 
   let lastStatus = null;
   let networkAttempts = 0;
-  let totalAttempts = 0;
+  let fetches = 0;
 
-  for (const [surfaceIndex, template] of templates.entries()) {
-    const url = base + template.replaceAll('{username}', encodeURIComponent(username));
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      totalAttempts++;
-      if (attempt > 0) {
+  // Round-robin over the surfaces, at most MAX_FETCHES_PER_VERIFY requests in
+  // total: a blocked profile still gets the alternate surfaces tried, while
+  // the hard budget bounds what one unauthenticated verify can amplify into.
+  outer: for (let round = 0; round < attempts; round++) {
+    for (const [surfaceIndex, template] of templates.entries()) {
+      if (fetches >= MAX_FETCHES_PER_VERIFY) break outer;
+      fetches++;
+      if (round > 0) {
         // Exponential backoff with jitter, per the failure ladder.
-        const delay = retryBase * 2 ** (attempt - 1) + Math.random() * retryBase;
+        const delay = retryBase * 2 ** (round - 1) + Math.random() * retryBase;
         await sleep(delay);
       }
 
+      const url = base + template.replaceAll('{username}', encodeURIComponent(username));
       let res;
       let html = null;
       try {
@@ -162,13 +213,15 @@ export async function fetchProfileForToken(opts) {
 
       if (res.status === 200) {
         const canonicalUsername = extractCanonicalUsername(html);
-        if (typeof html === 'string' && html.includes(token)) {
+        // Only owner-authored text counts: a token in a comment or another
+        // user's review on this page must not satisfy the challenge.
+        if (extractOwnedText(html, username).includes(token)) {
           return { found: true, canonicalUsername: canonicalUsername || null };
         }
         // Surface answered but the token is not here: move to the next
-        // surface without burning more retries on this one.
+        // surface without burning more fetches on this one.
         lastStatus = 'token-absent';
-        break;
+        continue;
       }
 
       if (res.status === 404) {
@@ -182,15 +235,15 @@ export async function fetchProfileForToken(opts) {
           return { found: false, notFound: true };
         }
         lastStatus = 'surface-404';
-        break;
+        continue;
       }
 
-      // 403 anti-bot or 5xx: retry the same surface with backoff.
+      // 403 anti-bot or 5xx: retry this surface on the next round.
       lastStatus = res.status;
     }
   }
 
-  if (totalAttempts > 0 && networkAttempts === totalAttempts) {
+  if (fetches > 0 && networkAttempts === fetches) {
     return { found: false, networkError: true, lastStatus };
   }
   return { found: false, notFound: false, lastStatus };
