@@ -19,6 +19,12 @@
 
 ### Fixed
 
+- (2.4.2) The popup no longer shows the session line ("Syncing as ...",
+  "Signed in as ... - connect to sync", "Signed out of Backloggd - sync
+  paused") in Local mode: nothing syncs there, so saying "Syncing as" next
+  to the Local-only status line was contradictory. The session line is a
+  Cloud-mode feature; Local keeps the plain status line.
+
 - (2.4.1) In Cloud mode the popup now offers the connect flow when you are
   signed in as an account that has no device binding, instead of showing the
   connected view of another account's binding ("Connected as ...") with no

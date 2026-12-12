@@ -277,6 +277,14 @@
   // Both lines live inside #pp-main, so the wizard (which hides main) hides
   // them with it; a later render() refreshes them before main shows again.
   function renderSessionLine() {
+    // Every session line is sync phrasing ("Syncing as", "connect to sync",
+    // "sync paused"); in Local mode nothing syncs, so the plain status line
+    // ("switch to Cloud to sync") is the whole story there.
+    if (currentMode() !== 'cloud') {
+      els.session.classList.add('hidden');
+      els.sessionRemembered.classList.add('hidden');
+      return;
+    }
     var line = sessionLine(state.status);
     els.session.textContent = line || '';
     els.session.classList.toggle('hidden', !line);
