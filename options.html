@@ -57,11 +57,13 @@
 
       <p id="key-storage-warning" class="disclosure hidden" role="status"></p>
 
-      <h3>Connect this browser</h3>
-      <p class="hint">Proves you own the Backloggd account without any password. The toolbar popup is the primary flow: it gives you a one-time token and checks for it automatically while you create a public list titled with it. This page is the manual fallback: start a challenge, place the token, verify. No password or cookie is ever sent.</p>
-      <div class="row">
-        <input id="username-input" type="text" placeholder="Backloggd username" maxlength="32" autocomplete="username" spellcheck="false">
-        <button id="start-challenge" type="button">Start challenge</button>
+      <div id="connect-box">
+        <h3>Connect this browser</h3>
+        <p class="hint">Proves you own the Backloggd account without any password. The toolbar popup is the primary flow: it gives you a one-time token and checks for it automatically while you create a public list titled with it. This page is the manual fallback: start a challenge, place the token, verify. No password or cookie is ever sent.</p>
+        <div class="row">
+          <input id="username-input" type="text" placeholder="Backloggd username" maxlength="32" autocomplete="username" spellcheck="false">
+          <button id="start-challenge" type="button">Start challenge</button>
+        </div>
       </div>
 
       <div id="challenge-box" class="challenge hidden">

@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- (2.3.3) The options page no longer shows the "Connect this browser" block
+  (heading, explainer and username row) while this browser is already bound;
+  the status tiles and Authorized devices list are the whole story then.
+  Disconnecting brings the block back. A stale pending challenge from the
+  popup is no longer adopted into the page while bound.
+
 - (2.3.2) The "Open your lists on Backloggd" link on the token step no longer
   points at the dead global /lists/new page (that URL does not exist; list
   creation lives behind the profile name dropdown). With a known username it

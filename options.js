@@ -56,6 +56,7 @@
     keyStorageWarning: $('key-storage-warning'),
     username: $('username-input'),
     startChallenge: $('start-challenge'),
+    connectBox: $('connect-box'),
     challengeBox: $('challenge-box'),
     challengeTokenDisplay: $('challenge-token-display'),
     challengeExpiry: $('challenge-expiry'),
@@ -232,6 +233,10 @@
     status = status || {};
     setKeyStorageWarning(status.keyStorage);
     var user = boundUsername();
+    // The connect block (heading, explainer, username row) only makes sense
+    // when this browser is not bound yet; once it is, disconnecting is the
+    // way back to it.
+    els.connectBox.classList.toggle('hidden', Boolean(user));
     els.statusUser.textContent = user || 'Not connected';
     els.statusPull.textContent = formatTime(status.lastPullAt);
     var lastError = status.lastError ? String(status.lastError) : 'None';
@@ -305,6 +310,7 @@
         els.statusError.classList.add('error-text');
         els.statusQueue.textContent = '-';
         els.disconnect.classList.add('hidden');
+        els.connectBox.classList.remove('hidden');
         renderDevices([]);
         return;
       }
@@ -323,6 +329,10 @@
   function adoptPendingChallenge(status) {
     var pending = status && status.pending;
     if (!pending || !pending.token) return;
+    // Already bound: a lingering pending challenge is stale (its token was
+    // consumed by the binding). The connect block is hidden, so adopting
+    // would orphan the challenge box under the device list.
+    if (boundUsername()) return;
     var boxVisible = !els.challengeBox.classList.contains('hidden');
     if (boxVisible && els.challengeToken.value.trim()) return;
     els.challengeBox.classList.remove('hidden');
