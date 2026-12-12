@@ -47,6 +47,11 @@
   // turbo:load, `fetched` still holds the old profile's map and a mutation
   // could paint it into the new document.
   let fetchedFor = '';
+  // v2.5.4: the homepage "Latest from friends" feed (and the friends activity
+  // page) shows MANY raters at once, so the feed map is rater-keyed:
+  // Map<raterUsername, Map<gameId, stars>>. Null until the SW answers; the
+  // same invalidation rules as `fetched` apply (reqSeq, turbo:load, toggle).
+  let feedFetched = null;
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
 
@@ -141,26 +146,31 @@
   // it from there instead of the card's data-rating, which the patch may have
   // overwritten with the exact value.
   function preserveServerRating(row) {
+    if (row.hasAttribute('data-qs-server-rating')) return;
     const col = row.closest('.col-cus-user-games');
-    if (!col || row.hasAttribute('data-qs-server-rating')) return;
     let val = null;
-    const kept = col.querySelector('[data-qs-server-rating]');
-    if (kept) {
-      const p = parseFloat(kept.getAttribute('data-qs-server-rating'));
-      if (Number.isFinite(p)) val = p;
-    }
-    if (val == null) {
-      const rated = col.querySelector('[data-rating]');
-      if (rated) {
-        const r = parseFloat(rated.getAttribute('data-rating'));
-        if (Number.isFinite(r)) val = r; // already the site's 0-10 scale
-      } else {
-        const top = row.querySelector('.stars-top');
-        const w = top && top.style.width;
-        if (w && /%$/.test(w)) {
-          const pct = parseFloat(w);
-          if (Number.isFinite(pct)) val = pct / 10; // width% = (0-10 value) * 10
+    if (col) {
+      const kept = col.querySelector('[data-qs-server-rating]');
+      if (kept) {
+        const p = parseFloat(kept.getAttribute('data-qs-server-rating'));
+        if (Number.isFinite(p)) val = p;
+      }
+      if (val == null) {
+        const rated = col.querySelector('[data-rating]');
+        if (rated) {
+          const r = parseFloat(rated.getAttribute('data-rating'));
+          if (Number.isFinite(r)) val = r; // already the site's 0-10 scale
         }
+      }
+    }
+    // v2.5.4: feed rows sit outside any collection column - the row's own
+    // percentage width is the server value there (width% = (0-10 value) * 10).
+    if (val == null) {
+      const top = row.querySelector('.stars-top');
+      const w = top && top.style.width;
+      if (w && /%$/.test(w)) {
+        const pct = parseFloat(w);
+        if (Number.isFinite(pct)) val = pct / 10;
       }
     }
     if (val != null) row.setAttribute('data-qs-server-rating', String(val));
@@ -209,6 +219,11 @@
   // resolve to null and stay untouched; the geometry helper is idempotent, so
   // re-painting is free.
   function renderRows() {
+    renderProfileRows();
+    renderFeed();
+  }
+
+  function renderProfileRows() {
     if (!fetched || !fetched.size) return;
     // The map belongs to a previous document (Turbo swapped the body before
     // turbo:load cleared it): never paint it into the current one.
@@ -228,13 +243,51 @@
     patchCards();
   }
 
+  // v2.5.4: the homepage "Latest from friends" feed (and the friends activity
+  // page) renders one column per entry inside #friends-activity; each entry
+  // carries the rater's /u/<name>/ link, the game card's game_id and the
+  // site's OWN .star-ratings-static row for the rater's rating of that game.
+  // The rows are the same widget the profile path paints, so the same geometry
+  // path applies - keyed per rater instead of per page user.
+  function feedEntries() {
+    const host = document.getElementById('friends-activity');
+    if (!host) return [];
+    const out = [];
+    [...host.children].forEach(entry => {
+      const userLink = entry.querySelector('a[href^="/u/"]');
+      const card = entry.querySelector('[game_id]');
+      const row = entry.querySelector('.star-ratings-static');
+      if (!userLink || !card || !row) return;
+      const m = /^\/u\/([^/]+)\/?$/.exec(userLink.getAttribute('href') || '');
+      const rater = m && m[1] ? decodeURIComponent(m[1]) : null;
+      const gameId = card.getAttribute('game_id');
+      if (!rater || !GAME_ID_RE.test(gameId || '')) return;
+      out.push({ rater: rater, gameId: gameId, row: row });
+    });
+    return out;
+  }
+
+  function renderFeed() {
+    if (!feedFetched || !feedFetched.size || !geom) return 0;
+    let painted = 0;
+    feedEntries().forEach(en => {
+      const inner = feedFetched.get(en.rater);
+      const stars = inner ? inner.get(en.gameId) : null;
+      if (stars == null) return; // rater shares nothing for this game
+      preserveServerRating(en.row);
+      geom.fixStaticRow(en.row, stars);
+      painted++;
+    });
+    return painted;
+  }
+
   async function load() {
     // Invalidate older in-flight loads FIRST: a turbo:load onto a non-profile
     // page returns below, but a stale in-flight response from the previous
     // profile page must still be dropped.
     const req = ++reqSeq;
     const username = profileUsername();
-    if (!username) return; // non-profile page: nothing happens
+    if (!username) { loadFeed(req); return; } // feed surface: per-rater reads
     const resp = await requestRatings(username);
     if (req !== reqSeq) return; // a newer navigation owns the page now
     // Failure (unregistered, sharing off, show-others off, server down) or a
@@ -267,10 +320,42 @@
     else console.info(LOG, 'v2-client: no shared ratings for /u/' + username + '/');
   }
 
+  // v2.5.4: the feed pipeline - one SW read per DISTINCT rater in the feed
+  // (the SW's per-username cache makes repeat entries free), then the same
+  // paint/undo contract as the profile path. reqSeq invalidates a response
+  // that lands after a navigation or a toggle-off, exactly like load().
+  async function loadFeed(req) {
+    const entries = feedEntries();
+    if (!entries.length) return; // not a feed surface: nothing happens
+    const raters = [];
+    entries.forEach(en => { if (raters.indexOf(en.rater) === -1) raters.push(en.rater); });
+    const respList = await Promise.all(raters.map(r => requestRatings(r)));
+    if (req !== reqSeq) return; // a newer navigation or toggle owns the page now
+    const map = new Map();
+    raters.forEach((r, i) => {
+      const resp = respList[i];
+      const inner = new Map();
+      if (resp && resp.ok === true && !resp.disabled && Array.isArray(resp.ratings)) {
+        resp.ratings.forEach(rec => {
+          if (!rec || typeof rec !== 'object') return;
+          const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
+          if (!GAME_ID_RE.test(gameId)) return;
+          const stars = clampQuarter(rec.stars);
+          if (stars != null) inner.set(gameId, stars);
+        });
+      }
+      if (inner.size) map.set(r, inner);
+    });
+    feedFetched = map;
+    const painted = renderFeed();
+    if (map.size) console.log(LOG, 'v2-client: feed rendered', painted, 'rating(s) across', map.size, 'rater(s)');
+    else console.info(LOG, 'v2-client: feed has no shared ratings');
+  }
+
   // Turbo navigations swap the document under us: the fetched values belong to
   // the OLD profile, so drop them (and the sort's published map) and re-request
   // for the new pathname.
-  document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; clearProfileRatings(); load(); });
+  document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; feedFetched = null; clearProfileRatings(); load(); });
   // Security review NIT: the show-others toggle must take effect on an open
   // foreign page immediately, not at the next navigation. The SW owns the
   // settings store; watch it and undo the paint when the toggle flips off (the
@@ -326,6 +411,7 @@
       reqSeq++;
       fetched = null;
       fetchedFor = '';
+      feedFetched = null;
       clearProfileRatings();
       undoPaint();
       // The sort loses its exact-value authority: re-run it so the site's
@@ -341,7 +427,8 @@
   // .stars-top carries the server width set BEFORE insertion, so no style
   // attribute ever fires and the childList observer is the only witness.
   const rowMo = new MutationObserver(records => {
-    if (!fetched || !fetched.size || ownSurface()) return;
+    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size)) return;
+    if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
     let relevant = false;
     for (const rec of records) {
       for (const node of rec.addedNodes) {
@@ -375,7 +462,8 @@
   // ours: our writes are px, the site's are %/empty, and renderRows() writes
   // px again, so the guard terminates the loop.
   const styleMo = new MutationObserver(records => {
-    if (!fetched || !fetched.size || ownSurface()) return;
+    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size)) return;
+    if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
     for (const rec of records) {
       const t = rec.target;
       if (rec.attributeName === 'style' && t && t.nodeType === 1 &&
@@ -425,6 +513,8 @@
     renderRows: renderRows,
     load: load,
     fetched: () => fetched,
+    feedEntries: feedEntries,
+    feedFetched: () => feedFetched,
     ownSurface: ownSurface,
   };
 

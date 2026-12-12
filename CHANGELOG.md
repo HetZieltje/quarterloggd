@@ -2,6 +2,16 @@
 
 ### Added
 
+- (2.5.4) The homepage "Latest from friends" feed now shows exact quarter
+  stars. Every feed entry carries the rater's profile link, the game card and
+  the site's own star row; the extension reads one ratings map per DISTINCT
+  rater through the same anonymous read tier (the service worker's per-username
+  cache makes repeat entries free) and repaints those rows pixel-exact with the
+  rater's shared quarters - no added UI. Entries from raters who share nothing,
+  or games they never synced, keep the site's render untouched. The show-others
+  toggle undoes and re-paints the feed like every other surface, and a late
+  feed entry (pagination / hydration) re-paints through the same observer path.
+
 - (2.5.0) Sorting another user's collection by rating now orders by the exact
   quarters you see painted, not by the site's floored values. On a fellow
   user's rating-sorted collection view (/u/<name>/games/.../by/user-rating/)
