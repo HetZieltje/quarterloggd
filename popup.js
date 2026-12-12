@@ -225,6 +225,55 @@
     return out;
   }
 
+  // The signed-in username the browser last reported, or null. Only a
+  // positively reported name counts; a nameless or unknown session is null
+  // (never guessed at).
+  function sessionUsername() {
+    var session = state.status && state.status.session;
+    if (!session || typeof session !== 'object' || session.signedIn !== true) return null;
+    var username = typeof session.username === 'string' ? session.username : '';
+    return USERNAME_RE.test(username) ? username : null;
+  }
+
+  function sessionKnown() {
+    var session = state.status && state.status.session;
+    return !!(session && typeof session === 'object' && typeof session.signedIn === 'boolean');
+  }
+
+  function signedOutNow() {
+    var session = state.status && state.status.session;
+    return !!(sessionKnown() && session.signedIn === false);
+  }
+
+  function anyBinding() {
+    var status = state.status || {};
+    return !!(Array.isArray(status.devices) && status.devices.length);
+  }
+
+  // The account whose device binding drives sync right now. Known session:
+  // the session user only while activeAccount matches it, else null (another
+  // account's remembered binding must not masquerade as the session's).
+  // Unknown session (never reported, or an older service worker): legacy
+  // boundUser(), so every pre-2.4.0 behavior is preserved.
+  function sessionConnectedUser() {
+    var status = state.status || {};
+    if (!sessionKnown()) return boundUser();
+    if (status.session.signedIn !== true) return null;
+    var username = sessionUsername();
+    if (!username) return null;
+    if (status.activeAccount === undefined) return boundUser(); // hybrid build
+    return status.activeAccount === username ? username : null;
+  }
+
+  // The 2.4.1 scenario: the browser session names an account that has no
+  // device binding (or whose binding is not driving sync). The popup must
+  // offer the connect flow for THAT account instead of another account's
+  // connected view.
+  function namedUnboundSession() {
+    return sessionKnown() && !signedOutNow() && !!sessionUsername() &&
+      !sessionConnectedUser();
+  }
+
   // Both lines live inside #pp-main, so the wizard (which hides main) hides
   // them with it; a later render() refreshes them before main shows again.
   function renderSessionLine() {
@@ -255,6 +304,15 @@
       els.openSite.classList.toggle('hidden', !!els.username.value);
       if (els.username.value) els.start.focus();
       else els.username.focus();
+      // The reported browser session prefills the wizard without a tab
+      // round-trip: the service worker already knows who is signed in.
+      if (!detectAttempted && !els.username.value) {
+        var sessionName = sessionUsername();
+        if (sessionName) {
+          els.username.value = sessionName;
+          els.openSite.classList.toggle('hidden', !!els.username.value);
+        }
+      }
       // One silent detection attempt per popup lifetime: the active Backloggd
       // tab can prefill the username (bgd_qs_get_username, content script).
       if (!detectAttempted && !els.username.value) {
@@ -492,12 +550,21 @@
     els.shareRow.classList.toggle('hidden', mode !== 'cloud');
     els.share.disabled = mode !== 'cloud';
 
-    if (mode === 'cloud' && user) {
+    if (mode === 'cloud' && (sessionConnectedUser() || (anyBinding() && !namedUnboundSession()))) {
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
       var pull = formatTime(state.status && state.status.lastPullAt);
-      els.status.textContent = 'Connected as ' + user + (pull ? ' - last pull ' + pull : '');
+      els.status.textContent = 'Connected as ' + (sessionConnectedUser() || user) + (pull ? ' - last pull ' + pull : '');
       els.disconnect.classList.remove('hidden');
+    } else if (mode === 'cloud' && namedUnboundSession() &&
+        state.pendingToken && !isDiscarded(state.pendingToken) && !state.wizardOpen) {
+      // A stored challenge for the not-yet-connected session account must
+      // not hijack the open (2.3.1 rule): the main view stays, Cloud resumes.
+      els.main.classList.remove('hidden');
+      els.wizard.classList.add('hidden');
+      els.status.textContent = 'Connect as ' + (state.pendingUsername || sessionUsername() || 'your account') +
+        ' - your token is waiting.';
+      els.disconnect.classList.add('hidden');
     } else if (mode === 'local' && !state.wizardOpen) {
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
@@ -506,7 +573,10 @@
         : 'Ratings stay in this browser.';
       els.disconnect.classList.add('hidden');
     } else {
-      // Cloud clicked while unbound: the wizard drives.
+      // Cloud mode without a connected session account: the wizard drives.
+      // For a signed-in account with no binding it opens automatically (and
+      // prefills that account); a signed-out or unknown session keeps the
+      // legacy Cloud-click behavior.
       showWizard();
     }
     renderSessionLine();
@@ -562,7 +632,12 @@
   }
 
   function applyMode(mode) {
-    if (mode === 'sync' && !boundUser()) {
+    // Cloud opens the connect wizard whenever no binding drives sync for the
+    // reported session: a signed-in unbound account, or legacy unbound. A
+    // signed-out browser with remembered bindings keeps the main view (sync
+    // is merely paused); Cloud click there re-affirms the mode as before.
+    if (mode === 'sync' && !sessionConnectedUser() &&
+        !(signedOutNow() && anyBinding())) {
       clearMsg();
       state.wizardOpen = true;
       if (run.controller && run.controller.isActive()) {

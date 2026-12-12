@@ -19,6 +19,14 @@
 
 ### Fixed
 
+- (2.4.1) In Cloud mode the popup now offers the connect flow when you are
+  signed in as an account that has no device binding, instead of showing the
+  connected view of another account's binding ("Connected as ...") with no
+  way forward. The wizard opens straight on the signed-in account's name.
+  A pending challenge still keeps the main view until you click Cloud (2.3.1
+  no-hijack rule). Legacy installs whose session is unknown keep the old
+  behavior.
+
 - (2.3.3) The options page no longer shows the "Connect this browser" block
   (heading, explainer and username row) while this browser is already bound;
   the status tiles and Authorized devices list are the whole story then.
