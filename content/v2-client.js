@@ -170,9 +170,36 @@
     if (relevant) renderRows();
   });
   rowMo.observe(document.documentElement, { childList: true, subtree: true });
+  // The site also rewrites painted rows IN PLACE: a hydration / late-layout
+  // pass can reset a clip layer's inline width back to server truth (a
+  // percentage) without adding or removing any node, which the childList
+  // observer cannot see — the painted value is silently wiped. Watch style
+  // changes on clip layers and re-paint when a width is no longer one of
+  // ours: our writes are px, the site's are %/empty, and renderRows() writes
+  // px again, so the guard terminates the loop.
+  const styleMo = new MutationObserver(records => {
+    if (!fetched || !fetched.size || ownSurface()) return;
+    for (const rec of records) {
+      const t = rec.target;
+      if (rec.attributeName === 'style' && t && t.nodeType === 1 &&
+          t.classList && t.classList.contains('stars-top') &&
+          !/px\s*$/.test(t.style.width || '')) {
+        renderRows();
+        return;
+      }
+    }
+  });
+  styleMo.observe(document.documentElement, { attributes: true, attributeFilter: ['style'], subtree: true });
   // Pixel clip widths go stale on resize / font swap — re-measure (same rule
   // as V1's scan-on-resize).
   window.addEventListener('resize', () => renderRows());
+  // A row hidden or zero-width at paint time, or an in-place rewrite landing
+  // around these events, both get a final idempotent pass here.
+  if (document.readyState === 'complete') renderRows();
+  else window.addEventListener('load', () => renderRows());
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => renderRows()).catch(() => {});
+  }
 
   // Debug hook for the V2 CDP section and live probing (isolated world;
   // distinct name from the V1 __bgdQS / __bgdQSDebug hooks).

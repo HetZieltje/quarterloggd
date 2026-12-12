@@ -19,6 +19,16 @@
 
 ### Fixed
 
+- (2.4.5) Another user's quarter-star rating stays painted on the default
+  "when added" profile sort. The site rewrites the rating rows in place a
+  moment after they render (a hydration pass resets each star clip's inline
+  width back to the server-floored percentage), which silently wiped the
+  extension's paint while leaving other sorts untouched. The content script
+  now watches style rewrites on the star clip layers and re-paints any row
+  whose width is no longer one of its own px values, so a wiped quarter
+  value (for example 0.75 rendered as the server floor of half a star) is
+  restored immediately.
+
 - (2.4.4) A bound install no longer shows a blank profile page when the
   signed read tier is unhealthy. A profile lookup that fails with a bad
   signature, clock skew, a device rate limit, or a network error (for
