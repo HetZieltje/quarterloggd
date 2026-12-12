@@ -1,4 +1,4 @@
-/* Backloggd Quarter Stars V2 - options page.
+/* Quarterloggd V2 - options page.
  *
  * Extension messaging protocol (chrome.runtime.sendMessage). Every request is
  * { type, ...payload }; every response is { ok: true, ...data } or

@@ -1,4 +1,4 @@
-/* Backloggd Quarter Stars — V2 thin client (content script, isolated world)
+/* Quarterloggd — V2 thin client (content script, isolated world)
  *
  * Wave 2A: cross-user profile rendering.
  * On /u/<username>/ pages this client asks the service worker for that

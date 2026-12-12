@@ -1,4 +1,4 @@
-# Install and use Backloggd Quarter Stars
+# Install and use Quarterloggd
 
 ## Install the unpacked extension
 
@@ -30,7 +30,7 @@ Local/Cloud switch:
 - **Local** (default): ratings stay in this browser. Nothing of yours is uploaded and the
   server is not written to.
 - **Cloud**: ratings are backed up to the sync server and can be shared with other
-  Quarter Stars users. Cloud needs a connected account first.
+  Quarterloggd users. Cloud needs a connected account first.
 
 Checkboxes:
 

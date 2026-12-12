@@ -1,4 +1,4 @@
-/* Backloggd Quarter Stars — shared static-row geometry (V2 wave 2A)
+/* Quarterloggd — shared static-row geometry (V2 wave 2A)
  *
  * The static-row painting/geometry path extracted from content/quarter-stars.js
  *: the pixel-exact clip

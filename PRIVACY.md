@@ -52,7 +52,7 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
   - CORS allows only extension origins and `https://backloggd.com`, with no
     credentials. Reads are per-username only, cursor-paginated, 500 ratings per page.
     There is no list or search endpoint.
-- Sharing on (default): other Quarter Stars users and anonymous readers can see your
+- Sharing on (default): other Quarterloggd users and anonymous readers can see your
   exact ratings for your username.
 - Sharing off: the endpoint returns `{ratings: [], cursor: null, more: false}` with
   status 404 to everyone except your own signed devices. The same shape is used for

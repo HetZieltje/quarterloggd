@@ -1,4 +1,4 @@
-# Backloggd Quarter Stars V2 companion sync server.
+# Quarterloggd V2 companion sync server.
 # Local development needs no Cloudflare credentials: `wrangler dev` runs the
 # Worker in local workerd with a local, file-backed D1. Migrations in
 # migrations/ are applied automatically to the local database.

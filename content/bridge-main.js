@@ -1,4 +1,4 @@
-// MAIN-world bridge for Backloggd Quarter Stars.
+// MAIN-world bridge for Quarterloggd.
 // Declared as a "world": "MAIN" content script in the manifest, so Chrome
 // injects it itself — page CSP cannot block it (unlike an inline <script>
 // appended by the isolated-world content script).

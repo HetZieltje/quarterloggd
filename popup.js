@@ -1,4 +1,4 @@
-/* Backloggd Quarter Stars V2 - toolbar action popup.
+/* Quarterloggd V2 - toolbar action popup.
  *
  * Same message protocol as the options page (see options.js header):
  * every request is { type, ...payload }, every response { ok, ... } or

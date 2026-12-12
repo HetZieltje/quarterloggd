@@ -1,5 +1,13 @@
 ## v2 - unreleased
 
+### Changed
+
+- (2.2.0) The extension is renamed to **Quarterloggd** everywhere user-visible:
+  manifest name and toolbar title, popup and options pages, docs, and the
+  server package description. Identifiers, storage keys, the export format
+  (`bgd-qs-ratings`), the `BQDQS-` token prefix, and the `qs-sync` worker name
+  are unchanged, so existing local data, exports, and sync keep working.
+
 ### Fixed
 
 - (2.1.3) The automatic connect now writes the bio through the site's real
@@ -44,7 +52,7 @@
   pasted on the public Backloggd profile binds the device; the token is 40 bits, single use,
   15-minute TTL. Platforms without CryptoKey storage fall back to an extractable JWK in
   extension storage, flagged in the options page.
-- Shared-ratings display: on `/u/<username>/` pages, other Quarter Stars users' exact ratings
+- Shared-ratings display: on `/u/<username>/` pages, other Quarterloggd users' exact ratings
   are painted into the existing star rows (read-only, no added site UI), behind the
   "Show others' ratings" option (default on).
 - Full options page: storage mode, share/show toggles, connect wizard, sync status, the

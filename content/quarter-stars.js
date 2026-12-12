@@ -1,4 +1,4 @@
-/* Backloggd Quarter Stars — content script
+/* Quarterloggd — content script
  *
  * Replaces Backloggd's native half-star rating widget with a quarter-star (0.5-5.0)
  * version that looks identical: same FontAwesome glyph, font, size and colors are

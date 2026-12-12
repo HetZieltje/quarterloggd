@@ -235,7 +235,7 @@ function main() {
   const version = manifest.version;
   if (!version) throw new Error('manifest.json has no version field');
 
-  console.log(`package-release: Backloggd Quarter Stars v${version}`);
+  console.log(`package-release: Quarterloggd v${version}`);
   const releaseDir = path.join(RELEASE_ROOT, `v${version}`);
   if (fs.existsSync(releaseDir)) {
     console.log(`cleaning ${rel(releaseDir)}`);

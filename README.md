@@ -1,6 +1,6 @@
-# Backloggd Quarter Stars
+# Quarterloggd
 
-Backloggd Quarter Stars is a Manifest V3 browser extension for [backloggd.com](https://backloggd.com). It replaces the site's native half-star rating widget with a quarter-star version (0.5 to 5.0 in 0.25 steps) on game pages, search results and the log modal. Backloggd itself only keeps floored/half values, so the extension stores the exact quarter in `chrome.storage.local` and, optionally, syncs it through a Cloudflare Worker so Quarter Stars users can see each other's ratings.
+Quarterloggd is a Manifest V3 browser extension for [backloggd.com](https://backloggd.com). It replaces the site's native half-star rating widget with a quarter-star version (0.5 to 5.0 in 0.25 steps) on game pages, search results and the log modal. Backloggd itself only keeps floored/half values, so the extension stores the exact quarter in `chrome.storage.local` and, optionally, syncs it through a Cloudflare Worker so Quarterloggd users can see each other's ratings.
 
 ## Features
 

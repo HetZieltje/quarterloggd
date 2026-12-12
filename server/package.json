@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Backloggd Quarter Stars V2 companion sync server (Cloudflare Worker + D1).",
+  "description": "Quarterloggd V2 companion sync server (Cloudflare Worker + D1).",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

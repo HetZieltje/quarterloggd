@@ -1,4 +1,4 @@
-/* Backloggd Quarter Stars V2 - export/import core.
+/* Quarterloggd V2 - export/import core.
  *
  * Pure, dependency-free module shared by the options page (classic script,
  * exposes `self.BGDQSExport`) and Node unit tests (`require()`).
