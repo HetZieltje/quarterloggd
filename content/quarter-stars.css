@@ -139,15 +139,22 @@
 
 /* v1.7.2: the site's `#ratings-bars-height .col:hover .bar-h` highlighted BOTH
  * quarter bars. Restore per-bar hover using the site's own colors (no new
- * visual style): only the bar under the pointer gets the hover color. */
-#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h:not(:hover) {
+ * visual style): only the bar under the pointer gets the hover color.
+ * v2.5.10: "under the pointer" is now the bar whose HALF-COLUMN the pointer's x
+ * falls in, driven by the full-height anchor's mousemove (a .qs-hover class the
+ * content script toggles), not the painted bar's own :hover. Stock lights the
+ * bar from the column hover at ANY y; the old .bar-h:hover only lit it over the
+ * painted rectangle, so a short bar stayed dark until the mouse was over the bar
+ * itself. The colour now follows the quarter the pointer is over, anywhere in
+ * the column's height. */
+#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h:not(.qs-hover) {
   background-color: var(--back-pink);
 }
 
-#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h.empty:not(:hover) {
+#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h.empty:not(.qs-hover) {
   background-color: rgba(150, 150, 150, 0.21);
 }
 
-#ratings-bars-height .col > a[data-qs-quarters] > .bar-h:hover {
+#ratings-bars-height .col:hover > a[data-qs-quarters] > .bar-h.qs-hover {
   background-color: var(--back-pink-dk);
 }

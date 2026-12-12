@@ -492,7 +492,13 @@
         a.appendChild(b2);
         bars = [...a.querySelectorAll('.bar-h')];
       }
-      [2 * n - 1, 2 * n].forEach((qi, idx) => {
+      // The lowest column holds only ONE real quarter (0.5): its lower slot
+      // (0.25) is never a rating. Put the 0.5 bar on the LEFT half so it sits
+      // flush at the column's left edge like stock's first bar, and leave the
+      // dead 0.25 slot on the right - the user caught the empty space to the
+      // LEFT of the 0.5 bar while it sat on the right half.
+      const qis = n === 1 ? [2, 1] : [2 * n - 1, 2 * n];
+      qis.forEach((qi, idx) => {
         const bar = bars[idx];
         if (!bar) return;
         const c = qc[qi] || 0;
@@ -516,6 +522,11 @@
       bars[0].style.left = '0';
       bars[1].style.width = '50%';
       bars[1].style.left = '50%';
+      // The lowest column's dead 0.25 slot collapses to zero width so the
+      // column shows a SINGLE flush-left 0.5 bar and no phantom second slot
+      // beside it - the user caught the dead slot lighting on hover next to
+      // the 0.5 and reading the column as two bars again.
+      if (n === 1) bars[1].style.width = '0';
       // The hitbox is the FULL-HEIGHT anchor, like the native bars: the
       // pointer's x position picks the quarter (left half = lower, right half
       // = upper), so hovering anywhere in the column always matches a bar and
@@ -531,6 +542,16 @@
           const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
           // 0.25 is no longer a rating - the lowest slot reads 0.5 (V1 rule).
           const qi = Math.max(2, qiRaw);
+          // The hover colour follows the pointer's x (which half of the column) at
+          // ANY y - stock lights the bar from the column hover, not just over the
+          // painted rectangle. This full-height mousemove already picks the quarter
+          // from x; drive the colour from the same spot so a short bar lights up
+          // anywhere in its half-column.
+          // The lowest column's single 0.5 bar lives on the LEFT half, so any
+          // pointer x in that column lights bars[0].
+          const hoverIdx = n === 1 ? 0 : Math.min(1, Math.max(0, qi - (2 * n - 1)));
+          bars[0].classList.toggle('qs-hover', hoverIdx === 0);
+          bars[1].classList.toggle('qs-hover', hoverIdx === 1);
           // Read the CURRENT snapshot from the anchor - the closure's qc is
           // stale after a re-render pass (V1 v1.8.2 rule).
           const qcNow = a.__qsQc || qc;
@@ -592,6 +613,12 @@
               if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
             }, 0);
           }
+        });
+        // Clear the hover colour when the pointer leaves the column so a bar never
+        // stays lit after the mouse moves off it.
+        a.addEventListener('mouseleave', () => {
+          bars[0].classList.remove('qs-hover');
+          bars[1].classList.remove('qs-hover');
         });
       }
     });

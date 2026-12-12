@@ -68,6 +68,27 @@
 
 ### Fixed
 
+- (2.5.10) The Personal Ratings quarter histogram's hover colour now follows
+  the pointer anywhere in a column, matching stock. The site lights a bar from
+  the column hover - any y within the graph at that bar's x - but the quarter
+  treatment had keyed the hover colour to each painted bar's own :hover, so a
+  short bar stayed dark until the mouse was physically over the bar rectangle
+  instead of anywhere in its column; the user caught it against stock on the
+  live page. The full-height column anchor now drives the highlight from its
+  existing mousemove (a qs-hover class on the bar under the pointer's x half),
+  cleared on mouseleave, on the own page and on other users' pages alike; the
+  V1 suite asserts the any-y hitbox lights the correct bar on each half.
+
+- (2.5.10) The lowest histogram column now shows a single flush-left 0.5 bar
+  instead of a half-width bar with a dead empty slot beside it. The column holds
+  only one real quarter - the 0.25 slot is never a rating - so the 0.5 bar sits
+  half-width flush at the column's left edge like stock's first bar and the dead
+  slot collapses to zero width. Previously the dead slot left empty space to the
+  left of the bar and lit on hover beside the 0.5, reading the column as two
+  bars; the user caught both on the live page. The own page and other users'
+  pages share the geometry, and the profile suite asserts the single flush-left
+  bar in real pixels.
+
 - (2.5.8) The Personal Ratings quarter histogram's lowest column no longer
   reads as a double-width bar. The 2.5.7 split kept the 0.5 column's single
   bar at the native full width while every other column's bars were half the
