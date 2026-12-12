@@ -26,6 +26,7 @@
     msg: $('pp-msg'),
     main: $('pp-main'),
     status: $('pp-status'),
+    shareRow: $('pp-share-row'),
     share: $('pp-share'),
     showOthers: $('pp-show-others'),
     disconnect: $('pp-disconnect'),
@@ -36,6 +37,7 @@
     start: $('pp-start'),
     token: $('pp-token'),
     copy: $('pp-copy'),
+    restart: $('pp-restart'),
     profileLink: $('pp-profile-link'),
     verify: $('pp-verify'),
     expiry: $('pp-expiry'),
@@ -150,7 +152,38 @@
     } else {
       els.stepUser.classList.remove('hidden');
       els.stepToken.classList.add('hidden');
+      prefillUsername();
     }
+  }
+
+  // Ask the active tab's content script for the signed-in username so the
+  // user does not have to type it. The field stays editable: detection is
+  // best effort and silent when the active tab is not backloggd.com.
+  function prefillUsername() {
+    if (els.username.value) return;
+    var done = false;
+    var finish = function (username) {
+      if (done) return;
+      done = true;
+      if (username && !els.username.value) {
+        els.username.value = username;
+        els.start.focus();
+      }
+    };
+    try {
+      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+        var tab = tabs && tabs[0];
+        if (!tab || typeof tab.id !== 'number') { finish(null); return; }
+        try {
+          chrome.tabs.sendMessage(tab.id, { type: 'bgd_qs_get_username' }, function (res) {
+            if (chrome.runtime.lastError) { finish(null); return; } // not a site tab
+            finish(res && res.username ? String(res.username) : null);
+          });
+        } catch (_) { finish(null); }
+      });
+    } catch (_) { finish(null); }
+    // Never let a sleeping tab hold the wizard hostage.
+    setTimeout(function () { finish(null); }, 1500);
   }
 
   function render() {
@@ -163,6 +196,11 @@
 
     els.share.checked = state.settings.shareEnabled !== false;
     els.showOthers.checked = state.settings.showOthers !== false;
+    // Sharing writes to the server, so it only exists in Cloud mode; the row
+    // is hidden rather than greyed to keep Local uncluttered. "Show others"
+    // stays visible: even a Local-only install reads other users' shared
+    // ratings anonymously.
+    els.shareRow.classList.toggle('hidden', mode !== 'cloud');
     els.share.disabled = mode !== 'cloud';
 
     if (mode === 'cloud' && user) {
@@ -260,6 +298,17 @@
       els.stepToken.classList.remove('hidden');
       clearMsg();
     });
+  }
+
+  // Back to the username step: the popup drops its copy of the pending
+  // token; the next Start overwrites the stored challenge (last writer
+  // wins), so the abandoned one simply expires unused.
+  function restartWizard() {
+    state.pendingToken = null;
+    state.pendingUsername = null;
+    clearMsg();
+    showWizard();
+    if (!els.stepUser.classList.contains('hidden')) els.username.focus();
   }
 
   function verify() {
@@ -369,6 +418,7 @@
       if (event.key === 'Enter') startChallenge();
     });
     els.copy.addEventListener('click', copyToken);
+    els.restart.addEventListener('click', restartWizard);
     els.verify.addEventListener('click', verify);
     els.disconnect.addEventListener('click', disconnect);
     els.share.addEventListener('change', function () {

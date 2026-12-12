@@ -1830,6 +1830,18 @@
   // when logged in, absent otherwise) identifies the signed-in user; compare it
   // against the URL's /u/<name> segment. Cached per page load, reset on Turbo.
   let selfUsernameCache;
+  // v2.0.0: the toolbar popup asks for the signed-in username to prefill the
+  // Cloud connect wizard. Best effort: no response payload means the popup
+  // leaves the field empty. Runs in the isolated world only, so nothing on
+  // the page can spoof the answer into extension chrome.
+  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+      if (msg && msg.type === 'bgd_qs_get_username') {
+        try { sendResponse({ username: selfUsername() || null }); } catch (_) { /* noop */ }
+      }
+    });
+  }
+
   function selfUsername() {
     if (selfUsernameCache !== undefined) return selfUsernameCache;
     const decode = seg => { try { return decodeURIComponent(seg); } catch (_) { return seg; } };
