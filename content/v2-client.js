@@ -14,8 +14,8 @@
  * every outcome is logged to the page console (warn on a failed read, info
  * when show-others is off or nothing is shared) so a blank profile is
  * diagnosable. Fetched star values are clamped to valid quarters before
- * rendering (defense in depth — the SW already sanitizes). Non-profile pages:
- * nothing happens.
+ * rendering (defense in depth — the SW already sanitizes). Pages without a
+ * profile, feed or friend-plays surface: nothing happens.
  *
  * The own profile stays V1's territory: when quarter-stars.js's
  * isOwnProfileSurface() gate is true, the V1 storage path owns the rows and
@@ -51,6 +51,8 @@
   // page) shows MANY raters at once, so the feed map is rater-keyed:
   // Map<raterUsername, Map<gameId, stars>>. Null until the SW answers; the
   // same invalidation rules as `fetched` apply (reqSeq, turbo:load, toggle).
+  // v2.5.5: the game-page friend-plays strip shares the SAME rater-keyed map
+  // (one requestRatings per distinct rater across every present surface).
   let feedFetched = null;
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
@@ -221,6 +223,7 @@
   function renderRows() {
     renderProfileRows();
     renderFeed();
+    renderFriendPlays();
   }
 
   function renderProfileRows() {
@@ -281,13 +284,112 @@
     return painted;
   }
 
+  // v2.5.5: the game-page "friend plays" strip (#friend_plays, live dump
+  // 2026-12-12). One .col.friend-activity column per rater of THE PAGE GAME;
+  // the rating is TEXT inside p.subtitle-text (the site floors to half stars
+  // and renders "N" or "N½" beside the star icon), not a star widget. The
+  // page game id is the FIRST [game_id] attribute value on the document -
+  // every [game_id] element carries it (the star-radio inputs too, but those
+  // are never friend entries: enumeration walks #friend_plays descendants
+  // only). The game page has no page username, so load() reaches this
+  // surface through the same per-rater branch as the feed.
+  function pageGameId() {
+    const el = document.querySelector('[game_id]');
+    const gid = el ? el.getAttribute('game_id') : null;
+    return gid != null && GAME_ID_RE.test(gid) ? gid : null;
+  }
+
+  function friendPlaysEntries() {
+    const host = document.getElementById('friend_plays');
+    if (!host) return [];
+    const gameId = pageGameId();
+    if (gameId == null) return [];
+    const out = [];
+    [...host.querySelectorAll('.col.friend-activity')].forEach(col => {
+      // Rater: the entry link's data-tippy-content attribute; fallback the
+      // /u/<name>/ href prefix (the live link points at the log detail page).
+      const link = col.querySelector('a.top-tooltip[data-tippy-content]') || col.querySelector('a[href^="/u/"]');
+      let rater = null;
+      if (link) {
+        const tip = link.getAttribute('data-tippy-content');
+        if (tip) rater = tip;
+        else {
+          const m = /^\/u\/([^/]+)\//.exec(link.getAttribute('href') || '');
+          if (m && m[1]) {
+            try { rater = decodeURIComponent(m[1]); } catch (_) { rater = m[1]; }
+          }
+        }
+      }
+      const p = col.querySelector('p.subtitle-text');
+      if (!rater || !p) return;
+      out.push({ rater: rater, gameId: gameId, text: p });
+    });
+    return out;
+  }
+
+  // The site's own glyph vocabulary for the strip's text node: whole stars
+  // render "N", quarter fractions "N¼" (U+00BC), "N½" (U+00BD - the site's
+  // own glyph) and "N¾" (U+00BE).
+  function quarterText(stars) {
+    const whole = Math.floor(stars);
+    const frac = Math.round((stars - whole) * 100);
+    if (frac === 25) return whole + '\u00BC';
+    if (frac === 50) return whole + '\u00BD';
+    if (frac === 75) return whole + '\u00BE';
+    return String(whole);
+  }
+
+  // v2.5.5 vision rule: only the EXISTING text node inside p.subtitle-text
+  // changes value - the sibling <i> star icon is never added, removed or
+  // touched. A missing text node (site shape drift) gets one prepended so
+  // the value still lands.
+  function setFriendPlayText(p, value) {
+    for (let i = 0; i < p.childNodes.length; i++) {
+      const n = p.childNodes[i];
+      if (n.nodeType === 3) { n.nodeValue = value; return; }
+    }
+    p.insertBefore(document.createTextNode(value), p.firstChild);
+  }
+
+  // Paint every friend-plays entry whose rater shares the page game value.
+  // Idempotent by text content: an entry already carrying our exact text
+  // stays untouched; a site rewrite (the text node back to the site floor)
+  // is detected by the text-content check and re-painted. The first write
+  // preserves the original text on the element (data-qs-server-text) and
+  // marks it (dataset.qsLocalWritten - the card-patch contract) so the
+  // toggle-off undo can restore and drop both. Entries never written keep
+  // zero attributes.
+  function renderFriendPlays() {
+    if (!feedFetched || !feedFetched.size) return 0;
+    let painted = 0;
+    friendPlaysEntries().forEach(en => {
+      const inner = feedFetched.get(en.rater);
+      const stars = inner ? inner.get(en.gameId) : null;
+      if (stars == null) return; // rater shares nothing for the page game
+      const p = en.text;
+      const exact = quarterText(stars);
+      // The site's own text carries a trailing space before the star icon
+      // ("2½ <i...>"); keep that spacing convention when rewriting the node.
+      const trailing = /\s$/.test(p.textContent) ? ' ' : '';
+      const value = exact + trailing;
+      const node = [...p.childNodes].find(n => n.nodeType === 3);
+      const cur = node ? node.nodeValue : '';
+      if (p.dataset.qsLocalWritten === value && cur === value) return; // ours, site unchanged
+      if (!p.hasAttribute('data-qs-server-text')) p.setAttribute('data-qs-server-text', p.textContent);
+      setFriendPlayText(p, value);
+      p.dataset.qsLocalWritten = value;
+      painted++;
+    });
+    return painted;
+  }
+
   async function load() {
     // Invalidate older in-flight loads FIRST: a turbo:load onto a non-profile
     // page returns below, but a stale in-flight response from the previous
     // profile page must still be dropped.
     const req = ++reqSeq;
     const username = profileUsername();
-    if (!username) { loadFeed(req); return; } // feed surface: per-rater reads
+    if (!username) { loadRaterSurfaces(req); return; } // feed / friend-plays surfaces: per-rater reads
     const resp = await requestRatings(username);
     if (req !== reqSeq) return; // a newer navigation owns the page now
     // Failure (unregistered, sharing off, show-others off, server down) or a
@@ -320,17 +422,18 @@
     else console.info(LOG, 'v2-client: no shared ratings for /u/' + username + '/');
   }
 
-  // v2.5.4: the feed pipeline - one SW read per DISTINCT rater in the feed
-  // (the SW's per-username cache makes repeat entries free), then the same
-  // paint/undo contract as the profile path. reqSeq invalidates a response
-  // that lands after a navigation or a toggle-off, exactly like load().
-  async function loadFeed(req) {
-    const entries = feedEntries();
-    if (!entries.length) return; // not a feed surface: nothing happens
+  // v2.5.4/2.5.5: the shared multi-rater loader - one SW read per DISTINCT
+  // rater across every present multi-rater surface (the feed's entries and
+  // the friend-plays strip's entries; the SW's per-username cache makes
+  // repeat raters free), then the same paint/undo contract as the profile
+  // path. reqSeq invalidates a response that lands after a navigation or a
+  // toggle-off, exactly like load(). Returns the rater-keyed map, or null
+  // when a newer navigation or toggle owns the page now.
+  async function loadRaterMaps(entries, req) {
     const raters = [];
     entries.forEach(en => { if (raters.indexOf(en.rater) === -1) raters.push(en.rater); });
     const respList = await Promise.all(raters.map(r => requestRatings(r)));
-    if (req !== reqSeq) return; // a newer navigation or toggle owns the page now
+    if (req !== reqSeq) return null; // a newer navigation or toggle owns the page now
     const map = new Map();
     raters.forEach((r, i) => {
       const resp = respList[i];
@@ -347,9 +450,30 @@
       if (inner.size) map.set(r, inner);
     });
     feedFetched = map;
-    const painted = renderFeed();
-    if (map.size) console.log(LOG, 'v2-client: feed rendered', painted, 'rating(s) across', map.size, 'rater(s)');
-    else console.info(LOG, 'v2-client: feed has no shared ratings');
+    return map;
+  }
+
+  // v2.5.5: the multi-rater branch of load() - the surfaces without a page
+  // username (the homepage feed, the game-page friend strip). Each PRESENT
+  // surface renders and logs its OWN line; an absent surface stays silent
+  // and fetches nothing, so the feed's observable behaviour is byte-identical
+  // on the feed page and the friend strip never fires off the feed page.
+  async function loadRaterSurfaces(req) {
+    const feed = feedEntries();
+    const plays = friendPlaysEntries();
+    if (!feed.length && !plays.length) return; // not a multi-rater surface: nothing happens
+    const map = await loadRaterMaps(feed.concat(plays), req);
+    if (!map) return; // a newer navigation or toggle owns the page now
+    if (feed.length) {
+      const painted = renderFeed();
+      if (map.size) console.log(LOG, 'v2-client: feed rendered', painted, 'rating(s) across', map.size, 'rater(s)');
+      else console.info(LOG, 'v2-client: feed has no shared ratings');
+    }
+    if (plays.length) {
+      const painted = renderFriendPlays();
+      if (map.size) console.log(LOG, 'v2-client: friend plays rendered', painted, 'rating(s) across', map.size, 'rater(s)');
+      else console.info(LOG, 'v2-client: friend plays has no shared ratings');
+    }
   }
 
   // Turbo navigations swap the document under us: the fetched values belong to
@@ -393,6 +517,19 @@
       const refix = window.__bgdQS2RefixTips;
       if (typeof refix === 'function') refix(card, true);
     });
+    // v2.5.5: friend-plays text writes restore the site's original text and
+    // drop the mark + preservation attribute (the entry keeps zero attributes
+    // again). Restore only when we still own the current text (the mark
+    // equals the live text-node value) - a site rewrite that landed after our
+    // paint stands, the same ownership rule the card patch uses.
+    document.querySelectorAll('[data-qs-server-text]').forEach(p => {
+      const mark = p.dataset.qsLocalWritten;
+      const node = [...p.childNodes].find(n => n.nodeType === 3);
+      const cur = node ? node.nodeValue : '';
+      if (mark != null && mark === cur) setFriendPlayText(p, p.getAttribute('data-qs-server-text'));
+      delete p.dataset.qsLocalWritten;
+      p.removeAttribute('data-qs-server-text');
+    });
   }
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[SETTINGS_KEY]) return;
@@ -431,6 +568,15 @@
     if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
     let relevant = false;
     for (const rec of records) {
+      // v2.5.5: a site text rewrite inside the friend-plays strip (the text
+      // node value flipping back to the site floor) is a characterData
+      // mutation. Our own re-write fires the same record type, and the
+      // render's text-content check makes the second pass a no-op, so the
+      // loop terminates by itself.
+      if (rec.type === 'characterData' && rec.target && rec.target.parentNode &&
+          rec.target.parentNode.closest && rec.target.parentNode.closest('#friend_plays')) {
+        relevant = true; break;
+      }
       for (const node of rec.addedNodes) {
         if (node.nodeType !== 1 || !node.querySelectorAll) continue;
         if (node.classList && node.classList.contains('star-ratings-static')) { relevant = true; break; }
@@ -448,12 +594,16 @@
         // (carrying the site's floored data-rating) is the relevant addition.
         if (node.matches('[game_id][data-rating]')) { relevant = true; break; }
         if (node.querySelector('[game_id][data-rating]')) { relevant = true; break; }
+        // v2.5.5: a late-injected friend-plays entry carries NO star widget -
+        // the entry itself (or any node inside the strip) is the relevant
+        // addition; the render's text-content check keeps it idempotent.
+        if (node.closest('#friend_plays')) { relevant = true; break; }
       }
       if (relevant) break;
     }
     if (relevant) renderRows();
   });
-  rowMo.observe(document.documentElement, { childList: true, subtree: true });
+  rowMo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   // The site also rewrites painted rows IN PLACE: a hydration / late-layout
   // pass can reset a clip layer's inline width back to server truth (a
   // percentage) without adding or removing any node, which the childList
@@ -515,6 +665,7 @@
     fetched: () => fetched,
     feedEntries: feedEntries,
     feedFetched: () => feedFetched,
+    friendPlaysEntries: friendPlaysEntries,
     ownSurface: ownSurface,
   };
 

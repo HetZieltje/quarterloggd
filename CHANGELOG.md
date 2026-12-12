@@ -2,6 +2,19 @@
 
 ### Added
 
+- (2.5.5) Game pages now show exact quarter ratings in the "friend plays"
+  strip at the bottom of the page. Each entry there is one rater's rating of
+  the page's game, rendered by the site as half-floored TEXT beside a star
+  icon; the extension reads one ratings map per DISTINCT rater (shared with
+  the homepage feed pipeline) and rewrites only the entry's text node with
+  the exact quarter glyph - "N¼", "N½" or "N¾", bare "N" when whole - leaving
+  the star icon and every other element untouched. Entries from raters who
+  share nothing for that game keep the site's text and carry no attributes;
+  the signed-in user's own entry paints through the same path. The
+  show-others toggle restores the original text (ownership-guarded, like the
+  card undo), late-injected entries re-paint through the observer path, and
+  a site text rewrite is re-painted via a characterData watch.
+
 - (2.5.4) The homepage "Latest from friends" feed now shows exact quarter
   stars. Every feed entry carries the rater's profile link, the game card and
   the site's own star row; the extension reads one ratings map per DISTINCT
