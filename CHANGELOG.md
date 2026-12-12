@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- (2.3.2) The "Open your lists on Backloggd" link on the token step no longer
+  points at the dead global /lists/new page (that URL does not exist; list
+  creation lives behind the profile name dropdown). With a known username it
+  still opens your lists page; without one it now opens the Backloggd home
+  page instead.
+
 - (2.3.1) The popup opens on the mode you have selected: a stored pending
   challenge no longer reopens the connect wizard on its own. Clicking Cloud
   picks the challenge back up at the token step (same token, the automatic

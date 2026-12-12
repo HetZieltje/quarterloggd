@@ -26,9 +26,11 @@
   var USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
   // Backloggd surfaces used by the connect flow. The per-user lists page is
-  // verified to exist (profile nav links to it); the global /lists/new path
-  // is a fallback for the rare case the pending username is unknown.
-  var LIST_NEW_URL = 'https://backloggd.com/lists/new';
+  // verified to exist (profile nav links to it) and hosts the Create List
+  // button. There is no global create-list URL (list creation sits behind
+  // the profile name dropdown), so when the pending username is unknown the
+  // fallback is the site home page.
+  var LIST_NEW_URL = 'https://backloggd.com/';
   var SETTINGS_URL = 'https://backloggd.com/settings';
 
   function listsPageUrl(username) {
