@@ -19,6 +19,10 @@
 
 ### Fixed
 
+- (2.4.3) The options page puts spacing between the Authorized devices list
+  and the "Disconnect this browser" button, which sat flush against the
+  last device card.
+
 - (2.4.2) The popup no longer shows the session line ("Syncing as ...",
   "Signed in as ... - connect to sync", "Signed out of Backloggd - sync
   paused") in Local mode: nothing syncs there, so saying "Syncing as" next

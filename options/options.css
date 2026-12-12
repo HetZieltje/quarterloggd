@@ -329,6 +329,10 @@ code {
   overflow-wrap: anywhere;
 }
 
+#disconnect {
+  margin-top: 12px;
+}
+
 .muted {
   color: var(--muted);
 }
