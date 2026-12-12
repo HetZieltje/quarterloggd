@@ -243,11 +243,13 @@ describe('POST /v1/challenge', () => {
       { 'cf-connecting-ip': '1.2.3.4' },
     );
     expect(res.status).toBe(429);
-    expect((await res.json()).error).toBe('rate_limited');
+    const ipBody = await res.json();
+    expect(ipBody.error).toBe('rate_limited');
+    expect(ipBody.retryAfterSeconds).toBeGreaterThan(0);
     expect(res.headers.get('retry-after')).toBeTruthy();
   });
 
-  it('rate limits per username (5/hour)', async () => {
+  it('rate limits per username (20/hour)', async () => {
     const username = nextUsername('userlimit');
     const { jwk } = await pubkey();
     const now = Date.now();
@@ -261,6 +263,8 @@ describe('POST /v1/challenge', () => {
 
     const res = await postJson('/v1/challenge', { username, pubkeyJwk: jwk });
     expect(res.status).toBe(429);
-    expect((await res.json()).error).toBe('rate_limited');
+    const body = await res.json();
+    expect(body.error).toBe('rate_limited');
+    expect(body.retryAfterSeconds).toBeGreaterThan(0);
   });
 });

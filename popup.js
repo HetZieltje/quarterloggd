@@ -313,7 +313,26 @@
     state.connecting = false;
   }
 
-  function autoConnect(username) {
+  // Raw server error codes read like log lines; translate the ones a user
+  // can act on. Unknown codes fall through to the raw text.
+  function friendlyConnectError(error, retryAfterSeconds) {
+    var code = String(error || '');
+    if (code === 'rate_limited') {
+      var mins = retryAfterSeconds > 0 ? Math.max(1, Math.round(retryAfterSeconds / 60)) : null;
+      return 'The server is limiting new tokens right now'
+        + (mins ? ' - try again in about ' + mins + ' minute' + (mins === 1 ? '' : 's') : '')
+        + (state.pendingToken
+          ? '. Your pending token below is still valid: verify it, or flip Local and Cloud to retry with it.'
+          : '.');
+    }
+    if (code === 'challenges_outstanding') {
+      return 'The server still holds an older pending token for your username; it expires within 15 minutes.';
+    }
+    if (code === 'challenge_expired') return 'The pending token has expired - start the challenge again.';
+    return null;
+  }
+
+  function autoConnect(username, reuseToken) {
     var seq = ++state.connectSeq;
     state.connecting = true;
     state.autoUsername = username;
@@ -328,13 +347,7 @@
       showWizard();
     };
 
-    showConnectStep('Connecting as ' + username + '...', 'Starting the challenge...');
-    send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
-      if (!alive()) return;
-      if (!response.ok) return fail(response.error || 'Could not start the challenge.');
-      var challenge = response.challenge || response;
-      var token = challenge.token || '';
-      if (!token) return fail('The server did not return a token.');
+    var bind = function (token) {
       state.pendingUsername = username;
       state.pendingToken = token;
       setStatus('Adding the token to your Backloggd profile...');
@@ -368,6 +381,23 @@
           });
         });
       });
+    };
+
+    showConnectStep('Connecting as ' + username + '...',
+      reuseToken ? 'Reusing your pending token...' : 'Starting the challenge...');
+    if (reuseToken) {
+      return bind(reuseToken).catch(function () { fail('Could not connect automatically.'); });
+    }
+    send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
+      if (!alive()) return;
+      if (!response.ok) {
+        return fail(friendlyConnectError(response.error, response.retryAfterSeconds)
+          || (response.error || 'Could not start the challenge.'));
+      }
+      var challenge = response.challenge || response;
+      var token = challenge.token || '';
+      if (!token) return fail('The server did not return a token.');
+      return bind(token);
     }).catch(function () { fail('Could not connect automatically.'); });
   }
 
@@ -389,10 +419,14 @@
   function render() {
     var mode = currentMode();
     var user = boundUser();
-    els.modeLocal.classList.toggle('on', mode === 'local');
-    els.modeCloud.classList.toggle('on', mode === 'cloud');
-    els.modeLocal.setAttribute('aria-pressed', mode === 'local' ? 'true' : 'false');
-    els.modeCloud.setAttribute('aria-pressed', mode === 'cloud' ? 'true' : 'false');
+    // While the connect wizard is the active surface (e.g. a resumed pending
+    // challenge in a reopened popup), the wizard IS the Cloud flow: highlight
+    // Cloud even though storageMode stays local until verify succeeds.
+    var visualMode = state.wizardOpen && !user ? 'cloud' : mode;
+    els.modeLocal.classList.toggle('on', visualMode === 'local');
+    els.modeCloud.classList.toggle('on', visualMode === 'cloud');
+    els.modeLocal.setAttribute('aria-pressed', visualMode === 'local' ? 'true' : 'false');
+    els.modeCloud.setAttribute('aria-pressed', visualMode === 'cloud' ? 'true' : 'false');
 
     els.share.checked = state.settings.shareEnabled !== false;
     els.showOthers.checked = state.settings.showOthers !== false;
@@ -455,13 +489,32 @@
       if (!state.wizardOpen) {
         state.manualMode = false;
         state.autoAttempted = false;
-        // A fresh Cloud click always retries the automatic flow: a pending
-        // token from an earlier attempt (automatic and failed, or a manual
-        // challenge that was never verified) must not hold the wizard on the
-        // manual step. startChallenge overwrites the stored challenge.
-        state.pendingToken = null;
-        state.pendingUsername = null;
         state.autoFailReason = null;
+        state.wizardOpen = true;
+        // A fresh Cloud click retries the automatic flow. An expired (or
+        // missing) pending token must not hold the wizard on the manual
+        // step, so it is discarded; a still-valid one is REUSED - the
+        // server rate-limits challenge issuance per hour, and retry
+        // cycles must not burn that budget. The stored challenge is read
+        // fresh from the service worker: the popup's cached status can be
+        // older than the last startChallenge.
+        send({ type: 'qs2_getStatus' }).then(function (st) {
+          if (st && st.ok) state.status = st.status || st;
+          var pending = (state.status && state.status.pending) || null;
+          var typed = els.username.value.trim();
+          var reusable = !!(state.pendingToken && pending && pending.expiresAt
+            && Date.now() < pending.expiresAt && state.pendingUsername
+            && (!typed || typed === state.pendingUsername));
+          if (reusable) {
+            state.autoAttempted = true;
+            autoConnect(state.pendingUsername, state.pendingToken);
+          } else {
+            state.pendingToken = null;
+            state.pendingUsername = null;
+            showWizard();
+          }
+        });
+        return;
       }
       state.wizardOpen = true;
       showWizard();
@@ -500,7 +553,8 @@
     send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
       els.start.disabled = false;
       if (!response.ok) {
-        showMsg(false, response.error || 'Could not start the challenge.');
+        showMsg(false, friendlyConnectError(response.error, response.retryAfterSeconds)
+          || (response.error || 'Could not start the challenge.'));
         return;
       }
       var challenge = response.challenge || response;

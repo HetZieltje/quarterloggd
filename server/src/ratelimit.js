@@ -8,8 +8,8 @@
 export const HOUR_MS = 60 * 60 * 1000;
 
 // Documented limits (section 7 and 5.1 examples).
-export const CHALLENGE_PER_IP_PER_HOUR = 10;
-export const CHALLENGE_PER_USERNAME_PER_HOUR = 5; // doc leaves the number open
+export const CHALLENGE_PER_IP_PER_HOUR = 30;
+export const CHALLENGE_PER_USERNAME_PER_HOUR = 20; // retry cycles must not lock a real user out
 export const CHALLENGE_OUTSTANDING_CAP = 3; // outstanding unused challenges per username
 export const READ_ANON_PER_HOUR = 30;
 export const READ_ANON_USERNAMES_PER_HOUR = 10;

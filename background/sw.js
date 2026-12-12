@@ -113,7 +113,15 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: username, pubkeyJwk: kp.publicJwk }),
     });
-    if (!res.ok) return { ok: false, error: apiError(res, 'challenge_failed') };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: apiError(res, 'challenge_failed'),
+        retryAfterSeconds: res.json && typeof res.json.retryAfterSeconds === 'number'
+          ? res.json.retryAfterSeconds
+          : undefined,
+      };
+    }
     const token = res.json && res.json.token;
     if (typeof token !== 'string' || !token) return { ok: false, error: 'invalid_challenge_response' };
     const expiresAt = Number(res.json && res.json.expiresAt) || 0;

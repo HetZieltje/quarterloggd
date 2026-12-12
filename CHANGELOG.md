@@ -1,14 +1,36 @@
 ## v2 - unreleased
 
+### Fixed
+
+- (2.2.1) A reopened popup no longer shows Local selected above the connect
+  wizard: while the wizard is the active surface (a resumed pending
+  challenge), the Cloud side of the switch is highlighted, since the wizard
+  is the Cloud flow. The switch only reflected `storageMode` before, which
+  stays local until verify succeeds - the two disagreed on first open.
+- (2.2.1) Flipping Local -> Cloud with a still-valid pending token now
+  reuses it (the automatic flow retries the bio write with the same token)
+  instead of discarding it and requesting a fresh challenge. The server
+  rate-limits challenge issuance per hour, so every retry cycle used to
+  burn that budget and could lock the user out entirely; only an expired
+  (or missing, or different-username) token is replaced now.
+- (2.2.1) Raw server error codes in the connect wizard are translated:
+  `rate_limited` now reads as a friendly message with the wait time (the
+  server puts `retryAfterSeconds` in the 429 body), and
+  `challenges_outstanding` / `challenge_expired` explain themselves.
+
 ### Changed
 
+- (2.2.1) Server: challenge rate caps raised from 5 to 20 per username-hour
+  and from 10 to 30 per IP-hour. The old per-username cap interacted with
+  the client's retry-on-every-Cloud-click behavior to lock real users out
+  for an hour after a handful of attempts. Abuse shape is unchanged: the
+  3-outstanding cap with oldest-eviction and the hourly verification
+  cleanup still bound the cost.
 - (2.2.0) The extension is renamed to **Quarterloggd** everywhere user-visible:
   manifest name and toolbar title, popup and options pages, docs, and the
   server package description. Identifiers, storage keys, the export format
   (`bgd-qs-ratings`), the `BQDQS-` token prefix, and the `qs-sync` worker name
   are unchanged, so existing local data, exports, and sync keep working.
-
-### Fixed
 
 - (2.1.3) The automatic connect now writes the bio through the site's real
   save path - the settings form never submits natively; the page's JS PATCHes

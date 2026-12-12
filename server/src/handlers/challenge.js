@@ -63,7 +63,7 @@ export async function handleChallenge(request, env, now) {
     CHALLENGE_PER_IP_PER_HOUR,
   );
   if (!perIp.allowed) {
-    return jsonError('rate_limited', request, env, 429, {}, {
+    return jsonError('rate_limited', request, env, 429, { retryAfterSeconds: perIp.retryAfter }, {
       'retry-after': String(perIp.retryAfter),
     });
   }
@@ -74,7 +74,7 @@ export async function handleChallenge(request, env, now) {
     CHALLENGE_PER_USERNAME_PER_HOUR,
   );
   if (!perUser.allowed) {
-    return jsonError('rate_limited', request, env, 429, {}, {
+    return jsonError('rate_limited', request, env, 429, { retryAfterSeconds: perUser.retryAfter }, {
       'retry-after': String(perUser.retryAfter),
     });
   }
