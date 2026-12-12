@@ -26,6 +26,13 @@
   var TOKEN_RE = /^BQDQS-[0-9A-HJKMNP-TV-Z]{8}$/;
   var USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
   var BIO_MAX = 1024; // the site's textarea maxlength
+  // A whole line that is only a challenge marker. These lines are always
+  // ours (the BQDQS format is ours), so re-writing the bio drops any stale
+  // ones instead of stacking a second marker under a first.
+  var MARKER_LINE_RE = /^\s*BQDQS-[0-9A-HJKMNP-TV-Z]{8}\s*$/;
+  // storage.local key the popup sets after a successful autobind write and
+  // removes after a successful restore; the self-heal below keys off it.
+  var MARKER_KEY = 'bgd_qs2_autobind_marker';
 
   // Original bio + marker from the last successful write. Kept here (never
   // sent to the popup) so a restore can put the exact text back, and so a
@@ -206,6 +213,15 @@
     return null;
   }
 
+  // Lines that are only a challenge marker are always ours; stripping them
+  // recovers the user's real content even when a previous context stacked
+  // one (fresh tab, no memory of the earlier write).
+  function stripMarkerLines(text) {
+    return text.split('\n').filter(function (line) {
+      return !MARKER_LINE_RE.test(line);
+    }).join('\n');
+  }
+
   function doWrite(msg) {
     var token = msg && typeof msg.token === 'string' ? msg.token : '';
     if (!TOKEN_RE.test(token)) return Promise.resolve({ ok: false, reason: 'bad_token' });
@@ -225,16 +241,19 @@
         var suffix = '\n' + token;
         if (original.slice(-suffix.length) === suffix || original.trim() === token) {
           // The marker is already there (popup reopened mid-flow): adopt it
-          // instead of stacking a second copy.
-          savedBio = original.slice(-suffix.length) === suffix ? original.slice(0, -suffix.length) : '';
+          // instead of stacking a second copy. What we remember as "the
+          // original" is the bio without any marker lines of ours.
+          savedBio = stripMarkerLines(
+            original.slice(-suffix.length) === suffix ? original.slice(0, -suffix.length) : '');
           savedToken = token;
           return { ok: true, already: true };
         }
-        var marker = original.replace(/\s+$/, '') + '\n' + token;
+        var base = stripMarkerLines(original);
+        var marker = base.replace(/\s+$/, '') + '\n' + token;
         if (marker.length > BIO_MAX) return { ok: false, reason: 'bio_too_long' };
         return submitForm(doc, found.form, found.field, marker).then(function (posted) {
           if (!posted.ok) return { ok: false, reason: 'post_failed; HTTP ' + (posted.status || 'unknown') };
-          savedBio = original;
+          savedBio = base;
           savedToken = token;
           if (!username) return { ok: true };
           // Self-check: the token must be publicly readable on the profile.
@@ -306,4 +325,41 @@
       }
     });
   }
+
+  // Self-heal an abandoned autobind: the popup can die after the marker was
+  // written but before verify/restore (closed, crashed, browser quit). The
+  // pending challenge then either verifies later (fine: verify consumes the
+  // token and the popup restores) or it is gone/expired/replaced - and no
+  // code path would ever remove the marker. On every site page load, if the
+  // popup recorded a write whose pending challenge is no longer live, strip
+  // the marker right here. The storage flag keeps this to one storage read
+  // per page load on the happy path.
+  function selfHeal() {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local ||
+          !chrome.runtime || !chrome.runtime.sendMessage) return;
+      chrome.storage.local.get(MARKER_KEY, function (items) {
+        var mark = items && items[MARKER_KEY];
+        if (!mark || !TOKEN_RE.test(String(mark.token || ''))) return;
+        chrome.runtime.sendMessage({ type: 'qs2_getStatus' }, function (st) {
+          if (chrome.runtime.lastError) return; // no SW answer: try next page load
+          var pending = st && st.ok && st.status ? (st.status.pending || null) : null;
+          var live = Boolean(pending && pending.token === mark.token &&
+            pending.expiresAt && Date.now() < pending.expiresAt);
+          // Live pending: the wizard may still verify this exact token; the
+          // popup restores after verify. Anything else is a dead flow.
+          if (live) return;
+          doRestore({ token: mark.token, username: mark.username }).then(function (r) {
+            // restored:false means the marker was already gone or the bio
+            // changed since - either way there is nothing of ours left to
+            // clean. Only a failed restore keeps the flag for a later try.
+            if (r && r.ok) {
+              chrome.storage.local.remove(MARKER_KEY);
+            }
+          });
+        });
+      });
+    } catch (_) { /* storage unavailable: popup-path restore still applies */ }
+  }
+  selfHeal();
 })();

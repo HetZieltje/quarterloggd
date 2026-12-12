@@ -2,6 +2,16 @@
 
 ### Fixed
 
+- (2.2.3) The profile bio is now guaranteed to come back even when the
+  connect flow is abandoned: if the popup dies after the token was written
+  but before verify/restore (closed, crashed, browser quit), the autobind
+  content script self-heals on the next Backloggd page load - it strips the
+  marker once no live pending challenge matches it (popup records writes in
+  `bgd_qs2_autobind_marker`, cleared on successful restore). A later write
+  also replaces a stale marker line instead of stacking a second one, and a
+  restore in a fresh tab strips exactly its own marker line. Backloggd pages
+  never see the bio text: the original is kept in the tab's content script
+  and only ever posted back to Backloggd.
 - (2.2.2) Cloud verification now survives Backloggd's Anubis proof-of-work
   wall. Backloggd fronts all profile pages with it, so the server's profile
   fetch always received the challenge page (HTTP 200, no bio) and verify

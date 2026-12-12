@@ -366,6 +366,12 @@
           return fail('Could not update your Backloggd profile (' + ((write && write.reason) || 'no site tab') + ').');
         }
         state.autoWroteToken = token;
+        // Record the write so a later page load can self-heal an abandoned
+        // flow (popup died before verify/restore): the autobind content
+        // script strips the marker once no live pending challenge matches.
+        try {
+          chrome.storage.local.set({ bgd_qs2_autobind_marker: { token: token, username: username, at: Date.now() } });
+        } catch (_) { /* best effort: in-tab restore paths still apply */ }
         setStatus('Verifying...');
         return send({ type: 'qs2_verify', token: token }).then(function (verified) {
           if (!alive()) return;
@@ -410,7 +416,11 @@
   function restoreProfile(token, username) {
     if (!token) return;
     sendToBackloggdTab({ type: 'bgd_qs_autobind_restore', token: token, username: username }).then(function (res) {
-      if (!res || !res.ok || res.restored === false) return;
+      if (!res || !res.ok) return;
+      // ok:true covers restored:true and restored:false (marker already
+      // gone / bio changed since): either way nothing of ours is left.
+      try { chrome.storage.local.remove('bgd_qs2_autobind_marker'); } catch (_) { /* best effort */ }
+      if (res.restored === false) return;
       if (state.autoWroteToken === token) state.autoWroteToken = null;
       var base = els.status.textContent;
       els.status.textContent = base + ' Profile restored.';
