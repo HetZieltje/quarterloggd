@@ -253,6 +253,19 @@
 
 ### Changed
 
+- (2.5.9) The options and popup identity screens now speak one vocabulary:
+  the server identity is the "sync account", the site login is the
+  "Backloggd session", and other local bindings are "remembered" accounts.
+  The popup no longer claims "Connected as <X>" while the session line says
+  signed out - the signed-out branch now reads "Sync paused - this browser
+  syncs as <bound> when signed in" with the last pull time, and the
+  remembered line lists only the OTHER accounts. The options device rows
+  carry a "current sync key" badge instead of the "(this device)" suffix,
+  every row can be revoked (the current row with its own confirm), the
+  connect block becomes "Connect <session> as a second sync account" when
+  the session names another account and stays visible in that state, and
+  the status grid labels the binding "Sync account (this browser)".
+
 - (2.2.1) Server: challenge rate caps raised from 5 to 20 per username-hour
   and from 10 to 30 per IP-hour. The old per-username cap interacted with
   the client's retry-on-every-Cloud-click behavior to lock real users out

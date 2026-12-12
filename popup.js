@@ -211,8 +211,10 @@
   // Accounts with a device binding remembered on this browser (bindings
   // survive sign-out). Only records carrying their account scope count;
   // duplicates collapse. The display username is shown when the record has
-  // one (the scope is URI-encoded), else the scope. Empty list -> no line.
-  function rememberedAccounts(status) {
+  // one (the scope is URI-encoded), else the scope. The account driving sync
+  // now is excluded: it is the current line's subject, not a remembered one.
+  // Empty list -> no line.
+  function rememberedAccounts(status, exclude) {
     var devices = status && Array.isArray(status.devices) ? status.devices : [];
     var seen = {};
     var out = [];
@@ -220,7 +222,9 @@
       var account = device && typeof device.account === 'string' ? device.account : '';
       if (!account || seen[account]) return;
       seen[account] = true;
-      out.push(typeof device.name === 'string' && device.name ? device.name : account);
+      var display = typeof device.name === 'string' && device.name ? device.name : account;
+      if (exclude && (display === exclude || account === exclude)) return;
+      out.push(display);
     });
     return out;
   }
@@ -290,9 +294,9 @@
     els.session.classList.toggle('hidden', !line);
     var signedOut = !!(line && state.status && state.status.session &&
       state.status.session.signedIn === false);
-    var remembered = signedOut ? rememberedAccounts(state.status) : [];
+    var remembered = signedOut ? rememberedAccounts(state.status, boundUser()) : [];
     els.sessionRemembered.textContent =
-      remembered.length ? 'Remembered: ' + remembered.join(', ') : '';
+      remembered.length ? 'Also remembered: ' + remembered.join(', ') : '';
     els.sessionRemembered.classList.toggle('hidden', !remembered.length);
   }
 
@@ -479,15 +483,23 @@
     state.pendingUsername = null;
     state.wizardOpen = false;
     setLiveStatus('', false);
-    showMsg(true, 'Connected as ' + username + '.');
+    showMsg(true, 'Syncing as ' + username + '.');
     showCleanup(kind, username);
     send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
       if (!setRes.ok) {
         var text = friendly(setRes.error) || setRes.error || 'unknown error';
-        showMsg(false, 'Connected as ' + username + ', but turning on sync failed: ' + text + '.');
+        showMsg(false, 'Syncing as ' + username + ', but turning on sync failed: ' + text + '.');
       }
       return loadAll();
-    }).catch(function () { /* the connect already succeeded; nothing to undo */ });
+    }).catch(function () {
+      // The connect already succeeded; nothing to undo. A broken response
+      // channel (a sleeping worker that never answered the settings write)
+      // must not leave the popup showing the pre-connect view: refresh
+      // anyway so the status line names the new account. run14 caught the
+      // pre-hardening shape: the status line stayed on the local-mode text
+      // for the whole 8 s window because loadAll only ran in the .then.
+      loadAll();
+    });
   }
 
   // Post-success hint: the carrier has served its purpose and can be removed
@@ -562,7 +574,22 @@
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
       var pull = formatTime(state.status && state.status.lastPullAt);
-      els.status.textContent = 'Connected as ' + (sessionConnectedUser() || user) + (pull ? ' - last pull ' + pull : '');
+      var statusInfo = state.status || {};
+      var session = statusInfo.session;
+      var connected = sessionConnectedUser();
+      if (signedOutNow()) {
+        // Bindings remain after sign-out: sync is paused, so the line says
+        // what would sync and never claims a live connection.
+        els.status.textContent = 'Sync paused - this browser syncs as ' + (user || 'your sync account') +
+          ' when signed in.' + (pull ? ' Last pull ' + pull + '.' : '');
+      } else if (sessionKnown() && session.signedIn === true &&
+          sessionUsername() && statusInfo.activeAccount === sessionUsername()) {
+        els.status.textContent = 'Syncing as ' + sessionUsername() + (pull ? ' - last pull ' + pull : '');
+      } else {
+        // Legacy line for an unknown session (older service worker) and the
+        // hybrid build without activeAccount.
+        els.status.textContent = 'Connected as ' + (connected || user) + (pull ? ' - last pull ' + pull : '');
+      }
       els.disconnect.classList.remove('hidden');
     } else if (mode === 'cloud' && namedUnboundSession() &&
         state.pendingToken && !isDiscarded(state.pendingToken) && !state.wizardOpen) {

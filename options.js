@@ -59,6 +59,8 @@
     username: $('username-input'),
     startChallenge: $('start-challenge'),
     connectBox: $('connect-box'),
+    connectHeading: $('connect-heading'),
+    connectExtra: $('connect-extra'),
     challengeBox: $('challenge-box'),
     challengeTokenDisplay: $('challenge-token-display'),
     challengeExpiry: $('challenge-expiry'),
@@ -145,7 +147,7 @@
     return null;
   }
 
-  // Session-aware identity for the Bound user tile (2.4.0). The browser's
+  // Session-aware identity for the Sync account tile (2.4.0). The browser's
   // Backloggd session (status.session) decides what the tile says now:
   // signed out pauses sync even with remembered bindings, and a signed-in
   // user without a binding for that account is not connected yet. Unknown
@@ -257,15 +259,30 @@
     var identity = sessionIdentity(status);
     var session = status.session;
     var hasActiveAccount = typeof status.activeAccount === 'string' && status.activeAccount !== '';
+    // A bound browser whose Backloggd session names a different account keeps
+    // the connect block: it becomes a second sync account, and the hint says
+    // the existing binding is not removed. The block must stay visible in that
+    // state even though another account is active - otherwise the second-account
+    // heading never reaches the user (the live audit caught the hidden box).
+    var sessionUser = session && typeof session.username === 'string' ? session.username : '';
+    var secondAccount = Boolean(user) && identity !== null &&
+      session.signedIn === true && sessionUser && sessionUser !== user;
     // The connect block (heading, explainer, username row) only makes sense
     // when this browser is not bound yet; once it is, disconnecting is the
     // way back to it. 2.4.0: with a reported session, a signed-in account
     // without a binding can connect even while another account stays
     // remembered (the tile says "<user> (not connected)"), so the block stays
-    // visible for it. Unknown session keeps the previous rule.
+    // visible for it. 2.5.8: also visible when the session names a second
+    // account. Unknown session keeps the previous rule.
     var connectHidden = Boolean(user) &&
-      !(identity !== null && session.signedIn === true && !hasActiveAccount);
+      !(identity !== null && session.signedIn === true && (!hasActiveAccount || secondAccount));
     els.connectBox.classList.toggle('hidden', connectHidden);
+    els.connectHeading.textContent = secondAccount
+      ? 'Connect ' + sessionUser + ' as a second sync account'
+      : 'Connect this browser';
+    els.connectExtra.textContent = secondAccount
+      ? ' This browser already syncs as ' + user + '; connecting adds ' + sessionUser + ' without removing it.'
+      : '';
     els.statusUser.textContent = identity !== null ? identity : (user || 'Not connected');
     els.statusPull.textContent = formatTime(status.lastPullAt);
     var lastError = status.lastError ? String(status.lastError) : 'None';
@@ -310,7 +327,13 @@
 
       var name = document.createElement('span');
       name.className = 'device-name';
-      name.textContent = (device.name || 'Device') + (isCurrent ? ' (this device)' : '');
+      name.textContent = device.name || 'Device';
+      if (isCurrent) {
+        var badge = document.createElement('span');
+        badge.className = 'device-badge';
+        badge.textContent = 'current sync key';
+        name.appendChild(badge);
+      }
 
       var meta = document.createElement('span');
       meta.className = 'device-meta';
@@ -328,16 +351,14 @@
       info.appendChild(meta);
       item.appendChild(info);
 
-      if (!isCurrent) {
-        var revoke = document.createElement('button');
-        revoke.type = 'button';
-        revoke.className = 'danger small';
-        revoke.textContent = 'Revoke';
-        revoke.addEventListener('click', function () {
-          revokeDevice(device);
-        });
-        item.appendChild(revoke);
-      }
+      var revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.className = 'danger small';
+      revoke.textContent = 'Revoke';
+      revoke.addEventListener('click', function () {
+        revokeDevice(device, isCurrent);
+      });
+      item.appendChild(revoke);
       els.deviceList.appendChild(item);
     });
   }
@@ -432,7 +453,7 @@
     }
     var username = response.username || els.username.value.trim();
     showResult(els.connectResult, true,
-      'Connected as ' + username + '. You can delete the test list (or the bio token) now.');
+      'Sync account connected: ' + username + '. You can delete the test list (or the bio token) now.');
     els.challengeBox.classList.add('hidden');
     els.challengeToken.value = '';
     els.challengeTokenDisplay.textContent = '';
@@ -474,9 +495,12 @@
     });
   }
 
-  function revokeDevice(device) {
+  function revokeDevice(device, isCurrent) {
     var label = device.name || shortId(device.deviceId);
-    if (!window.confirm('Revoke "' + label + '"? That device will have to reconnect.')) return;
+    var confirmation = isCurrent
+      ? 'Revoke the current sync key? Sync pauses on this browser until you reconnect.'
+      : 'Revoke "' + label + '"? That device will have to reconnect.';
+    if (!window.confirm(confirmation)) return;
     send({ type: 'qs2_revokeDevice', deviceId: device.deviceId, account: device.account }).then(function (response) {
       if (!response.ok) {
         showResult(els.connectResult, false,
