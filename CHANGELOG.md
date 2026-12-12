@@ -2,6 +2,18 @@
 
 ### Added
 
+- (2.5.0) Sorting another user's collection by rating now orders by the exact
+  quarters you see painted, not by the site's floored values. On a fellow
+  user's rating-sorted collection view (/u/<name>/games/.../by/user-rating/)
+  the extension re-ranks the site's existing columns by the synced exact
+  values - the same CSS-order mechanism the own-profile sort has used since
+  v1.6, no added UI - with the server-rendered value filling the gaps for
+  games that were never synced, unrated last, and stable ties keeping the
+  site's order. Both sort directions work. When the target shares nothing
+  (or the read fails), the order falls back to server values with the site's
+  own tiebreak intact. The bare profile page and non-rating sorts are
+  untouched.
+
 - (2.4.0) The extension follows your Backloggd login. The signed-in account
   (read from the page) now drives which remembered device binding is active:
   switch Backloggd accounts and the extension switches with you, activating

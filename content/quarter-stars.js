@@ -2121,6 +2121,18 @@
     return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
   }
 
+  // v2.5.0: the quarter-aware sort also refines the site's rating sort on a
+  // FOREIGN user's collection view (/u/<other>/games/.../by/user-rating...).
+  // The exact values come from the V2 client's published show-others map
+  // (window.__bgdQS2Profile); rows without an exact value fall back to the
+  // server-rendered value, exactly like the own-profile path falls back from
+  // storage to the server value. The bare foreign profile (/u/<other>/ without
+  // /games) carries no path-level sort state and stays untouched.
+  function foreignCollectionScope() {
+    if (isOwnProfileSurface()) return false;
+    return /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
+  }
+
   // v1.8.2: on bare sorted views there is no [data-rating]; derive the server
   // half-star from the row's own rendered width (%), else its rating link.
   // Shared by the sort and rating-page refinements.
@@ -2139,7 +2151,9 @@
   }
 
   function refineNativeSort() {
-    if (!collectionScope()) {
+    const ownScope = collectionScope();
+    const foreignScope = !ownScope && foreignCollectionScope();
+    if (!ownScope && !foreignScope) {
       // v1.6.2: clear any order we left behind (retained-DOM navigation), so it
       // can never reorder another user's or another page's collection.
       document.querySelectorAll('.col-cus-user-games').forEach(c => { c.style.order = ''; });
@@ -2194,6 +2208,33 @@
       });
       ranked.forEach((x, k) => { x.col.style.order = String(k); });
     };
+    if (foreignScope) {
+      // v2.5.0: foreign collection view. Exact values come from the V2 client's
+      // published show-others map - synchronous, no storage read. The published
+      // username must match this page's /u/<name> segment (same decode the
+      // client used), and the publish version participates in the cache key so
+      // a refreshed map re-orders even when the rows themselves did not change.
+      const v2 = window.__bgdQS2Profile;
+      let pageUser = null;
+      const um = /^\/u\/([^/?#]+)/.exec(location.pathname);
+      if (um) {
+        try { pageUser = decodeURIComponent(um[1]); } catch (_) { pageUser = um[1]; }
+      }
+      const match = !!(v2 && pageUser != null && v2.username === pageUser && v2.ratings instanceof Map);
+      const fkey = key + '|v2' + (match ? ':' + v2.version : ':off');
+      if (fkey === exactKey) { apply(); return; }
+      exactKey = fkey;
+      exactStars.clear();
+      cols.forEach(col => {
+        const gid = gidOfCol(col);
+        if (gid == null) return;
+        const fv = match ? v2.ratings.get(gid) : null;
+        const sv = serverStarsOf(col);
+        exactStars.set(gid, fv != null ? fv : (sv > 0 ? sv : null));
+      });
+      apply();
+      return;
+    }
     if (key === exactKey) { apply(); return; }
     // v1.6.2: guard the async read (stale callbacks must not repopulate the cache
     // for an old page; a newer request owns it).
@@ -3360,7 +3401,8 @@
     // v1.3.17: adoption internals for dead-id / rendered-button tests.
     validStoredStars, adoptSiteLogId, adoptRenderedLogIds, markLogIdDead, deadLogIds,
     // v1.6.1: sort-refinement internals for live probing.
-    exactStars, refineNativeSort,
+    // v2.5.0: the foreign-collection scope gate joins the sort internals.
+    exactStars, refineNativeSort, foreignCollectionScope,
     // v1.10.1: the native picker's quarter-selection branch, callable without a
     // pointer event (the page cancels synthetic clicks).
     applyFilterQuarter,

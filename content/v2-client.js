@@ -50,6 +50,27 @@
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
 
+  // v2.5.0: the fetched map is also the exact-value source for quarter-stars.js's
+  // quarter-aware sort on foreign collection views (/u/<name>/games/.../by/
+  // user-rating/). Publish it for that consumer; the version participates in the
+  // sort cache key so a refreshed map re-orders even when the rows did not
+  // change. The refine call lands the order without waiting for the next
+  // childList mutation - the paint itself writes style attributes only, which
+  // the scan observer does not watch.
+  let publishVersion = 0;
+  function publishProfileRatings(username, map) {
+    window.__bgdQS2Profile = { username, ratings: map, version: ++publishVersion };
+    const dbg = window.__bgdQSDebug;
+    if (dbg && typeof dbg.refineNativeSort === 'function') {
+      try { dbg.refineNativeSort(); } catch (_) { /* the next scan re-runs it */ }
+    }
+  }
+  function clearProfileRatings() {
+    window.__bgdQS2Profile = null;
+    // No refine call here: every clear path is a navigation (turbo:load) or a
+    // failed read, and quarter-stars.js's turbo:load handler re-scans anyway.
+  }
+
   // V1's own-surface gate (quarter-stars.js exposes it for live probing). The
   // own profile is painted from local storage by V1; painting server values
   // over it could fight the storage path, so the client stays out. When the
@@ -126,16 +147,19 @@
     const resp = await requestRatings(username);
     if (req !== reqSeq) return; // a newer navigation owns the page now
     // Failure (unregistered, sharing off, show-others off, server down) or a
-    // malformed response: the page keeps the V1 render untouched.
+    // malformed response: the page keeps the V1 render untouched, and the sort
+    // falls back to server values (the published map, if any, is retired).
     if (!resp || resp.ok !== true) {
       console.warn(LOG, 'v2-client: profile read failed for /u/' + username + '/', resp && resp.error);
+      clearProfileRatings();
       return;
     }
     if (resp.disabled) {
       console.info(LOG, 'v2-client: show-others is off');
+      clearProfileRatings();
       return;
     }
-    if (!Array.isArray(resp.ratings)) return;
+    if (!Array.isArray(resp.ratings)) { clearProfileRatings(); return; }
     const map = new Map();
     resp.ratings.forEach(rec => {
       if (!rec || typeof rec !== 'object') return;
@@ -147,13 +171,15 @@
     fetched = map;
     fetchedFor = username;
     renderRows();
+    publishProfileRatings(username, map);
     if (map.size) console.log(LOG, 'v2-client: rendered', map.size, 'fetched rating(s) for /u/' + username + '/');
     else console.info(LOG, 'v2-client: no shared ratings for /u/' + username + '/');
   }
 
   // Turbo navigations swap the document under us: the fetched values belong to
-  // the OLD profile, so drop them and re-request for the new pathname.
-  document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; load(); });
+  // the OLD profile, so drop them (and the sort's published map) and re-request
+  // for the new pathname.
+  document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; clearProfileRatings(); load(); });
   // Lazy-rendered rows (pagination / infinite scroll) arrive as childList
   // additions; re-paint only when a real static row actually appeared. The
   // site's re-render pass can also replace the clip layer itself — a fresh
