@@ -1,0 +1,64 @@
+## v2 - unreleased
+
+### Added
+
+- Cloud sync (opt-in): exact ratings back up through the companion API at
+  `https://qs-sync.qs-sync.workers.dev`; the toolbar popup has a Local/Cloud switch (Local is
+  the default and performs no server writes). Edits queue per game, drain 2 s after an edit,
+  and pulls run on a 5-minute alarm with backoff (1 s to 5 min) and a durable retry alarm.
+- Device identity: the service worker generates an ECDSA P-256 keypair and keeps the private
+  key as a non-extractable CryptoKey in its own IndexedDB. A one-time `BQDQS-XXXXXXXX` token
+  pasted on the public Backloggd profile binds the device; the token is 40 bits, single use,
+  15-minute TTL. Platforms without CryptoKey storage fall back to an extractable JWK in
+  extension storage, flagged in the options page.
+- Shared-ratings display: on `/u/<username>/` pages, other Quarter Stars users' exact ratings
+  are painted into the existing star rows (read-only, no added site UI), behind the
+  "Show others' ratings" option (default on).
+- Full options page: storage mode, share/show toggles, connect wizard, sync status, the
+  authorized-device list with Revoke, disconnect, and JSON export/import (export/import works
+  in every mode).
+- Release packaging: `dev/package-release.js` assembles a versioned folder under `release/`
+  from the shipping files, validates every manifest/HTML reference and `node --check`s each
+  shipped JS file, and zips it when PowerShell's Compress-Archive is available.
+
+### Changed
+
+- V1 local storage stays the display source of truth; V2 adds its own `bgd_qs2_*` namespace
+  alongside the existing `bgd_qs_stars_*` keys, so V1 ratings keep working untouched.
+- One-time V1-to-V2 storage migration on first sync-mode enable for a bound account (flag
+  `bgd_qs2_migrated_<acct>`): a full server pull runs first; games the server knows adopt the
+  server record (server wins), while local-only values are kept, stamped with a fresh
+  timestamp and queued for push. Later sync toggles never re-run it.
+- The default server URL is the production Worker,
+  `https://qs-sync.qs-sync.workers.dev` (`http://localhost:8787` remains the local dev origin
+  in the manifest host permissions).
+- Removals sync as tombstones (`stars: 0`) rather than deletions, so a clear cannot
+  resurrect from another device; the queue is capped at 5000 pending games and never drops
+  entries.
+
+### Security
+
+- No credentials stored: no Backloggd password, cookie or session token is collected or
+  sent; the server keeps only the username, public device keys, ratings, and short-lived
+  challenge/nonce/rate-limit rows.
+- Signed requests: every request except the challenge and the anonymous read carries
+  `X-QS-Device`, `X-QS-Timestamp`, `X-QS-Nonce` and `X-QS-Signature` (ECDSA P-256 over
+  method, path, body hash, timestamp, nonce and device id), with a 5-minute clock window,
+  replay-protected nonces and per-device rate limits.
+- One-time tokens: challenges are bound to `(username, public key)`, consumed atomically on
+  verify, and used rows are purged; a copied token is useless without the private key.
+- Share-off visibility: with sharing off, the read endpoint returns a 404-shaped empty
+  answer to everyone except the owner's signed devices - the same shape as unknown or
+  unverified users, so it does not reveal that an account exists.
+- Device revocation (`DELETE /v1/devices/{deviceId}`) takes effect on the next request; a
+  revoked device clears its binding and degrades to anonymous reads.
+
+### Development
+
+- V2 unit tests: `node test/v2-unit/run.js` (identity, store, sync, router) with a fake
+  `chrome.storage` and WebCrypto; `node --test test/v2-unit/export-core.test.js` for the
+  export format.
+- Server tests: `npm test` in `server/` (`node --test` unit tests plus vitest route,
+  security and CORS tests against wrangler/D1).
+- Packaging: `node dev/package-release.js` (version read from `manifest.json`, never
+  hardcoded).
