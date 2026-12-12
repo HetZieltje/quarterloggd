@@ -68,6 +68,16 @@
 
 ### Fixed
 
+- (2.5.7) The Personal Ratings quarter histogram now shows twenty bars instead
+  of ten. The site's bars are absolutely positioned at the full column width,
+  so the two quarter bars of each column stacked on top of each other and every
+  column read as a single bar on screen - the user caught it by eye on the live
+  page. The left quarter now paints on the left half of the column and the
+  right quarter on the right half (the lowest column keeps its single
+  full-width 0.5 bar), on the own page and on other users' pages alike, and the
+  profile suite asserts the split geometry in real pixels so it cannot regress
+  silently again.
+
 - (2.5.3) Half-star ratings on another user's "when added" collection view now
   show their exact hover tooltip too. The 2.5.2 card patch wrote its ownership
   mark only when the exact value differed from the site's floored data-rating,

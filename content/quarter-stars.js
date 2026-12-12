@@ -2901,12 +2901,21 @@
         // v1.11.9/1.11.10: the lowest column has no 0.25 slot any more - hide the
         // dead left bar and keep the 0.5 bar at the normal bar width (the other
         // columns' half-column width), not stretched across the column.
+        // Side-by-side geometry (same rule as the V2 client's graph pass): the
+        // site's .bar-h is absolutely positioned at the full column width, so
+        // two bars left at the native shape stack and the column reads as one
+        // bar. Split the column in half; the lowest column keeps its single
+        // 0.5 bar at the native full width.
         if (n === 1) {
           bars[0].style.display = 'none';
           bars[1].style.width = '';
+          bars[1].style.left = '';
         } else {
           bars[0].style.display = '';
-          bars[1].style.width = '';
+          bars[0].style.width = '50%';
+          bars[0].style.left = '0';
+          bars[1].style.width = '50%';
+          bars[1].style.left = '50%';
         }
         // v1.7.5 (user diagnosis): the hitbox is the FULL-HEIGHT anchor, like
         // the native bars, not the painted bar height. The pointer's x position

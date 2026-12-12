@@ -481,6 +481,8 @@
         a.__qsGraphSeed = {
           height: bars[0].style.height || '',
           empty: bars[0].classList.contains('empty'),
+          width: bars[0].style.width || '',
+          left: bars[0].style.left || '',
         };
       }
       if (bars.length < 2) {
@@ -498,14 +500,24 @@
         bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
         bar.classList.toggle('empty', c === 0);
       });
-      // The lowest column has no 0.25 slot any more - hide the dead left bar
-      // and keep the 0.5 bar at the normal bar width (V1 v1.11.9/1.11.10).
+      // Side-by-side geometry: the site's .bar-h is absolutely positioned at
+      // the full column width, so two bars left at the native shape stack on
+      // top of each other and the column reads as ONE bar (the user caught
+      // this by eye on the live page: a "10 bar histogram" of 20 nodes).
+      // Split the column in half - left quarter on the left half, right
+      // quarter on the right half - matching the hover hitbox's half split.
+      // The lowest column has no 0.25 slot: hide the dead left bar and keep
+      // the 0.5 bar at the native full width (V1 v1.11.9/1.11.10).
       if (n === 1) {
         bars[0].style.display = 'none';
         bars[1].style.width = '';
+        bars[1].style.left = '';
       } else {
         bars[0].style.display = '';
-        bars[1].style.width = '';
+        bars[0].style.width = '50%';
+        bars[0].style.left = '0';
+        bars[1].style.width = '50%';
+        bars[1].style.left = '50%';
       }
       // The hitbox is the FULL-HEIGHT anchor, like the native bars: the
       // pointer's x position picks the quarter (left half = lower, right half
@@ -612,7 +624,8 @@
         bar.style.height = seed && seed.height ? seed.height : '1%';
         bar.classList.toggle('empty', seed ? seed.empty : true);
         bar.style.display = '';
-        bar.style.width = '';
+        bar.style.width = seed && seed.width ? seed.width : '';
+        bar.style.left = seed && seed.left ? seed.left : '';
       }
       a.removeAttribute('data-qs-quarters');
       delete a.__qsQc;
