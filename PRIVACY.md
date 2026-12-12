@@ -1,0 +1,89 @@
+# Privacy
+
+Scope: the V2 sync companion server (`server/`) and the extension's V2 storage
+(`background/`). Local mode is the default; nothing is uploaded unless you connect.
+
+## What the server stores
+
+Per user, in D1:
+
+| Data | Table | Content |
+|---|---|---|
+| Account | `users` | Numeric id, username (display case taken from the public profile), `username_key` (lower case; NULL while unverified after a rename), share flag, creation time. |
+| Devices | `devices` | `device_id` (random, not secret), public key (EC P-256 JWK), optional name, created/last-seen/revoked times. |
+| Ratings | `ratings` | `user_id`, `game_id`, `stars`, `updated_at` (client time, clamped to server receive time), `received_at`, `device_id`. |
+| Challenges | `verify_challenges` | Token, `username_key`, public key, creating IP, created/expires/used times. Expired and used rows are purged by the daily cron (used rows after 24 h). |
+| Replay nonces | `nonces` | `device_id`, nonce, seen time. Purged after 15 minutes. |
+| Rate counters | `rate_counters`, `rate_reads_seen` | Bucket keys that can contain an IP or device id, fixed hourly windows; purged by the cron. |
+
+Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Lookup
+(viewer, target) pairs are not kept beyond the rate-limit hour.
+
+## Identity without credentials
+
+- The service worker generates an ECDSA P-256 keypair. The private key is a
+  non-extractable CryptoKey in the service worker's IndexedDB on the extension origin. On
+  platforms without that storage the documented fallback is an extractable JWK in
+  `chrome.storage.local`, flagged in the options UI.
+- `POST /v1/challenge {username, pubkeyJwk}` returns a token `BQDQS-XXXXXXXX`: Crockford
+  base32, 40 bits, 15-minute TTL, single use, bound to `(username_key, pubkeyJwk)`.
+- You paste the token on your public profile. `POST /v1/verify {token, deviceId,
+  signature}` carries a signature over `QS-VERIFY`, token, device id and server origin,
+  made with the challenge's key. The server fetches the pinned username's public profile
+  (main page, then status, then reviews), searches for the token, consumes the challenge
+  atomically, and upserts user and device. The canonical username case comes from the
+  fetched profile.
+- What the token proves: that the device key's holder could place the token on that
+  public profile at verification time. It is valid for the 15-minute TTL and can be used
+  once. Afterwards every request is signed (`X-QS-Device`, `X-QS-Timestamp`,
+  `X-QS-Nonce`, `X-QS-Signature`; 5-minute clock window, replay-protected nonces), so no
+  password or session is needed.
+- A copied token is useless without the private key that created the challenge. A token
+  pasted on someone else's profile cannot bind that person, because the challenge pins
+  the username.
+
+## What is shared and to whom
+
+- Read tier: `GET /v1/users/{username}/ratings`.
+  - Anonymous: 30 reads/hour and 10 distinct usernames/hour per IP.
+  - Signed device: 120 reads/hour and 30 distinct usernames/hour.
+  - CORS allows only extension origins and `https://backloggd.com`, with no
+    credentials. Reads are per-username only, cursor-paginated, 500 ratings per page.
+    There is no list or search endpoint.
+- Sharing on (default): other Quarter Stars users and anonymous readers can see your
+  exact ratings for your username.
+- Sharing off: the endpoint returns `{ratings: [], cursor: null, more: false}` with
+  status 404 to everyone except your own signed devices. The same shape is used for
+  unknown and unverified usernames, so it does not reveal whether a user exists or has
+  sharing off.
+- Your own devices always read your full data regardless of the share flag, through the
+  owner-scoped signed endpoints.
+- Rating values are not treated as confidential and are stored in plaintext. The
+  security work targets integrity (signed writes, clamped timestamps, revocation),
+  identity correctness and abuse resistance.
+- "Show others' ratings" is a local preference: on (default) the extension performs
+  profile lookups; off it performs none.
+
+## What never leaves the browser
+
+- Backloggd passwords, cookies and session tokens: never collected or sent.
+- Private key material: signing happens in the service worker; only the public key JWK
+  is sent.
+- Log ids and filter bookkeeping: never synced.
+- Fetched page content: the verification fetch is not persisted, and the server stores
+  no Backloggd content.
+- Local ratings and settings stay in `chrome.storage.local`; the key stays in the service
+  worker's IndexedDB (or the flagged fallback).
+
+## How to wipe
+
+- **Disconnect** (popup or options): clears this browser's binding and best-effort sends
+  `DELETE /v1/devices/{deviceId}`. Local ratings survive.
+- **Revoke a device** (options): `DELETE /v1/devices/{deviceId}`; that device has to
+  reconnect.
+- **Delete the account**: `DELETE /v1/account`, a signed request from a bound device. It
+  hard-deletes the user row, all devices, all ratings, that user's challenges and nonces
+  immediately. The options page currently exposes disconnect and per-device revoke, not
+  account deletion; the endpoint is the server-side wipe path.
+- **Local-only data**: removing the extension clears `chrome.storage.local` and the
+  service worker's IndexedDB.
