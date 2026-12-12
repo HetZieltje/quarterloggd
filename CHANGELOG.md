@@ -2,6 +2,10 @@
 
 ### Fixed
 
+- (2.1.2) In local mode the options page's disabled "Share my ratings"
+  checkbox now renders unchecked (locked off) instead of keeping its stored
+  checkmark (which read as locked on); the stored preference is restored
+  when sync is selected again.
 - (2.1.1) A failed automatic connect no longer traps the wizard on the manual
   token step: the failure reason stays visible there, and a fresh Cloud click
   always retries the automatic flow (a stale pending token is discarded and

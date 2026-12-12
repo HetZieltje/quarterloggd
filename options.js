@@ -160,6 +160,10 @@
   function syncControls() {
     var syncMode = els.storageMode.value === 'sync';
     els.shareRatings.disabled = !syncMode;
+    // A disabled checkbox must read as locked OFF, not locked ON: in local
+    // mode share is unavailable, so render it unchecked. The stored
+    // preference is untouched and comes back when sync is selected again.
+    els.shareRatings.checked = syncMode ? state.settings.shareEnabled : false;
     els.shareRatings.title = syncMode ? '' : 'Share is only available in sync mode.';
   }
 
