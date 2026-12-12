@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="options/popup.css">
+</head>
+<body>
+  <main class="popup">
+    <header class="pp-header">
+      <span class="pp-title">Backloggd Quarter Stars</span>
+      <span class="pp-version">v<span id="pp-version">?</span></span>
+    </header>
+
+    <section class="pp-mode" role="group" aria-label="Storage mode">
+      <button id="pp-mode-local" type="button" class="pp-seg" aria-pressed="false">Local</button>
+      <button id="pp-mode-cloud" type="button" class="pp-seg" aria-pressed="false">Cloud</button>
+    </section>
+
+    <p id="pp-msg" class="pp-msg hidden" role="status"></p>
+
+    <section id="pp-main" class="pp-main hidden">
+      <p id="pp-status" class="pp-status"></p>
+      <label class="pp-check"><input type="checkbox" id="pp-share"> Share my ratings</label>
+      <label class="pp-check"><input type="checkbox" id="pp-show-others"> Show others' ratings</label>
+      <button id="pp-disconnect" type="button" class="pp-danger hidden">Disconnect this browser</button>
+    </section>
+
+    <section id="pp-wizard" class="pp-wizard hidden">
+      <div id="pp-step-user">
+        <p class="pp-hint">Connect your Backloggd account to sync. No password is ever asked: you prove ownership by pasting a one-time token on your public profile.</p>
+        <div class="pp-row">
+          <input id="pp-username" type="text" placeholder="Backloggd username" maxlength="32" spellcheck="false" autocomplete="off">
+          <button id="pp-start" type="button">Start</button>
+        </div>
+      </div>
+      <div id="pp-step-token" class="hidden">
+        <p class="pp-hint">1. Paste this token anywhere public on <a id="pp-profile-link" href="#" target="_blank" rel="noreferrer">your profile</a> (bio, a status, or a public review):</p>
+        <div class="pp-row">
+          <code id="pp-token" class="pp-token"></code>
+          <button id="pp-copy" type="button">Copy</button>
+        </div>
+        <p class="pp-hint">2. Leave it visible until verification succeeds (you can delete it afterwards), then:</p>
+        <button id="pp-verify" type="button" class="pp-primary">Verify and connect</button>
+        <p id="pp-expiry" class="pp-hint pp-exp"></p>
+      </div>
+    </section>
+
+    <footer class="pp-foot">
+      <button id="pp-open-options" type="button" class="pp-link">Full options</button>
+      <span class="pp-note">Requests are signed by this device; no passwords or cookies leave the browser.</span>
+    </footer>
+  </main>
+  <script src="popup.js" defer></script>
+</body>
+</html>

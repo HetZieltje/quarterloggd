@@ -21,7 +21,7 @@
   const PENDING_KEY = PREFIX + 'pending_challenge';
   const ACTIVE_KEY = PREFIX + 'active_account';
   const SHARE_PUSH_PENDING_KEY = PREFIX + 'share_push_pending';
-  const DEFAULT_SERVER_URL = 'http://localhost:8787';
+  const DEFAULT_SERVER_URL = 'https://qs-sync.qs-sync.workers.dev';
   // Apply markers are short-lived: a storage event is delivered promptly after
   // the write, so anything older than this is stale bookkeeping, not an echo.
   const ECHO_TTL_MS = 30000;

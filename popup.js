@@ -1,0 +1,324 @@
+/* Backloggd Quarter Stars V2 - toolbar action popup.
+ *
+ * Same message protocol as the options page (see options.js header):
+ * every request is { type, ...payload }, every response { ok, ... } or
+ * { ok:false, error }. All extension communication goes through the service
+ * worker; this popup never talks to the API and never reads chrome.storage
+ * directly.
+ *
+ * UI: a Local/Cloud switch. Cloud connects through the one-time profile
+ * challenge (qs2_startChallenge -> paste token on the public profile ->
+ * qs2_verify); the mode flips to 'sync' only after a successful verify.
+ */
+'use strict';
+
+(function () {
+  var USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  var els = {
+    version: $('pp-version'),
+    modeLocal: $('pp-mode-local'),
+    modeCloud: $('pp-mode-cloud'),
+    msg: $('pp-msg'),
+    main: $('pp-main'),
+    status: $('pp-status'),
+    share: $('pp-share'),
+    showOthers: $('pp-show-others'),
+    disconnect: $('pp-disconnect'),
+    wizard: $('pp-wizard'),
+    stepUser: $('pp-step-user'),
+    stepToken: $('pp-step-token'),
+    username: $('pp-username'),
+    start: $('pp-start'),
+    token: $('pp-token'),
+    copy: $('pp-copy'),
+    profileLink: $('pp-profile-link'),
+    verify: $('pp-verify'),
+    expiry: $('pp-expiry'),
+    openOptions: $('pp-open-options')
+  };
+
+  var state = {
+    settings: { storageMode: 'local', showOthers: true, shareEnabled: true },
+    status: null,
+    pendingUsername: null,
+    pendingToken: null
+  };
+
+  /* ---------------------------------------------------------------- messaging */
+
+  function send(message) {
+    return new Promise(function (resolve) {
+      if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+        resolve({ ok: false, error: 'Extension runtime unavailable.' });
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage(message, function (response) {
+          var lastError = chrome.runtime.lastError;
+          if (lastError) {
+            resolve({ ok: false, error: lastError.message || String(lastError) });
+            return;
+          }
+          if (!response || typeof response !== 'object') {
+            resolve({ ok: false, error: 'No response from the extension service worker.' });
+            return;
+          }
+          resolve(response);
+        });
+      } catch (error) {
+        resolve({ ok: false, error: error.message || String(error) });
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------- utils */
+
+  function showMsg(ok, text) {
+    els.msg.textContent = text;
+    els.msg.classList.remove('hidden', 'ok', 'error');
+    els.msg.classList.add(ok ? 'ok' : 'error');
+  }
+
+  function clearMsg() {
+    els.msg.textContent = '';
+    els.msg.classList.add('hidden');
+    els.msg.classList.remove('ok', 'error');
+  }
+
+  function manifestVersion() {
+    try {
+      return chrome.runtime.getManifest().version;
+    } catch (error) {
+      return 'unknown';
+    }
+  }
+
+  function formatTime(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '';
+    try {
+      return new Date(value).toLocaleString();
+    } catch (error) {
+      return String(value);
+    }
+  }
+
+  function boundUser() {
+    var status = state.status || {};
+    if (status.device && status.device.username) return status.device.username;
+    if (status.devices && status.devices.length && status.devices[0].name) return status.devices[0].name;
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ render */
+
+  function currentMode() {
+    return state.settings && state.settings.storageMode === 'sync' ? 'cloud' : 'local';
+  }
+
+  function render() {
+    var mode = currentMode();
+    var user = boundUser();
+    els.modeLocal.classList.toggle('on', mode === 'local');
+    els.modeCloud.classList.toggle('on', mode === 'cloud');
+    els.modeLocal.setAttribute('aria-pressed', mode === 'local' ? 'true' : 'false');
+    els.modeCloud.setAttribute('aria-pressed', mode === 'cloud' ? 'true' : 'false');
+
+    els.share.checked = state.settings.shareEnabled !== false;
+    els.showOthers.checked = state.settings.showOthers !== false;
+    els.share.disabled = mode !== 'cloud';
+
+    if (mode === 'cloud' && user) {
+      els.main.classList.remove('hidden');
+      els.wizard.classList.add('hidden');
+      var pull = formatTime(state.status && state.status.lastPullAt);
+      els.status.textContent = 'Connected as ' + user + (pull ? ' - last pull ' + pull : '');
+      els.disconnect.classList.remove('hidden');
+    } else if (mode === 'local') {
+      els.main.classList.remove('hidden');
+      els.wizard.classList.add('hidden');
+      els.status.textContent = user
+        ? 'Connected as ' + user + ' - switch to Cloud to sync.'
+        : 'Ratings stay in this browser.';
+      els.disconnect.classList.add('hidden');
+    } else {
+      // Cloud clicked while unbound: wizard drives from here.
+      els.main.classList.add('hidden');
+      els.wizard.classList.remove('hidden');
+      els.disconnect.classList.add('hidden');
+    }
+  }
+
+  function loadAll() {
+    return Promise.all([send({ type: 'qs2_getSettings' }), send({ type: 'qs2_getStatus' })])
+      .then(function (results) {
+        if (results[0].ok) state.settings = results[0].settings || results[0];
+        if (results[1].ok) state.status = results[1].status || results[1];
+        render();
+      });
+  }
+
+  /* --------------------------------------------------------------------- mode */
+
+  function applyMode(mode) {
+    if (mode === 'sync' && !boundUser()) {
+      clearMsg();
+      els.main.classList.add('hidden');
+      els.wizard.classList.remove('hidden');
+      els.stepUser.classList.remove('hidden');
+      els.stepToken.classList.add('hidden');
+      els.username.focus();
+      return;
+    }
+    send({ type: 'qs2_setSettings', patch: { storageMode: mode } }).then(function (response) {
+      if (!response.ok) {
+        showMsg(false, response.error || 'Could not switch mode.');
+        return loadAll();
+      }
+      if (response.settings) state.settings = response.settings;
+      else state.settings.storageMode = mode;
+      showMsg(true, mode === 'sync' ? 'Cloud sync is on.' : 'Local mode: ratings stay in this browser.');
+      return loadAll();
+    });
+  }
+
+  /* ------------------------------------------------------------------ connect */
+
+  function startChallenge() {
+    var username = els.username.value.trim();
+    if (!USERNAME_RE.test(username)) {
+      showMsg(false, 'Enter your Backloggd username (letters, digits, _ or -, up to 32 chars).');
+      return;
+    }
+    els.start.disabled = true;
+    send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
+      els.start.disabled = false;
+      if (!response.ok) {
+        showMsg(false, response.error || 'Could not start the challenge.');
+        return;
+      }
+      var challenge = response.challenge || response;
+      state.pendingUsername = username;
+      state.pendingToken = challenge.token || '';
+      els.token.textContent = state.pendingToken;
+      els.profileLink.href = 'https://backloggd.com/u/' + encodeURIComponent(username) + '/settings';
+      els.expiry.textContent = challenge.expiresAt
+        ? 'Token expires ' + formatTime(challenge.expiresAt) + ' and is single use.'
+        : 'The token is single use and expires after 15 minutes.';
+      els.stepUser.classList.add('hidden');
+      els.stepToken.classList.remove('hidden');
+      clearMsg();
+    });
+  }
+
+  function verify() {
+    var token = (state.pendingToken || '').trim();
+    if (!token) {
+      showMsg(false, 'Start the challenge first.');
+      return;
+    }
+    els.verify.disabled = true;
+    send({ type: 'qs2_verify', token: token }).then(function (response) {
+      els.verify.disabled = false;
+      if (!response.ok) {
+        showMsg(false, response.error || 'Verification failed. Is the token still visible on your profile?');
+        return;
+      }
+      state.pendingToken = null;
+      showMsg(true, 'Connected as ' + (response.username || state.pendingUsername) + '. Turning on sync...');
+      return send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
+        if (setRes.ok && setRes.settings) state.settings = setRes.settings;
+        return loadAll();
+      });
+    });
+  }
+
+  function copyToken() {
+    var text = state.pendingToken || els.token.textContent || '';
+    if (!text) return;
+    var done = function () {
+      showMsg(true, 'Token copied. Paste it on your public profile.');
+    };
+    var fail = function () {
+      // Fallback for clipboard API restrictions: select the text instead.
+      var range = document.createRange();
+      range.selectNodeContents(els.token);
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      showMsg(false, 'Copy manually: the token is selected.');
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fail);
+    } else {
+      fail();
+    }
+  }
+
+  function disconnect() {
+    if (!window.confirm('Disconnect this browser from Cloud sync? Local ratings stay on this device.')) return;
+    send({ type: 'qs2_disconnect' }).then(function (response) {
+      if (!response.ok) {
+        showMsg(false, response.error || 'Could not disconnect.');
+        return;
+      }
+      state.settings.storageMode = 'local';
+      state.status = null;
+      showMsg(true, 'Disconnected.');
+      return loadAll();
+    });
+  }
+
+  /* ---------------------------------------------------------------- settings */
+
+  function saveSetting(patch, successText) {
+    return send({ type: 'qs2_setSettings', patch: patch }).then(function (response) {
+      if (!response.ok) {
+        showMsg(false, response.error || 'Could not save.');
+        return loadAll();
+      }
+      if (response.settings) state.settings = response.settings;
+      if (successText) showMsg(true, successText);
+      return loadAll();
+    });
+  }
+
+  /* -------------------------------------------------------------------- init */
+
+  function init() {
+    els.version.textContent = manifestVersion();
+
+    els.modeLocal.addEventListener('click', function () { applyMode('local'); });
+    els.modeCloud.addEventListener('click', function () { applyMode('sync'); });
+    els.start.addEventListener('click', startChallenge);
+    els.username.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') startChallenge();
+    });
+    els.copy.addEventListener('click', copyToken);
+    els.verify.addEventListener('click', verify);
+    els.disconnect.addEventListener('click', disconnect);
+    els.share.addEventListener('change', function () {
+      saveSetting({ shareEnabled: els.share.checked },
+        els.share.checked ? 'Sharing on: others can see your ratings.' : 'Sharing off.');
+    });
+    els.showOthers.addEventListener('change', function () {
+      saveSetting({ showOthers: els.showOthers.checked },
+        els.showOthers.checked ? "Showing others' ratings." : "Hiding others' ratings.");
+    });
+    els.openOptions.addEventListener('click', function () {
+      if (chrome.runtime.openOptionsPage) chrome.runtime.openOptionsPage();
+    });
+
+    loadAll();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

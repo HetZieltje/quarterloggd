@@ -12,6 +12,10 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
+  "action": {
+    "default_title": "Backloggd Quarter Stars",
+    "default_popup": "popup.html"
+  },
   "content_scripts": [
     {
       "matches": [
@@ -46,7 +50,8 @@
     "open_in_tab": true
   },
   "host_permissions": [
-    "http://localhost:8787/*"
+    "http://localhost:8787/*",
+    "https://qs-sync.qs-sync.workers.dev/*"
   ],
-  "//_host_permissions": "http://localhost:8787 is the local dev API origin. The production API origin is a deploy-time value: replace/add it here when deploying (JSON has no comment syntax, so this adjacent key carries the note; Chrome ignores unknown keys)."
+  "//_host_permissions": "http://localhost:8787 is the local dev API origin; https://qs-sync.qs-sync.workers.dev is the production sync server."
 }

@@ -1,10 +1,12 @@
 // Creates a test-only copy of the extension with file:// + localhost matches added,
 // so the harness page can be loaded headlessly. Shipping manifest stays clean.
+// Builds from the checkout this script lives in (QS_SRC_DIR overrides), so it
+// works identically in the main checkout and in worktrees.
 const fs = require('fs');
 const path = require('path');
 
-const SRC = 'C:\\Users\\examplename\\.t3\\scratch\\2026-12-04-hey-5c669788\\backloggd-quarter-stars';
-const DST = path.join(SRC, 'test', 'extension-test');
+const SRC = process.env.QS_SRC_DIR || path.join(__dirname, '..');
+const DST = path.join(__dirname, 'extension-test');
 
 fs.rmSync(DST, { recursive: true, force: true });
 fs.mkdirSync(DST, { recursive: true });
@@ -15,7 +17,7 @@ fs.cpSync(path.join(SRC, 'icons'), path.join(DST, 'icons'), { recursive: true })
 for (const p of ['background', 'options']) {
   if (fs.existsSync(path.join(SRC, p))) fs.cpSync(path.join(SRC, p), path.join(DST, p), { recursive: true });
 }
-for (const p of ['options.html', 'options.js']) {
+for (const p of ['options.html', 'options.js', 'popup.html', 'popup.js']) {
   if (fs.existsSync(path.join(SRC, p))) fs.cpSync(path.join(SRC, p), path.join(DST, p));
 }
 

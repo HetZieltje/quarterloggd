@@ -15,7 +15,7 @@ test('settings default to local mode, showOthers/shareEnabled true', async funct
   assert.equal(settings.shareEnabled, true);
   assert.equal(settings.lastPullAt, 0);
   assert.equal(settings.lastError, null);
-  assert.equal(settings.serverUrl, 'http://localhost:8787');
+  assert.equal(settings.serverUrl, 'https://qs-sync.qs-sync.workers.dev');
 });
 
 test('settings patch merges and rejects junk', async function () {
