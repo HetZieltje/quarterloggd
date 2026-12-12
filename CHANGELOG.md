@@ -31,6 +31,31 @@
 
 ### Fixed
 
+- (2.5.1) Another user's collection sort now leaves the site's own order
+  untouched when the page has no exact values to work with. The 2.5.0 fallback
+  re-ranked every column by server values even when the synced map carried no
+  exact value for any visible row - a share-off target (its read shapes
+  ok:true with zero ratings), a failed read, or a map with no overlap with the
+  page - which wrote inline order styles on another user's page for no benefit
+  and could scramble the site order if the sort-direction heuristic ever
+  misread. Now the foreign sort branch only re-ranks when at least one visible
+  row resolves to an exact value in the published map; otherwise it clears any
+  order it left and the site's tiebreak and unrated placement stand. The
+  server value is also recorded on each row before the first paint
+  (data-qs-server-rating, the same contract V1 uses on cards), so the
+  server-value fallback and the sort cache key never depend on a clip width
+  the paint had already overwritten in pixels. The re-paint observer only
+  fires for clips added inside a real rating row (stray tippy/modal clones
+  no longer trigger the full pass), and the page-user decode now lives in one
+  shared, charset-validated decoder used by both the sort and the client.
+  The sort's post-publish refresh is now a first-class isolated-world event
+  instead of a call through the debug hook, the published map is a copy the
+  paint path can never be corrupted through, the sort re-validates every
+  fetched value before trusting it, and the show-others toggle now takes
+  effect on an open foreign page immediately: the paint is undone to the
+  exact server widths, the sort order clears, and toggling back on re-reads,
+  re-paints and re-ranks.
+
 - (2.4.6) Another user's quarter stars also survive the site's node-rebuild
   pass. The 2.4.5 fix re-paints rows whose star clip was RESTYLED back to the
   server floor, but the site can also rebuild the clip element itself - a

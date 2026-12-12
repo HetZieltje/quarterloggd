@@ -30,9 +30,9 @@
   const EXT_VERSION = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest)
     ? chrome.runtime.getManifest().version
     : 'dev';
-  // Same charset the server enforces before any URL interpolation (5.1).
-  const USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
-  // Same shape the read tier validates for game ids (section 7).
+  // The page-user charset check lives in ONE place: quarter-stars.js's
+  // pageUser() (v2.5.1; that script loads first and profileUsername delegates
+  // to it). Same shape the read tier validates for game ids (section 7).
   const GAME_ID_RE = /^\d{1,12}$/;
 
   // The shared geometry path (content/v2-geometry.js, first file of the
@@ -59,16 +59,23 @@
   // the scan observer does not watch.
   let publishVersion = 0;
   function publishProfileRatings(username, map) {
-    window.__bgdQS2Profile = { username, ratings: map, version: ++publishVersion };
-    const dbg = window.__bgdQSDebug;
-    if (dbg && typeof dbg.refineNativeSort === 'function') {
-      try { dbg.refineNativeSort(); } catch (_) { /* the next scan re-runs it */ }
-    }
+    // Security review NIT: publish a COPY - the live `fetched` Map stays the
+    // paint path's private property, so no consumer of the published object
+    // can corrupt it by mutating it.
+    window.__bgdQS2Profile = { username, ratings: new Map(map), version: ++publishVersion };
+    // Security review MINOR: first-class isolated-world signal, not the debug
+    // hook - quarter-stars.js listens for 'bgd-qs2-profile' and re-runs the
+    // sort refinement immediately (the paint writes style attributes only,
+    // which the scan observer does not watch). The page's main world cannot
+    // see or spoof this event.
+    window.dispatchEvent(new CustomEvent('bgd-qs2-profile'));
   }
   function clearProfileRatings() {
     window.__bgdQS2Profile = null;
-    // No refine call here: every clear path is a navigation (turbo:load) or a
-    // failed read, and quarter-stars.js's turbo:load handler re-scans anyway.
+    // No refine call here. The navigation clears are followed by quarter-stars.js's
+    // turbo:load re-scan; the failed-read path leaves the last applied order
+    // standing until the next scan, which clears it (the retired map no longer
+    // matches the page, and the foreign sort branch never re-ranks without one).
   }
 
   // V1's own-surface gate (quarter-stars.js exposes it for live probing). The
@@ -83,14 +90,14 @@
 
   // The /u/<username> segment of the current page, charset-validated; null on
   // non-profile pages or invalid names (nothing is requested for those).
+  // v2.5.1: the decode + charset check lives in ONE place - quarter-stars.js's
+  // pageUser() (exposed on __bgdQSDebug; that script loads first, and the
+  // client already treats a missing debug surface as "stay inert" via
+  // ownSurface()). Without it the client stays inert, same as before.
   function profileUsername() {
-    const m = /^\/u\/([^/?#]+)/.exec(location.pathname);
-    if (!m) return null;
-    // Surface#3 parity: malformed percent-encoding must not throw out of the
-    // extraction — fall back to the raw segment instead.
-    let name;
-    try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; }
-    return USERNAME_RE.test(name) ? name : null;
+    const dbg = window.__bgdQSDebug;
+    if (!dbg || typeof dbg.pageUser !== 'function') return null;
+    try { return dbg.pageUser(); } catch (_) { return null; }
   }
 
   // Defense in depth: clamp a fetched value to a valid quarter before it ever
@@ -120,6 +127,32 @@
     });
   }
 
+  // v2.5.1 (race review MINOR): the paint overwrites the clip's percentage
+  // width with pixels, and on the site's bare sorted views the percentage
+  // width is the ONLY server-value source serverStarsOf can read. Record the
+  // server value on the row before the first paint - same data-qs-server-rating
+  // contract V1 uses on cards, 0-10 scale - so the sort's server-value fallback
+  // and cache key never depend on a width we destroyed. Idempotent: once the
+  // column carries the attribute (or the value is unreadable), skip.
+  function preserveServerRating(row) {
+    const col = row.closest('.col-cus-user-games');
+    if (!col || col.querySelector('[data-qs-server-rating]')) return;
+    let val = null;
+    const rated = col.querySelector('[data-rating]');
+    if (rated) {
+      const r = parseFloat(rated.getAttribute('data-rating'));
+      if (Number.isFinite(r)) val = r; // already the site's 0-10 scale
+    } else {
+      const top = row.querySelector('.stars-top');
+      const w = top && top.style.width;
+      if (w && /%$/.test(w)) {
+        const pct = parseFloat(w);
+        if (Number.isFinite(pct)) val = pct / 10; // width% = (0-10 value) * 10
+      }
+    }
+    if (val != null) row.setAttribute('data-qs-server-rating', String(val));
+  }
+
   // Paint every static row whose game resolves into the fetched map. Rows
   // inside tippy poppers / the hidden template resolve to null and stay
   // untouched; the geometry helper is idempotent, so re-painting is free.
@@ -133,7 +166,10 @@
       const gameId = geom.rowGameId(row);
       if (gameId == null) return;
       const stars = fetched.get(gameId);
-      if (stars != null) geom.fixStaticRow(row, stars);
+      if (stars != null) {
+        preserveServerRating(row);
+        geom.fixStaticRow(row, stars);
+      }
     });
   }
 
@@ -180,6 +216,42 @@
   // the OLD profile, so drop them (and the sort's published map) and re-request
   // for the new pathname.
   document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; clearProfileRatings(); load(); });
+  // Security review NIT: the show-others toggle must take effect on an open
+  // foreign page immediately, not at the next navigation. The SW owns the
+  // settings store; watch it and undo the paint when the toggle flips off (the
+  // page returns to the exact V1 look) and re-read when it flips back on.
+  const SETTINGS_KEY = 'bgd_qs2_settings'; // v2-store.js PREFIX + 'settings'
+  function undoPaint() {
+    // Every row the client painted carries the preserved server value
+    // (data-qs-server-rating, 0-10 scale); restoring the clip width to its
+    // server percentage returns the page to the V1 look exactly.
+    document.querySelectorAll('.star-ratings-static[data-qs-server-rating]').forEach(row => {
+      const val = parseFloat(row.getAttribute('data-qs-server-rating'));
+      const top = row.querySelector('.stars-top');
+      if (!top || !Number.isFinite(val)) return;
+      top.style.width = (val * 10) + '%';
+    });
+  }
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes[SETTINGS_KEY]) return;
+    const prev = changes[SETTINGS_KEY].oldValue;
+    const next = changes[SETTINGS_KEY].newValue;
+    const wasShow = !prev || prev.showOthers !== false;
+    const isShow = !next || next.showOthers !== false;
+    if (wasShow === isShow) return; // showOthers did not flip
+    if (!isShow) {
+      console.info(LOG, 'v2-client: show-others turned off - paint undone');
+      fetched = null;
+      fetchedFor = '';
+      clearProfileRatings();
+      undoPaint();
+      // The sort loses its exact-value authority: re-run it so the site's
+      // order stands again without waiting for the next mutation.
+      window.dispatchEvent(new CustomEvent('bgd-qs2-profile'));
+    } else {
+      load(); // toggled back on: re-read, re-paint, re-publish
+    }
+  });
   // Lazy-rendered rows (pagination / infinite scroll) arrive as childList
   // additions; re-paint only when a real static row actually appeared. The
   // site's re-render pass can also replace the clip layer itself — a fresh
@@ -192,8 +264,16 @@
       for (const node of rec.addedNodes) {
         if (node.nodeType !== 1 || !node.querySelectorAll) continue;
         if (node.classList && node.classList.contains('star-ratings-static')) { relevant = true; break; }
-        if (node.classList && node.classList.contains('stars-top')) { relevant = true; break; }
-        if (node.querySelector('.star-ratings-static') || node.querySelector('.stars-top')) { relevant = true; break; }
+        if (node.classList && node.classList.contains('stars-top')) {
+          // v2.5.1: only a clip that sits inside a real static row can be a
+          // remounted row clip; a stray clip (tippy popper, modal clone) never
+          // carries a row to repaint and must not trigger the O(rows) pass.
+          if (node.closest('.star-ratings-static')) { relevant = true; break; }
+          continue;
+        }
+        if (node.querySelector('.star-ratings-static')) { relevant = true; break; }
+        const top = node.querySelector('.stars-top');
+        if (top && top.closest('.star-ratings-static')) { relevant = true; break; }
       }
       if (relevant) break;
     }

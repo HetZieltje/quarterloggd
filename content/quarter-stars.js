@@ -2126,11 +2126,32 @@
   // The exact values come from the V2 client's published show-others map
   // (window.__bgdQS2Profile); rows without an exact value fall back to the
   // server-rendered value, exactly like the own-profile path falls back from
-  // storage to the server value. The bare foreign profile (/u/<other>/ without
-  // /games) carries no path-level sort state and stays untouched.
-  function foreignCollectionScope() {
-    if (isOwnProfileSurface()) return false;
+  // storage to the server value. When no published map matches this page the
+  // site's own order stands untouched (v2.5.1). The bare foreign profile
+  // (/u/<other>/ without /games) carries no path-level sort state and stays
+  // untouched. `own` is the caller's already-computed own-scope answer, passed
+  // so the gate does not re-run the anchor scan every refine; the debug probe
+  // calls it bare and gets the self-evaluation.
+  function foreignCollectionScope(own) {
+    if (own === undefined) own = isOwnProfileSurface();
+    if (own) return false;
     return /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
+  }
+
+  // v2.5.1: the ONE page-user decoder, shared by the foreign sort branch and
+  // the V2 client (its profileUsername delegates here; this script loads
+  // first). Same charset the server enforces before any URL interpolation, so
+  // the sort's username equality check can never disagree with the fetch that
+  // produced the published map.
+  const PAGE_USER_RE = /^[A-Za-z0-9_-]{1,32}$/;
+  function pageUserOf() {
+    const m = /^\/u\/([^/?#]+)/.exec(location.pathname);
+    if (!m) return null;
+    // Malformed percent-encoding must not throw out of the extraction - fall
+    // back to the raw segment (the client's original parity rule).
+    let name;
+    try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; }
+    return PAGE_USER_RE.test(name) ? name : null;
   }
 
   // v1.8.2: on bare sorted views there is no [data-rating]; derive the server
@@ -2152,7 +2173,7 @@
 
   function refineNativeSort() {
     const ownScope = collectionScope();
-    const foreignScope = !ownScope && foreignCollectionScope();
+    const foreignScope = !ownScope && foreignCollectionScope(ownScope);
     if (!ownScope && !foreignScope) {
       // v1.6.2: clear any order we left behind (retained-DOM navigation), so it
       // can never reorder another user's or another page's collection.
@@ -2188,8 +2209,7 @@
       const row = col.querySelector('.star-ratings-static');
       return row ? rowGameId(row) : null;
     };
-    const ids = cols.map(gidOfCol).filter(Boolean);
-    const key = cols.map(c => {
+    const sortKey = () => cols.map(c => {
       const gid = gidOfCol(c);
       return gid + ':' + serverStarsOf(c);
     }).join(',');
@@ -2211,34 +2231,61 @@
     if (foreignScope) {
       // v2.5.0: foreign collection view. Exact values come from the V2 client's
       // published show-others map - synchronous, no storage read. The published
-      // username must match this page's /u/<name> segment (same decode the
-      // client used), and the publish version participates in the cache key so
-      // a refreshed map re-orders even when the rows themselves did not change.
+      // username must match this page's /u/<name> segment (pageUserOf is the one
+      // decoder both scripts use), and the publish version participates in the
+      // cache key so a refreshed map re-orders even when the rows did not change.
       const v2 = window.__bgdQS2Profile;
-      let pageUser = null;
-      const um = /^\/u\/([^/?#]+)/.exec(location.pathname);
-      if (um) {
-        try { pageUser = decodeURIComponent(um[1]); } catch (_) { pageUser = um[1]; }
-      }
+      const pageUser = pageUserOf();
       const match = !!(v2 && pageUser != null && v2.username === pageUser && v2.ratings instanceof Map);
-      const fkey = key + '|v2' + (match ? ':' + v2.version : ':off');
+      // v2.5.1: ordering authority exists only when at least one row on this
+      // page resolves to an exact value in the published map. An empty map
+      // (share-off target shaped ok:true with zero ratings, nobody shared
+      // anything) or a map with no overlap with the visible rows carries no
+      // exact value to justify moving the site's rows.
+      let hasExact = false;
+      if (match) {
+        for (const col of cols) {
+          const gid = gidOfCol(col);
+          if (gid != null && v2.ratings.has(gid)) { hasExact = true; break; }
+        }
+      }
+      if (!match || !hasExact) {
+        // v2.5.1 (sign-off round): no exact-value authority for this page -
+        // the site's own order stands. Clear any order a previous map left
+        // behind and never re-rank without exact values to justify moving the
+        // site's rows: the server-value re-rank wrote inline order on every
+        // column for no benefit and could scramble the site order when the
+        // direction heuristic misreads, and on the site's bare sorted views it
+        // read a clip width the paint had already overwritten in pixels.
+        cols.forEach(c => { c.style.order = ''; });
+        exactKey = '';
+        return;
+      }
+      const fkey = sortKey() + '|v2' + v2.version;
       if (fkey === exactKey) { apply(); return; }
       exactKey = fkey;
       exactStars.clear();
       cols.forEach(col => {
         const gid = gidOfCol(col);
         if (gid == null) return;
-        const fv = match ? v2.ratings.get(gid) : null;
+        const fv = v2.ratings.get(gid);
+        // Security review NIT: defense in depth - the producer clamps every
+        // value to a valid quarter before publishing, but the sort never
+        // trusts foreign data blindly: a non-finite or out-of-range value is
+        // treated as "no exact value".
+        const exact = (typeof fv === 'number' && Number.isFinite(fv) && fv >= 0.25 && fv <= 5) ? fv : null;
         const sv = serverStarsOf(col);
-        exactStars.set(gid, fv != null ? fv : (sv > 0 ? sv : null));
+        exactStars.set(gid, exact != null ? exact : (sv > 0 ? sv : null));
       });
       apply();
       return;
     }
+    const key = sortKey();
     if (key === exactKey) { apply(); return; }
     // v1.6.2: guard the async read (stale callbacks must not repopulate the cache
     // for an old page; a newer request owns it).
     const req = ++sortReqSeq;
+    const ids = cols.map(gidOfCol).filter(Boolean);
     chrome.storage.local.get(ids.map(starsKey), items => {
       if (req !== sortReqSeq) return; // a newer read was issued
       if (!collectionScope()) return; // navigated away
@@ -3197,6 +3244,13 @@
     if (rec && rec === location.pathname + location.search) filterClearedKey = rec;
   });
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
+  // v2.5.1 security review: the V2 client signals a published or retired
+  // profile map with this isolated-world event (the page's main world cannot
+  // see or spoof it). The sort refinement re-runs immediately: the paint
+  // writes style attributes only, which the scan observer does not watch.
+  window.addEventListener('bgd-qs2-profile', () => {
+    try { refineNativeSort(); } catch (err) { console.warn(LOG, 'post-publish refine failed:', err); }
+  });
   document.addEventListener('turbo:click', () => {
     // v1.9.3: a navigation STARTS here. Retire the previous page's resolved
     // intent now (the click that produced the current intent runs its handler
@@ -3402,7 +3456,9 @@
     validStoredStars, adoptSiteLogId, adoptRenderedLogIds, markLogIdDead, deadLogIds,
     // v1.6.1: sort-refinement internals for live probing.
     // v2.5.0: the foreign-collection scope gate joins the sort internals.
-    exactStars, refineNativeSort, foreignCollectionScope,
+    // v2.5.1: pageUser is the one page-user decoder (the V2 client's
+    // profileUsername delegates to it).
+    exactStars, refineNativeSort, foreignCollectionScope, pageUser: pageUserOf,
     // v1.10.1: the native picker's quarter-selection branch, callable without a
     // pointer event (the page cancels synthetic clicks).
     applyFilterQuarter,
