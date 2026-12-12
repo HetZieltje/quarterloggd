@@ -2898,25 +2898,19 @@
           bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
           bar.classList.toggle('empty', c === 0);
         });
-        // v1.11.9/1.11.10: the lowest column has no 0.25 slot any more - hide the
-        // dead left bar and keep the 0.5 bar at the normal bar width (the other
-        // columns' half-column width), not stretched across the column.
         // Side-by-side geometry (same rule as the V2 client's graph pass): the
         // site's .bar-h is absolutely positioned at the full column width, so
         // two bars left at the native shape stack and the column reads as one
-        // bar. Split the column in half; the lowest column keeps its single
-        // 0.5 bar at the native full width.
-        if (n === 1) {
-          bars[0].style.display = 'none';
-          bars[1].style.width = '';
-          bars[1].style.left = '';
-        } else {
-          bars[0].style.display = '';
-          bars[0].style.width = '50%';
-          bars[0].style.left = '0';
-          bars[1].style.width = '50%';
-          bars[1].style.left = '50%';
-        }
+        // bar. Split the column in half. Every column - the lowest included -
+        // uses this same geometry so all bars are the same width; the lowest
+        // column's left slot (0.25) is never a rating, so it stays an empty
+        // stub while the 0.5 bar sits on the right half like every other
+        // column's upper bar (the old full-width 0.5 bar read double-width).
+        bars[0].style.display = '';
+        bars[0].style.width = '50%';
+        bars[0].style.left = '0';
+        bars[1].style.width = '50%';
+        bars[1].style.left = '50%';
         // v1.7.5 (user diagnosis): the hitbox is the FULL-HEIGHT anchor, like
         // the native bars, not the painted bar height. The pointer's x position
         // picks the quarter (left half = lower, right half = upper), so hovering

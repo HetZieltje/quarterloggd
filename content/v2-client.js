@@ -506,19 +506,16 @@
       // this by eye on the live page: a "10 bar histogram" of 20 nodes).
       // Split the column in half - left quarter on the left half, right
       // quarter on the right half - matching the hover hitbox's half split.
-      // The lowest column has no 0.25 slot: hide the dead left bar and keep
-      // the 0.5 bar at the native full width (V1 v1.11.9/1.11.10).
-      if (n === 1) {
-        bars[0].style.display = 'none';
-        bars[1].style.width = '';
-        bars[1].style.left = '';
-      } else {
-        bars[0].style.display = '';
-        bars[0].style.width = '50%';
-        bars[0].style.left = '0';
-        bars[1].style.width = '50%';
-        bars[1].style.left = '50%';
-      }
+      // Every column - the lowest included - uses this same half-column
+      // geometry, so every bar is the same width. The lowest column's left
+      // slot (0.25) is never a rating, so it stays an empty stub while the 0.5
+      // bar sits on the right half exactly like every other column's upper bar
+      // (the old full-width 0.5 bar read double-width beside the half bars).
+      bars[0].style.display = '';
+      bars[0].style.width = '50%';
+      bars[0].style.left = '0';
+      bars[1].style.width = '50%';
+      bars[1].style.left = '50%';
       // The hitbox is the FULL-HEIGHT anchor, like the native bars: the
       // pointer's x position picks the quarter (left half = lower, right half
       // = upper), so hovering anywhere in the column always matches a bar and

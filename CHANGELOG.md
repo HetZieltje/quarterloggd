@@ -68,6 +68,16 @@
 
 ### Fixed
 
+- (2.5.8) The Personal Ratings quarter histogram's lowest column no longer
+  reads as a double-width bar. The 2.5.7 split kept the 0.5 column's single
+  bar at the native full width while every other column's bars were half the
+  column, so the first bar was twice as wide as the rest on screen - the user
+  caught it by eye on the live page. The lowest column now uses the same
+  half-column geometry as every other column: its dead 0.25 left slot stays a
+  visible empty stub and the 0.5 bar sits half-width on the right half, the
+  same width as every other bar, on the own page and on other users' pages
+  alike; the profile suite asserts the uniform geometry in real pixels.
+
 - (2.5.7) The Personal Ratings quarter histogram now shows twenty bars instead
   of ten. The site's bars are absolutely positioned at the full column width,
   so the two quarter bars of each column stacked on top of each other and every
