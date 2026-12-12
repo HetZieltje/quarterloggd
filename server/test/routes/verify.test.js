@@ -336,10 +336,12 @@ describe('POST /v1/verify', () => {
     const a = await bindDevice({ username: usernameA, deviceId: sharedDevice });
     expect(a.verifyResponse.status).toBe(200);
 
-    // B challenges for their own username but presents A's device id.
+    // B challenges for their own username but presents A's device id with
+    // B's own key: rejected as a key mismatch - presenting a device id one
+    // does not hold the key for is the takeover shape, not a naming conflict.
     const b = await bindDevice({ username: usernameB, deviceId: sharedDevice });
-    expect(b.verifyResponse.status).toBe(409);
-    expect((await b.verifyResponse.json()).error).toBe('device_conflict');
+    expect(b.verifyResponse.status).toBe(403);
+    expect((await b.verifyResponse.json()).error).toBe('device_key_mismatch');
 
     // B's challenge was not consumed.
     const challenge = await testEnv.DB
@@ -383,8 +385,9 @@ describe('POST /v1/verify', () => {
     expect(rejected.status).toBe(401);
     expect((await rejected.json()).error).toBe('revoked_device');
 
-    // ...until it re-binds with a fresh challenge (public profile is the proof).
-    const reborn = await bindDevice({ username, deviceId, keyPair: await generateKeyPair() });
+    // ...until it re-binds with a fresh challenge (public profile is the
+    // proof) using the SAME key: a revoked device id may never re-key.
+    const reborn = await bindDevice({ username, deviceId, keyPair: first.keyPair });
     expect(reborn.verifyResponse.status).toBe(200);
     const device = await testEnv.DB
       .prepare('SELECT revoked_at, pubkey_jwk FROM devices WHERE device_id = ?')
@@ -401,6 +404,28 @@ describe('POST /v1/verify', () => {
       keyPair: reborn.keyPair,
     });
     expect(me.status).toBe(200);
+
+    // A revoked device presented with a DIFFERENT key stays dead.
+    const username2 = nextUsername('rebind2');
+    const deviceId2 = nextDeviceId('rebind2');
+    const first2 = await bindDevice({ username: username2, deviceId: deviceId2 });
+    expect(first2.verifyResponse.status).toBe(200);
+    const second2 = await bindDevice({ username: username2, deviceId: nextDeviceId('rebind2') });
+    const revoke2 = await signedFetch({
+      method: 'DELETE',
+      pathAndQuery: `/v1/devices/${deviceId2}`,
+      body: null,
+      deviceId: second2.deviceId,
+      keyPair: second2.keyPair,
+    });
+    expect(revoke2.status).toBe(200);
+    const rotate = await bindDevice({
+      username: username2,
+      deviceId: deviceId2,
+      keyPair: await generateKeyPair(),
+    });
+    expect(rotate.verifyResponse.status).toBe(403);
+    expect((await rotate.verifyResponse.json()).error).toBe('device_key_mismatch');
   });
 
   it('rename recovery: an unverified user is re-attached on re-verify and keeps pushes and reads', async () => {
@@ -466,6 +491,90 @@ describe('POST /v1/verify', () => {
     expect(read.status).toBe(200);
     const data = await read.json();
     expect(data.ratings.map((r) => r.gameId).sort()).toEqual(['7701', '7702']);
+  });
+
+  it('rename recovery with a foreign key is rejected (device-id takeover)', async () => {
+    // The victim's deviceId is public (read-tier provenance) and their user
+    // is unverified after a rename. An attacker with their own keypair must
+    // not be able to re-attach the victim's user row or re-key the device.
+    const victimName = nextUsername('takeoverVictim');
+    const victim = await bindDevice({ username: victimName, canonical: victimName });
+    expect(victim.verifyResponse.status).toBe(200);
+
+    const pushed = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: { ratings: [{ gameId: '7801', stars: 3.75, updatedAt: Date.now() }] },
+      deviceId: victim.deviceId,
+      keyPair: victim.keyPair,
+    });
+    expect(pushed.status).toBe(200);
+
+    await adminProfile({ username: victimName, canonical: victimName, notFound: true });
+    const stale = await bindDevice({ username: victimName, token: freshToken() });
+    expect(stale.verifyResponse.status).toBe(404);
+
+    // Attacker: own key, own free username, victim's deviceId.
+    const attackerName = nextUsername('takeoverAttacker');
+    const attackerKeyPair = await generateKeyPair();
+    const attack = await bindDevice({
+      username: attackerName,
+      canonical: attackerName,
+      deviceId: victim.deviceId,
+      keyPair: attackerKeyPair,
+    });
+    expect(attack.verifyResponse.status).toBe(403);
+    expect((await attack.verifyResponse.json()).error).toBe('device_key_mismatch');
+
+    // Nothing moved: the user row keeps its ratings and stays unverified; the
+    // device keeps the victim's key.
+    const user = await testEnv.DB
+      .prepare('SELECT username_key FROM users WHERE id = ?')
+      .bind(victim.userId)
+      .first();
+    expect(user.username_key).toBeNull();
+    const device = await testEnv.DB
+      .prepare('SELECT pubkey_jwk FROM devices WHERE device_id = ?')
+      .bind(victim.deviceId)
+      .first();
+    const storedJwk = JSON.parse(device.pubkey_jwk);
+    const victimJwk = await exportPublicJwk(victim.keyPair.publicKey);
+    expect(storedJwk.x).toBe(victimJwk.x);
+    expect(storedJwk.y).toBe(victimJwk.y);
+    const ratings = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM ratings WHERE user_id = ?')
+      .bind(victim.userId)
+      .first();
+    expect(ratings.n).toBe(1);
+  });
+
+  it('rename recovery is rejected for a revoked device', async () => {
+    const oldName = nextUsername('revokedRecoverOld');
+    const bound = await bindDevice({ username: oldName, canonical: oldName });
+    expect(bound.verifyResponse.status).toBe(200);
+
+    // Owner revokes the device from a live device, then the account is
+    // unverified by a rename.
+    const revokedAt = Date.now();
+    await testEnv.DB
+      .prepare('UPDATE devices SET revoked_at = ? WHERE device_id = ?')
+      .bind(revokedAt, bound.deviceId)
+      .run();
+    await adminProfile({ username: oldName, canonical: oldName, notFound: true });
+    const stale = await bindDevice({ username: oldName, token: freshToken() });
+    expect(stale.verifyResponse.status).toBe(404);
+
+    // Same key, same device id: still rejected - revocation is not lifted by
+    // the rename-recovery path.
+    const newName = nextUsername('revokedRecoverNew');
+    const recovered = await bindDevice({
+      username: newName,
+      canonical: newName,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(recovered.verifyResponse.status).toBe(403);
+    expect((await recovered.verifyResponse.json()).error).toBe('device_revoked');
   });
 
   it('rename recovery rejects squatting a name held by another active user', async () => {

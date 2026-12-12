@@ -48,6 +48,28 @@ async function unverifyUsernameKey(db, usernameKey) {
     .run();
 }
 
+/**
+ * True when the stored device key equals the key that signed the challenge.
+ * Compares the EC P-256 public coordinates, not the raw JSON string (client
+ * serialization may differ in key order or whitespace).
+ */
+export function deviceKeyMatches(storedPubkeyJson, challengePubkeyJwk) {
+  let stored;
+  try {
+    stored = JSON.parse(storedPubkeyJson);
+  } catch {
+    return false;
+  }
+  return Boolean(
+    stored &&
+      challengePubkeyJwk &&
+      stored.kty === challengePubkeyJwk.kty &&
+      stored.crv === challengePubkeyJwk.crv &&
+      stored.x === challengePubkeyJwk.x &&
+      stored.y === challengePubkeyJwk.y,
+  );
+}
+
 export async function handleVerify(request, env, now) {
   const db = env.DB;
 
@@ -134,7 +156,7 @@ export async function handleVerify(request, env, now) {
   // (username_key NULL) and the challenge name is free, so it is re-attached
   // after the token check below.
   const existingDevice = await db
-    .prepare('SELECT id, user_id FROM devices WHERE device_id = ?')
+    .prepare('SELECT id, user_id, pubkey_jwk, revoked_at FROM devices WHERE device_id = ?')
     .bind(deviceId)
     .first();
   const existingUser = await db
@@ -143,6 +165,16 @@ export async function handleVerify(request, env, now) {
     .first();
   let deviceUser = null;
   if (existingDevice) {
+    // device_id is not a secret (the read tier exposes it as provenance), so
+    // possession of the id alone must never grant re-attachment or re-keying:
+    // the verify signature only proves the CHALLENGE key. Every legitimate
+    // verify presents the device's own keypair, so require the challenge key
+    // to equal the stored device key. Without this, anyone could take over an
+    // unverified (renamed) user's account by presenting a leaked device id
+    // with their own challenge key.
+    if (!deviceKeyMatches(existingDevice.pubkey_jwk, pubkeyJwk)) {
+      return jsonError('device_key_mismatch', request, env, 403);
+    }
     deviceUser = await db
       .prepare('SELECT id, username, username_key FROM users WHERE id = ?')
       .bind(existingDevice.user_id)
@@ -224,6 +256,11 @@ export async function handleVerify(request, env, now) {
   // another active user took the name first -> 409 (token already consumed).
   let recoveredUserId = null;
   if (!existingUser && existingDevice && deviceUser && deviceUser.username_key == null) {
+    // A revoked device stays revoked: re-attachment requires a live device
+    // (the owner can always bind a fresh one instead).
+    if (existingDevice.revoked_at != null) {
+      return jsonError('device_revoked', request, env, 403);
+    }
     const recovered = await db
       .prepare(
         `UPDATE users SET username_key = ?, username = ?
@@ -250,13 +287,26 @@ export async function handleVerify(request, env, now) {
   } else if (recoveredUserId != null) {
     userId = recoveredUserId;
   } else {
-    const inserted = await db
-      .prepare(
-        'INSERT INTO users (username, username_key, share_enabled, created_at) VALUES (?, ?, 1, ?)',
-      )
-      .bind(canonicalUsername, usernameKey, now)
-      .run();
-    userId = inserted.meta.last_row_id;
+    try {
+      const inserted = await db
+        .prepare(
+          'INSERT INTO users (username, username_key, share_enabled, created_at) VALUES (?, ?, 1, ?)',
+        )
+        .bind(canonicalUsername, usernameKey, now)
+        .run();
+      userId = inserted.meta.last_row_id;
+    } catch (err) {
+      // Two concurrent verifies for the same free username: the loser hits
+      // the UNIQUE constraint after its token was consumed. Re-read instead
+      // of 500ing - the winner's user row is the correct target.
+      if (!/UNIQUE/i.test(String(err && err.message))) throw err;
+      const winner = await db
+        .prepare('SELECT id FROM users WHERE username_key = ?')
+        .bind(usernameKey)
+        .first();
+      if (!winner) return jsonError('verify_failed', request, env, 500);
+      userId = winner.id;
+    }
   }
 
   // Upsert device. Re-binding the same device for the same user refreshes

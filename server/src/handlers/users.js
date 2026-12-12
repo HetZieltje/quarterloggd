@@ -108,7 +108,6 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
         gameId: r.game_id,
         stars: r.stars,
         updatedAt: r.updated_at,
-        deviceId: r.device_id,
       })),
       cursor: more ? page[page.length - 1].game_id : null,
       more,

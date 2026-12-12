@@ -58,6 +58,9 @@ describe('read tier semantics', () => {
     expect(data.ratings[0].gameId).toBe('4242');
     expect(data.ratings[0].stars).toBe(4.25);
     expect(data.more).toBe(false);
+    // Provenance stays owner-only: the anonymous tier must not hand out
+    // device ids (they are the handle for the rename-recovery takeover).
+    expect(data.ratings[0]).not.toHaveProperty('deviceId');
   });
 
   it('unregistered, unverified and share-off all return the same 404-shaped emptiness', async () => {
