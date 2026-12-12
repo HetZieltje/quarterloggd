@@ -224,6 +224,7 @@
     renderProfileRows();
     renderFeed();
     renderFriendPlays();
+    renderGraph(); // v2.5.6: the histogram pass shares every render path
   }
 
   function renderProfileRows() {
@@ -383,6 +384,249 @@
     return painted;
   }
 
+  /* ---------------- foreign profile: Personal Ratings histogram (v2.5.6) -- */
+  // The site's own "Personal Ratings" bars are half-star columns computed from
+  // floored server counts. On a FOREIGN profile the same quarter treatment V1
+  // applies on the own page (content/quarter-stars.js refinePersonalRatings)
+  // runs here, driven by the FETCHED exact-quarter map instead of local
+  // storage: each existing column keeps its native .bar-h (left quarter) and
+  // gains a second native .bar-h (right quarter); the counts seed from the
+  // columns' data-tippy-content and move to their nearest quarter for every
+  // fetched value; the axis legend starts at the real minimum (0.5-star). The
+  // ONLY DOM addition is the second bar - every other write touches an
+  // existing element, attribute or text node.
+  // Quarters painted by the latest renderGraph pass (the load() console line
+  // reports this count; observer re-passes keep it current).
+  let graphQuarters = 0;
+
+  // The page user's own rating-view columns inside the histogram widget - the
+  // V1 personalColumns rule keyed on the PAGE user instead of the signed-in
+  // one (a foreign profile's widget links to THAT user's rating views). The
+  // global "Game Ratings" aggregate has no such links and is never touched.
+  function graphColumnOwns(col) {
+    const user = profileUsername();
+    if (!user) return false;
+    const a = col.querySelector('a[href]');
+    const href = (a && a.getAttribute('href')) || '';
+    // Usernames can be percent-encoded in hrefs - compare decoded (V1 rule).
+    let path = href;
+    try { path = decodeURIComponent(href); } catch (_) {}
+    return path.startsWith('/u/' + user + '/games/') && /rating:\d+/.test(path);
+  }
+
+  function graphColumns() {
+    return [...document.querySelectorAll('.top-tooltip')].filter(graphColumnOwns);
+  }
+
+  // The axis legend row beside the widget host (the site renders the minimum
+  // label "1-star"; the treatment rewrites it to the real minimum 0.5-star).
+  // Same sibling search V1 uses: the host's next or previous element sibling
+  // carrying a .subtitle-text.
+  function graphAxisRow() {
+    const host = document.getElementById('ratings-bars-height');
+    if (!host) return null;
+    for (const sib of [host.nextElementSibling, host.previousElementSibling]) {
+      if (sib && sib.querySelector && sib.querySelector('.subtitle-text')) return sib;
+    }
+    return null;
+  }
+
+  function renderGraph() {
+    graphQuarters = 0;
+    if (!fetched || !fetched.size) return 0;
+    // The map belongs to a previous document (Turbo swapped the body before
+    // turbo:load cleared it): never paint it into the current one.
+    if (fetchedFor !== profileUsername()) return 0;
+    if (ownSurface()) return 0; // V1 storage path owns the own profile
+    const cols = graphColumns();
+    if (!cols.length) return 0;
+    // Quarter counts (index 1..20 = 0.25-star..5-star). The site's half-star
+    // counts are exact even quarter positions; the fetched exact values move
+    // one count to their nearest quarter (the V2 source - V1 reads local
+    // storage for the same moves).
+    const qc = new Array(21).fill(0);
+    cols.forEach(col => {
+      const a = col.querySelector('a[href]');
+      const m = /rating:(\d+)/.exec((a && a.getAttribute('href')) || '');
+      const n = m ? parseInt(m[1], 10) : 0;
+      const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
+      const c = cm ? parseInt(cm[1], 10) : 0;
+      if (n >= 1 && n <= 10) qc[2 * n] += c;
+    });
+    fetched.forEach(stars => {
+      const sq = 2 * Math.floor(stars * 2); // where the server counted it
+      const tq = Math.round(stars * 4); // nearest quarter
+      if (sq >= 1 && sq <= 20 && tq >= 1 && tq <= 20 && tq !== sq && qc[sq] > 0) {
+        qc[sq]--; qc[tq]++;
+      }
+    });
+    // Scale by the largest DISPLAYED quarter count, i.e. after the moves
+    // above (the V1 v1.13.37 rule: the peak quarter bar fills the widget
+    // exactly like the native single-bar histogram; no bar can overflow).
+    const max = Math.max(1, ...qc.slice(1));
+    let painted = 0;
+    cols.forEach(col => {
+      const a = col.querySelector('a[href]');
+      const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+      const n = m ? parseInt(m[1], 10) : 0;
+      if (n < 1 || n > 10) return;
+      a.__qsQc = qc; // current snapshot for the hover handler
+      a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
+      let bars = [...a.querySelectorAll('.bar-h')];
+      // Undo contract (same rule as data-qs-server-rating on rows): preserve
+      // the native first-bar shape before the first treatment write. Node
+      // properties - the nodes live and die with the document and Turbo
+      // restores neither properties nor listeners.
+      if (!a.__qsGraphSeed && bars[0]) {
+        a.__qsGraphSeed = {
+          height: bars[0].style.height || '',
+          empty: bars[0].classList.contains('empty'),
+        };
+      }
+      if (bars.length < 2) {
+        // second bar in the SAME native style (same class, same look)
+        const b2 = document.createElement('div');
+        b2.className = 'bar-h empty';
+        a.appendChild(b2);
+        bars = [...a.querySelectorAll('.bar-h')];
+      }
+      [2 * n - 1, 2 * n].forEach((qi, idx) => {
+        const bar = bars[idx];
+        if (!bar) return;
+        const c = qc[qi] || 0;
+        if (c > 0) painted++;
+        bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
+        bar.classList.toggle('empty', c === 0);
+      });
+      // The lowest column has no 0.25 slot any more - hide the dead left bar
+      // and keep the 0.5 bar at the normal bar width (V1 v1.11.9/1.11.10).
+      if (n === 1) {
+        bars[0].style.display = 'none';
+        bars[1].style.width = '';
+      } else {
+        bars[0].style.display = '';
+        bars[1].style.width = '';
+      }
+      // The hitbox is the FULL-HEIGHT anchor, like the native bars: the
+      // pointer's x position picks the quarter (left half = lower, right half
+      // = upper), so hovering anywhere in the column always matches a bar and
+      // stale text cannot stick (V1 v1.7.5 rule).
+      if (!a.__qsTipWired) {
+        // A node PROPERTY, not a data attribute: Turbo's page cache restores
+        // attributes but not listeners, so an attribute guard would leave
+        // restored anchors permanently unwired (V1 v1.9.3 rule).
+        a.__qsTipWired = true;
+        a.addEventListener('mousemove', ev => {
+          const rect = a.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
+          // 0.25 is no longer a rating - the lowest slot reads 0.5 (V1 rule).
+          const qi = Math.max(2, qiRaw);
+          // Read the CURRENT snapshot from the anchor - the closure's qc is
+          // stale after a re-render pass (V1 v1.8.2 rule).
+          const qcNow = a.__qsQc || qc;
+          // Resolve the popper robustly: the reference's own aria-describedby
+          // link first (per tippy's wiring), then any actually-visible tippy
+          // box (computed style, not an inline regex) - the V1 findContent.
+          const findContent = () => {
+            for (const ref of [a, col]) {
+              const pid = ref.getAttribute('aria-describedby');
+              const popper = pid && document.getElementById(pid);
+              const c = popper && popper.querySelector('.tippy-content');
+              if (c) return c;
+            }
+            const box = [...document.querySelectorAll('.tippy-box')].find(b => {
+              const cs = getComputedStyle(b);
+              const root = b.parentElement;
+              const rcs = root ? getComputedStyle(root) : null;
+              return cs.visibility !== 'hidden' && cs.display !== 'none' &&
+                (!rcs || (rcs.visibility !== 'hidden' && rcs.display !== 'none'));
+            });
+            return box ? box.querySelector('.tippy-content') : null;
+          };
+          const content = findContent();
+          if (!content) return;
+          const cnt = qcNow[qi] || 0;
+          const total = qcNow.reduce((x, y) => x + y, 0) || 1;
+          const stars = qi / 4;
+          const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
+          content.textContent = cnt + ' | ' + shown + ' \u2605 Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
+        });
+        // A click on a quarter bar is the quarter-capable filter request: the
+        // anchor still navigates to the native rating view; the intended exact
+        // value is recorded synchronously in the URL (the clicked quarter's
+        // own server bin + ?qs=), so the view survives reload/share (the V1
+        // v1.13.0 rule).
+        a.addEventListener('click', ev => {
+          // Keyboard activation (detail 0, clientX 0) has no pointer position
+          // - never guess a quarter from it. Only a plain primary click
+          // navigates this tab; modified clicks must not poison it.
+          if (ev.detail === 0) return;
+          if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+          const rect = a.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
+          const v = Math.max(2, qiClick) / 4;
+          // The left quarter of column n has bin n-1, but the anchor targets
+          // rating:n. Point the (existing) link at the clicked quarter's own
+          // server bin so the intent can actually match on arrival.
+          const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
+          const href = a.getAttribute('href') || '';
+          if (/rating:\d+/.test(href)) {
+            const u = new URL(href.replace(/rating:\d+/, 'rating:' + bin), location.origin);
+            u.searchParams.set('qs', String(v));
+            const rewritten = u.pathname + u.search + u.hash; // keep the fragment
+            a.setAttribute('href', rewritten);
+            // The navigation owns the new URL; restore the native one when no
+            // navigation happened (the click was intercepted or cancelled).
+            setTimeout(() => {
+              if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
+            }, 0);
+          }
+        });
+      }
+    });
+    // The axis legend must start at the real minimum (0.5-star), not 1-star
+    // (V1 v1.11.9 rule); the undo puts the site's minimum back.
+    const axisRow = graphAxisRow();
+    if (axisRow) {
+      [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
+        if (/^\s*1\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '0.5\u2605';
+      });
+    }
+    graphQuarters = painted;
+    return painted;
+  }
+
+  // Undo the histogram treatment to the native shape (the toggle-off path):
+  // the second bar removed, the first bar's preserved height/empty class
+  // restored, the column-1 display restored, the quarters mark and the node
+  // guards dropped, and the axis legend back to the site's 1-star minimum.
+  function undoGraph() {
+    document.querySelectorAll('[data-qs-quarters="1"]').forEach(a => {
+      const seed = a.__qsGraphSeed;
+      const bars = [...a.querySelectorAll('.bar-h')];
+      bars.slice(1).forEach(b => b.remove());
+      const bar = bars[0];
+      if (bar) {
+        bar.style.height = seed && seed.height ? seed.height : '1%';
+        bar.classList.toggle('empty', seed ? seed.empty : true);
+        bar.style.display = '';
+        bar.style.width = '';
+      }
+      a.removeAttribute('data-qs-quarters');
+      delete a.__qsQc;
+      delete a.__qsTipWired;
+      delete a.__qsGraphSeed;
+    });
+    const axisRow = graphAxisRow();
+    if (axisRow) {
+      [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
+        if (/^\s*0\.5\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '1\u2605';
+      });
+    }
+  }
+
   async function load() {
     // Invalidate older in-flight loads FIRST: a turbo:load onto a non-profile
     // page returns below, but a stale in-flight response from the previous
@@ -420,6 +664,14 @@
     publishProfileRatings(username, map);
     if (map.size) console.log(LOG, 'v2-client: rendered', map.size, 'fetched rating(s) for /u/' + username + '/');
     else console.info(LOG, 'v2-client: no shared ratings for /u/' + username + '/');
+    // v2.5.6: the histogram pass ran inside renderRows(); report its outcome -
+    // the quarter bars painted for this profile, or the widget staying native
+    // because nothing is shared (the existing lines above stay untouched).
+    if (map.size) {
+      if (graphQuarters) console.log(LOG, 'v2-client: personal ratings rendered', graphQuarters, 'quarter bar(s) for /u/' + username + '/');
+    } else if (graphColumns().length) {
+      console.info(LOG, 'v2-client: personal ratings: nothing shared for /u/' + username + '/');
+    }
   }
 
   // v2.5.4/2.5.5: the shared multi-rater loader - one SW read per DISTINCT
@@ -530,6 +782,10 @@
       delete p.dataset.qsLocalWritten;
       p.removeAttribute('data-qs-server-text');
     });
+    // v2.5.6: the histogram treatment undoes to the native shape as well (the
+    // second bar removed, the preserved first-bar shape restored, the axis
+    // legend back to the site's 1-star minimum).
+    undoGraph();
   }
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[SETTINGS_KEY]) return;
@@ -598,6 +854,12 @@
         // the entry itself (or any node inside the strip) is the relevant
         // addition; the render's text-content check keeps it idempotent.
         if (node.closest('#friend_plays')) { relevant = true; break; }
+        // v2.5.6: the Personal Ratings histogram - a re-rendered column (or
+        // the whole widget host) carrying the page user's rating view is the
+        // relevant addition; the graph pass re-treats the fresh native shape
+        // idempotently.
+        if (node.id === 'ratings-bars-height') { relevant = true; break; }
+        if (node.classList && node.classList.contains('top-tooltip') && graphColumnOwns(node)) { relevant = true; break; }
       }
       if (relevant) break;
     }

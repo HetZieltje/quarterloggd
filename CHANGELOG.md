@@ -2,6 +2,20 @@
 
 ### Added
 
+- (2.5.6) Another user's profile now shows the quarter-precision Personal
+  Ratings histogram the extension already renders on your own page. The site's
+  ten half-star columns seed their quarter counts from their own tooltips and
+  every shared exact rating of that user moves one count to its nearest
+  quarter position; each column keeps its native bar and gains one more native
+  bar at the quarter position (the sanctioned second-bar exception), zero bars
+  keep the native empty look, the axis legend starts at the real 0.5-star
+  minimum, hovering rewrites the native tooltip per quarter, and clicking a
+  quarter rewrites the column link to that quarter's bin with the exact value
+  carried in ?qs=. Unshared games stay in the site's even slots - the only
+  honest difference from the own page. Show-others off restores the native
+  shape exactly; the widget re-treats itself after site re-renders and Turbo
+  navigations like every other surface.
+
 - (2.5.5) Game pages now show exact quarter ratings in the "friend plays"
   strip at the bottom of the page. Each entry there is one rater's rating of
   the page's game, rendered by the site as half-floored TEXT beside a star
