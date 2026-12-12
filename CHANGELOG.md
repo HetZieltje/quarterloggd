@@ -31,6 +31,20 @@
 
 ### Fixed
 
+- (2.5.2) Another user's quarter stars now show on the "when added" view of
+  their collection too. That view - the collection default, and the one sort
+  whose screen kept showing the site's floored values - renders rated cards
+  WITHOUT the static star row the other sorts carry: the rating display is the
+  card's data-rating attribute alone, which the site turns into the hover
+  tooltip's star fill. The extension now patches that attribute to the exact
+  quarter value on the site's own 0-10 scale (preserving the server-rendered
+  value first, same contract the own-profile card patch has used since v1.9),
+  so the site's own tooltip code paints the quarter precision - zero added UI,
+  zero geometry of our own, and the tooltip fill is pixel-exact like every
+  other surface. A site re-render that overwrites the attribute back to the
+  floor is re-patched immediately, and the show-others toggle restores the
+  server value exactly.
+
 - (2.5.1) Another user's collection sort now leaves the site's own order
   untouched when the page has no exact values to work with. The 2.5.0 fallback
   re-ranked every column by server values even when the synced map carried no

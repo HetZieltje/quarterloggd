@@ -153,24 +153,55 @@
     if (val != null) row.setAttribute('data-qs-server-rating', String(val));
   }
 
-  // Paint every static row whose game resolves into the fetched map. Rows
-  // inside tippy poppers / the hidden template resolve to null and stay
-  // untouched; the geometry helper is idempotent, so re-painting is free.
+  // v2.5.2: the when-added view (the collection default, /u/<u>/games/ and
+  // /by/added/) renders rated cards WITHOUT a .star-ratings-static row - the
+  // rating display is the card's data-rating attribute, which the site's tippy
+  // onShow turns into the tooltip clip width (content.replace("width:0%",
+  // "width:"+(10*e)+"%"), e = data-rating). Patch the attribute to the exact
+  // quarter value on the site's 0-10 scale and the site's OWN code paints the
+  // quarter precision - zero new UI, zero geometry of our own. Same contract
+  // V1's upgradeProfileCards uses on own profiles: preserve the server value
+  // before patching, mark what we wrote so the tooltip geometry fix and the
+  // undo path can recognise our attribute.
+  function patchCards() {
+    document.querySelectorAll('.col-cus-user-games [game_id][data-rating]').forEach(card => {
+      const gid = card.getAttribute('game_id');
+      const stars = fetched.get(gid);
+      if (stars == null) return; // not in the shared map: server truth stands
+      const exact = String(stars * 2); // our value on the site's 0-10 scale
+      const cur = card.getAttribute('data-rating') || '0';
+      // v1.9.4/1.9.5 contract: a value we did not write ourselves is the
+      // server's - keep it accurate before patching.
+      if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
+      if (cur !== exact) {
+        card.setAttribute('data-rating', exact);
+        card.dataset.qsLocalWritten = exact;
+      }
+    });
+  }
+
+  // Paint every static row whose game resolves into the fetched map, and patch
+  // every card whose game does. Rows inside tippy poppers / the hidden template
+  // resolve to null and stay untouched; the geometry helper is idempotent, so
+  // re-painting is free.
   function renderRows() {
-    if (!fetched || !fetched.size || !geom) return;
+    if (!fetched || !fetched.size) return;
     // The map belongs to a previous document (Turbo swapped the body before
     // turbo:load cleared it): never paint it into the current one.
     if (fetchedFor !== profileUsername()) return;
     if (ownSurface()) return; // V1 storage path owns the own profile
-    document.querySelectorAll('.star-ratings-static').forEach(row => {
-      const gameId = geom.rowGameId(row);
-      if (gameId == null) return;
-      const stars = fetched.get(gameId);
-      if (stars != null) {
-        preserveServerRating(row);
-        geom.fixStaticRow(row, stars);
-      }
-    });
+    if (geom) {
+      document.querySelectorAll('.star-ratings-static').forEach(row => {
+        const gameId = geom.rowGameId(row);
+        if (gameId == null) return;
+        const stars = fetched.get(gameId);
+        if (stars != null) {
+          preserveServerRating(row);
+          geom.fixStaticRow(row, stars);
+        }
+      });
+    }
+    patchCards();
   }
 
   async function load() {
@@ -224,12 +255,19 @@
   function undoPaint() {
     // Every row the client painted carries the preserved server value
     // (data-qs-server-rating, 0-10 scale); restoring the clip width to its
-    // server percentage returns the page to the V1 look exactly.
+    // server percentage returns the page to the V1 look exactly. Patched
+    // cards restore their data-rating the same way (and drop the local-write
+    // mark, so the next patch pass re-preserves rather than re-reading ours).
     document.querySelectorAll('.star-ratings-static[data-qs-server-rating]').forEach(row => {
       const val = parseFloat(row.getAttribute('data-qs-server-rating'));
       const top = row.querySelector('.stars-top');
       if (!top || !Number.isFinite(val)) return;
       top.style.width = (val * 10) + '%';
+    });
+    document.querySelectorAll('.col-cus-user-games [game_id][data-qs-server-rating]').forEach(card => {
+      const val = card.getAttribute('data-qs-server-rating');
+      if (card.getAttribute('data-rating') !== val) card.setAttribute('data-rating', val);
+      delete card.dataset.qsLocalWritten;
     });
   }
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -274,6 +312,10 @@
         if (node.querySelector('.star-ratings-static')) { relevant = true; break; }
         const top = node.querySelector('.stars-top');
         if (top && top.closest('.star-ratings-static')) { relevant = true; break; }
+        // v2.5.2: the when-added view has no rows at all - a re-rendered card
+        // (carrying the site's floored data-rating) is the relevant addition.
+        if (node.matches('[game_id][data-rating]')) { relevant = true; break; }
+        if (node.querySelector('[game_id][data-rating]')) { relevant = true; break; }
       }
       if (relevant) break;
     }
@@ -300,6 +342,22 @@
     }
   });
   styleMo.observe(document.documentElement, { attributes: true, attributeFilter: ['style'], subtree: true });
+  // v2.5.2: the site also re-renders cards from its own data and overwrites
+  // data-rating back to the floored value (the same wipe shape upgradeProfileCards
+  // documents for own profiles). Watch the attribute itself: our patch writes
+  // the exact value, the observer re-fires on our own write, and patchCards
+  // sees cur === exact and writes nothing - the loop terminates by itself.
+  const cardMo = new MutationObserver(records => {
+    if (!fetched || !fetched.size || ownSurface()) return;
+    for (const rec of records) {
+      const t = rec.target;
+      if (t.nodeType === 1 && t.hasAttribute('game_id') && t.hasAttribute('data-rating')) {
+        renderRows();
+        return;
+      }
+    }
+  });
+  cardMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-rating'], subtree: true });
   // Pixel clip widths go stale on resize / font swap — re-measure (same rule
   // as V1's scan-on-resize).
   window.addEventListener('resize', () => renderRows());

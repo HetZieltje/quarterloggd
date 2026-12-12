@@ -1785,21 +1785,28 @@
   // pixel-exact once per show and again whenever the site rewrites the style
   // (setContent can land after our first pass). Reference lookup: tippy sets
   // aria-describedby on the reference pointing at the popper id; we invert that.
-  function tipStarsOf(box) {
+  function tipRefOf(box) {
     const id = box.id;
     if (!id) return null;
-    const ref = [...document.querySelectorAll('[aria-describedby]')]
-      .find(el => el.getAttribute('aria-describedby') === String(id));
+    return [...document.querySelectorAll('[aria-describedby]')]
+      .find(el => el.getAttribute('aria-describedby') === String(id)) || null;
+  }
+  function tipStarsOf(ref) {
     if (!ref) return null;
     const rating = parseFloat(ref.getAttribute('data-rating'));
     return Number.isFinite(rating) && rating > 0 ? rating / 2 : null;
   }
   function fixTipPopper(box) {
-    // Race#18 / Surface#5: tooltips are rating displays like any other — never
-    // repaint them outside own-profile surfaces (defense-in-depth; the gate is
-    // cheap and poppers can in principle appear anywhere).
-    if (!isOwnProfileSurface()) return false;
-    const stars = tipStarsOf(box);
+    // Race#18 / Surface#5: tooltips are rating displays like any other - never
+    // repaint them outside surfaces we own (defense-in-depth; the gate is cheap
+    // and poppers can in principle appear anywhere). v2.5.2: a foreign surface
+    // is owned when the V2 client patched the reference card itself - its
+    // qsLocalWritten mark is the ownership proof, and the exact data-rating it
+    // wrote is what tipStarsOf reads back.
+    const ref = tipRefOf(box);
+    if (!ref) return false;
+    if (!isOwnProfileSurface() && ref.dataset.qsLocalWritten == null) return false;
+    const stars = tipStarsOf(ref);
     if (stars == null) return false; // unrated card: keep stock rendering
     return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
   }
