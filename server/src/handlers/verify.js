@@ -225,6 +225,13 @@ export async function handleVerify(request, env, now) {
     return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
   }
 
+  if (fetchResult.anubis) {
+    // Anubis proof-of-work page instead of the profile: the clearance cookie
+    // is missing or expired. Retryable once a fresh cookie is uploaded; the
+    // challenge stays unconsumed.
+    return jsonError('anubis_blocked', request, env, 503, {}, { 'retry-after': '300' });
+  }
+
   if (fetchResult.notFound) {
     // A bare 404 is not a positive rename signal: anti-bot and transient
     // misses also 404, and nulling username_key here would strand the account

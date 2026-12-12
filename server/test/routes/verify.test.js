@@ -347,6 +347,31 @@ describe('POST /v1/verify', () => {
     expect(challenge.used_at).toBeNull();
   });
 
+  it('503 anubis_blocked when Backloggd serves the Anubis challenge page', async () => {
+    const username = nextUsername('anubis');
+    const token = freshToken();
+    await adminProfile({ username, canonical: username, anubis: true, tokens: [{ token }] });
+
+    const bound = await bindDevice({ username, token });
+    expect(bound.verifyResponse.status).toBe(503);
+    const data = await bound.verifyResponse.json();
+    expect(data.error).toBe('anubis_blocked');
+    expect(bound.verifyResponse.headers.get('retry-after')).toBeTruthy();
+
+    // Challenge not consumed: the user can retry later.
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(token)
+      .first();
+    expect(challenge.used_at).toBeNull();
+
+    // The fetch budget is not burned on the ladder: the fetcher stops at the
+    // first Anubis page (the admin log shows exactly one fetch).
+    const requests = await adminRequests();
+    const hits = requests.filter((r) => r.path.startsWith(`/u/${username}`)).length;
+    expect(hits).toBe(1);
+  });
+
   it('a transient 404 during verify does not unverify; a later verify still succeeds', async () => {
     const username = nextUsername('flaky404');
     const bound = await bindDevice({ username, canonical: username });

@@ -51,6 +51,19 @@ export function userAgent(env) {
   return (env && env.QS_FETCH_UA) || DEFAULT_USER_AGENT;
 }
 
+// Backloggd fronts all /u/* pages with Anubis proof-of-work (a bare fetch
+// gets the challenge page, not the profile). A clearance cookie obtained by
+// a real browser (the extension solves the PoW and uploads it) short-
+// circuits the challenge. Set via `wrangler secret put ANUBIS_COOKIE`; the
+// value is the cookie header, e.g.
+// "techaro.lol-anubis-auth-<hash>=<jwt>".
+export function anubisCookie(env) {
+  return (env && env.ANUBIS_COOKIE) || '';
+}
+
+// Anubis answers with HTTP 200 and this script; a real profile never has it.
+const ANUBIS_PAGE_RE = /<script id="anubis_challenge"|id="anubis-main"/;
+
 export function surfaceTemplates(env) {
   const raw = env && env.QS_SURFACE_TEMPLATES;
   if (typeof raw === 'string' && raw.trim().length > 0) {
@@ -156,6 +169,7 @@ export function extractOwnedText(html, username) {
  *   found: boolean,
  *   notFound?: boolean,        // profile resolves to nothing (rename/unverified)
  *   networkError?: boolean,    // every attempt failed at the network level
+ *   anubis?: boolean,          // Anubis challenge page (clearance missing/expired)
  *   canonicalUsername?: string,// canonical display case when found
  *   lastStatus?: number|string // last non-200 status seen
  * }>}
@@ -169,6 +183,14 @@ export async function fetchProfileForToken(opts) {
   const retryBase = envNumber(env, 'QS_FETCH_RETRY_BASE_MS', DEFAULT_RETRY_BASE_MS);
   const timeoutMs = envNumber(env, 'QS_FETCH_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
   const ua = userAgent(env);
+  const clearanceCookie = anubisCookie(env);
+  const headers = {
+    'user-agent': ua,
+    accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'accept-language': 'en-US,en;q=0.9',
+  };
+  if (clearanceCookie) headers.cookie = clearanceCookie;
 
   let lastStatus = null;
   let networkAttempts = 0;
@@ -193,12 +215,7 @@ export async function fetchProfileForToken(opts) {
       try {
         res = await fetchImpl(url, {
           method: 'GET',
-          headers: {
-            'user-agent': ua,
-            accept:
-              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'accept-language': 'en-US,en;q=0.9',
-          },
+          headers,
           redirect: 'follow',
           cache: 'no-store', // never persisted, never cached
           signal: AbortSignal.timeout(timeoutMs),
@@ -209,6 +226,13 @@ export async function fetchProfileForToken(opts) {
         networkAttempts++;
         lastStatus = 'network';
         continue;
+      }
+
+      if (res.status === 200 && html && ANUBIS_PAGE_RE.test(html)) {
+        // Anubis challenge page: the clearance cookie is missing or expired.
+        // Every surface is equally challenged, so stop the ladder here and
+        // report the retryable state instead of burning the fetch budget.
+        return { found: false, anubis: true, lastStatus: 'anubis' };
       }
 
       if (res.status === 200) {

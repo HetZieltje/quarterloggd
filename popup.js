@@ -329,6 +329,10 @@
       return 'The server still holds an older pending token for your username; it expires within 15 minutes.';
     }
     if (code === 'challenge_expired') return 'The pending token has expired - start the challenge again.';
+    if (code === 'anubis_blocked') {
+      return 'Backloggd is bot-blocking the sync server from reading profiles right now. Try again in a few minutes'
+        + (state.pendingToken ? ' - your pending token below stays valid until it expires.' : '.');
+    }
     return null;
   }
 

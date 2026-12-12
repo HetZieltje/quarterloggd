@@ -2,6 +2,16 @@
 
 ### Fixed
 
+- (2.2.2) Cloud verification now survives Backloggd's Anubis proof-of-work
+  wall. Backloggd fronts all profile pages with it, so the server's profile
+  fetch always received the challenge page (HTTP 200, no bio) and verify
+  failed as `token_not_found` - misleading, since the token was in the bio
+  all along. The fetcher now sends the worker's Anubis clearance cookie
+  (`ANUBIS_COOKIE` secret, obtained by a browser solving the PoW) and, when a
+  challenge page slips through (clearance missing or expired), verify returns
+  a retryable `anubis_blocked` (503) instead of `token_not_found`, and the
+  popup explains it. Note: the clearance lasts about 7 days; automatic
+  renewal from the extension is a follow-up.
 - (2.2.1) A reopened popup no longer shows Local selected above the connect
   wizard: while the wizard is the active surface (a resumed pending
   challenge), the Cloud side of the switch is highlighted, since the wizard

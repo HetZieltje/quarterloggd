@@ -71,6 +71,7 @@ export function createFakeBackloggdServer() {
       canonical: fixture.canonical || fixture.username,
       notFound: Boolean(fixture.notFound),
       networkError: Boolean(fixture.networkError),
+      anubis: Boolean(fixture.anubis),
       antiBot: {
         profile: Boolean(fixture.antiBot && fixture.antiBot.profile),
         status: Boolean(fixture.antiBot && fixture.antiBot.status),
@@ -156,6 +157,18 @@ export function createFakeBackloggdServer() {
       });
       res.write('<html>partial');
       res.end();
+      return;
+    }
+    if (profile.anubis) {
+      // Anubis proof-of-work challenge page: HTTP 200 with the challenge
+      // script, like the real site serves to non-browser clients.
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><title>Making sure you&#39;re not a bot!</title></head>'
+        + '<body><div id="anubis-main">'
+        + '<script id="anubis_challenge" type="application/json">{"challenge":{}}</script>'
+        + '</div></body></html>',
+      );
       return;
     }
     if (profile.antiBot[target.surface]) {
