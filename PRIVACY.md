@@ -27,7 +27,9 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
   `chrome.storage.local`, flagged in the options UI.
 - `POST /v1/challenge {username, pubkeyJwk}` returns a token `BQDQS-XXXXXXXX`: Crockford
   base32, 40 bits, 15-minute TTL, single use, bound to `(username_key, pubkeyJwk)`.
-- You paste the token on your public profile. `POST /v1/verify {token, deviceId,
+- You paste the token on your public profile (the popup can do it automatically through
+  your logged-in Backloggd tab; the manual fallback asks you to paste it).
+  `POST /v1/verify {token, deviceId,
   signature}` carries a signature over `QS-VERIFY`, token, device id and server origin,
   made with the challenge's key. The server fetches the pinned username's public profile
   (main page, then status, then reviews), searches for the token, consumes the challenge

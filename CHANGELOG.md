@@ -2,6 +2,12 @@
 
 ### Added
 
+- Automatic Cloud connect (2.1.0): clicking Cloud with a Backloggd tab open detects the signed-in
+  username, starts the challenge, writes the one-time token into the profile bio through the site's
+  own settings form, verifies, and restores the original bio - no manual paste. A manual wizard
+  remains as the fallback (and takes over automatically when the automatic write fails); the token
+  never leaves the extension and the original bio text is kept only in the page's content script
+  memory.
 - Cloud sync (opt-in): exact ratings back up through the companion API at
   `https://qs-sync.qs-sync.workers.dev`; the toolbar popup has a Local/Cloud switch (Local is
   the default and performs no server writes). Edits queue per game, drain 2 s after an edit,

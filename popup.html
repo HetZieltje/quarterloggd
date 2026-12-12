@@ -27,11 +27,17 @@
 
     <section id="pp-wizard" class="pp-wizard hidden">
       <div id="pp-step-user">
-        <p class="pp-hint">Connect your Backloggd account to sync. No password is ever asked: you prove ownership by pasting a one-time token on your public profile.</p>
+        <p class="pp-hint">Connect your Backloggd account to sync. No password is ever asked: you prove ownership by placing a one-time token on your public profile.</p>
         <div class="pp-row">
           <input id="pp-username" type="text" placeholder="Backloggd username" maxlength="32" spellcheck="false" autocomplete="off">
           <button id="pp-start" type="button">Start</button>
         </div>
+        <button id="pp-open-site" type="button" class="pp-link hidden">Open Backloggd to detect my account</button>
+      </div>
+      <div id="pp-step-connect" class="hidden">
+        <p class="pp-hint"><span class="pp-spinner" aria-hidden="true"></span><span id="pp-connect-title">Connecting...</span></p>
+        <p id="pp-connect-status" class="pp-hint"></p>
+        <button id="pp-connect-manual" type="button" class="pp-link">Connect manually instead</button>
       </div>
       <div id="pp-step-token" class="hidden">
         <p class="pp-hint">1. Paste this token anywhere public on <a id="pp-profile-link" href="#" target="_blank" rel="noreferrer">your profile</a> (bio, a status, or a public review):</p>

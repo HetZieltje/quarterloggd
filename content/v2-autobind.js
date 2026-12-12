@@ -1,0 +1,266 @@
+// V2 automatic Cloud connect: proves profile ownership from the page itself.
+//
+// Runs on backloggd.com in the isolated world (manifest content_scripts). The
+// popup asks it to write the one-time challenge token into the signed-in
+// user's bio, and later to put the original bio back:
+//   bgd_qs_autobind_write   {token, username?} -> {ok:true} | {ok:false, reason}
+//   bgd_qs_autobind_restore {token, username?} -> {ok:true} | {ok:false, reason}
+//
+// The bio text never leaves this script: the original is kept in module memory
+// and is only ever posted back to Backloggd. Failures are reported as a
+// reason string (no_form, no_token_field, post_failed, not_visible,
+// bio_too_long, already_written, busy, bad_token), never as an exception.
+'use strict';
+
+(function () {
+  var TOKEN_RE = /^BQDQS-[0-9A-HJKMNP-TV-Z]{8}$/;
+  var USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+  var BIO_MAX = 1024; // the site's textarea maxlength
+
+  // Original bio + marker from the last successful write. Kept here (never
+  // sent to the popup) so a restore can put the exact text back, and so a
+  // second write cannot stack markers without a restore in between.
+  var savedBio = null;
+  var savedToken = null;
+  var busy = false;
+
+  function fetchText(path) {
+    return fetch(path, {
+      credentials: 'include',
+      cache: 'no-store',
+      headers: { 'Accept': 'text/html' },
+    }).then(function (res) {
+      if (!res.ok) throw new Error('http_' + res.status);
+      return res.text();
+    });
+  }
+
+  // Detached, inert document: scripts in the fetched HTML never run. The
+  // createHTMLDocument path is the deterministic one; DOMParser covers
+  // browsers that refuse document.write on an inert document.
+  function parseDocument(html) {
+    var doc = document.implementation.createHTMLDocument('bgd-settings');
+    try {
+      doc.open();
+      doc.write(html);
+      doc.close();
+      if (doc.querySelector('form')) return doc;
+    } catch (_) { /* fall through */ }
+    try {
+      var parsed = new DOMParser().parseFromString(html, 'text/html');
+      if (parsed) return parsed;
+    } catch (_) { /* fall through */ }
+    doc.documentElement.innerHTML = html;
+    return doc;
+  }
+
+  // The profile edit form is the one carrying the bio textarea. field.form
+  // resolves the owner even in a detached document; the walk is a fallback.
+  function findBioForm(doc) {
+    var field = doc.querySelector("textarea[name='user[bio]']");
+    if (!field) return null;
+    var form = field.form;
+    if (!form) {
+      var el = field.parentElement;
+      while (el && el.tagName !== 'FORM') el = el.parentElement;
+      form = el;
+    }
+    return form ? { form: form, field: field } : null;
+  }
+
+  function csrfToken(doc, form) {
+    var input = form.querySelector("input[name='authenticity_token']");
+    if (input && input.value) return input.value;
+    var meta = doc.querySelector("meta[name='csrf-token']");
+    return meta ? (meta.getAttribute('content') || '') : '';
+  }
+
+  // Resolve the form action the way the browser would on /settings; an empty
+  // action posts back to the current URL (the real site does this).
+  function formAction(form) {
+    var action = form.getAttribute('action') || '';
+    try {
+      return new URL(action, location.origin + '/settings').href;
+    } catch (_) {
+      return '/settings';
+    }
+  }
+
+  // FormData from the parsed form replays every field (hidden csrf/_method
+  // inputs, selects, checkbox+hidden pairs, the untouched avatar input), so
+  // the site updates nothing except the bio.
+  function submitForm(form, field, bio) {
+    field.value = bio;
+    var method = (form.getAttribute('method') || 'post').toUpperCase();
+    var enctype = (form.getAttribute('enctype') || '').toLowerCase();
+    var body;
+    if (enctype === 'application/x-www-form-urlencoded') {
+      // Honor an urlencoded form: text fields only (a form with a file input
+      // is multipart, which is the real site's case).
+      body = new URLSearchParams();
+      new FormData(form).forEach(function (value, key) {
+        if (typeof value === 'string') body.append(key, value);
+      });
+    } else {
+      body = new FormData(form);
+    }
+    return fetch(formAction(form), {
+      method: method,
+      body: body,
+      credentials: 'include',
+      redirect: 'follow',
+      headers: { 'Accept': 'text/html' },
+    }).then(function (res) {
+      // Rails answers a successful update with a redirect back to /settings.
+      // Accept a plain 200 too, but never a 4xx/5xx.
+      return { ok: res.ok && (res.redirected || res.status === 200), status: res.status };
+    });
+  }
+
+  function profilePath(username) {
+    return '/u/' + encodeURIComponent(username) + '/';
+  }
+
+  function tokenVisible(username, token) {
+    return fetchText(profilePath(username)).then(function (html) {
+      return html.indexOf(token) !== -1;
+    }, function () {
+      return false;
+    });
+  }
+
+  function tokenGone(username, token) {
+    return fetchText(profilePath(username)).then(function (html) {
+      return html.indexOf(token) === -1;
+    }, function () {
+      return false;
+    });
+  }
+
+  // One guarded task at a time: two writes (or write+restore) never race.
+  function guarded(task) {
+    if (busy) return Promise.resolve({ ok: false, reason: 'busy' });
+    busy = true;
+    return Promise.resolve()
+      .then(task)
+      .catch(function () { return { ok: false, reason: 'post_failed' }; })
+      .then(function (result) {
+        busy = false;
+        return result;
+      });
+  }
+
+  function usernameFrom(msg) {
+    if (msg && typeof msg.username === 'string' && USERNAME_RE.test(msg.username)) return msg.username;
+    // On a profile page the URL still identifies the user; /settings does not.
+    var m = /^\/u\/([^/?#]+)/.exec(location.pathname || '');
+    if (m) {
+      try {
+        var decoded = decodeURIComponent(m[1]);
+        if (USERNAME_RE.test(decoded)) return decoded;
+      } catch (_) { /* keep null */ }
+    }
+    return null;
+  }
+
+  function doWrite(msg) {
+    var token = msg && typeof msg.token === 'string' ? msg.token : '';
+    if (!TOKEN_RE.test(token)) return Promise.resolve({ ok: false, reason: 'bad_token' });
+    var username = usernameFrom(msg);
+    return guarded(function () {
+      // Idempotent retry: the same token is already in the bio.
+      if (savedToken === token) return { ok: true, already: true };
+      // Never stack markers: a different token is still in the bio and the
+      // popup has to restore it first.
+      if (savedToken) return { ok: false, reason: 'already_written' };
+      return fetchText('/settings').then(function (html) {
+        var doc = parseDocument(html);
+        var found = findBioForm(doc);
+        if (!found) return { ok: false, reason: 'no_form' };
+        if (!csrfToken(doc, found.form)) return { ok: false, reason: 'no_token_field' };
+        var original = found.field.value || '';
+        var suffix = '\n' + token;
+        if (original.slice(-suffix.length) === suffix || original.trim() === token) {
+          // The marker is already there (popup reopened mid-flow): adopt it
+          // instead of stacking a second copy.
+          savedBio = original.slice(-suffix.length) === suffix ? original.slice(0, -suffix.length) : '';
+          savedToken = token;
+          return { ok: true, already: true };
+        }
+        var marker = original.replace(/\s+$/, '') + '\n' + token;
+        if (marker.length > BIO_MAX) return { ok: false, reason: 'bio_too_long' };
+        return submitForm(found.form, found.field, marker).then(function (posted) {
+          if (!posted.ok) return { ok: false, reason: 'post_failed' };
+          savedBio = original;
+          savedToken = token;
+          if (!username) return { ok: true };
+          // Self-check: the token must be publicly readable on the profile.
+          return tokenVisible(username, token).then(function (visible) {
+            return visible ? { ok: true } : { ok: false, reason: 'not_visible' };
+          });
+        });
+      });
+    });
+  }
+
+  function doRestore(msg) {
+    var token = msg && typeof msg.token === 'string' ? msg.token : '';
+    if (!TOKEN_RE.test(token)) return Promise.resolve({ ok: false, reason: 'bad_token' });
+    var username = usernameFrom(msg);
+    return guarded(function () {
+      return fetchText('/settings').then(function (html) {
+        var doc = parseDocument(html);
+        var found = findBioForm(doc);
+        if (!found) return { ok: false, reason: 'no_form' };
+        if (!csrfToken(doc, found.form)) return { ok: false, reason: 'no_token_field' };
+        var current = found.field.value || '';
+        var suffix = '\n' + token;
+        var next;
+        if (savedBio !== null && current === savedBio) {
+          next = current; // already back to the original text
+        } else if (current.slice(-suffix.length) === suffix) {
+          // Our marker is still the last line: put the exact original back
+          // when this context remembers it, otherwise strip just that line.
+          next = (savedToken === token && savedBio !== null) ? savedBio : current.slice(0, -suffix.length);
+        } else if (current.trim() === token) {
+          next = '';
+        } else {
+          // The bio changed in the meantime: never clobber it.
+          return { ok: true, restored: false };
+        }
+        if (next === current) {
+          savedBio = null;
+          savedToken = null;
+          return { ok: true, restored: true };
+        }
+        return submitForm(found.form, found.field, next).then(function (posted) {
+          if (!posted.ok) return { ok: false, reason: 'post_failed' };
+          savedBio = null;
+          savedToken = null;
+          if (!username) return { ok: true, restored: true };
+          return tokenGone(username, token).then(function (gone) {
+            return gone ? { ok: true, restored: true } : { ok: false, reason: 'still_visible' };
+          });
+        });
+      });
+    });
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+      try {
+        if (!msg || typeof msg.type !== 'string') return;
+        if (msg.type === 'bgd_qs_autobind_write') {
+          doWrite(msg).then(sendResponse, function () { sendResponse({ ok: false, reason: 'post_failed' }); });
+          return true; // async response
+        }
+        if (msg.type === 'bgd_qs_autobind_restore') {
+          doRestore(msg).then(sendResponse, function () { sendResponse({ ok: false, reason: 'post_failed' }); });
+          return true; // async response
+        }
+      } catch (_) {
+        try { sendResponse({ ok: false, reason: 'post_failed' }); } catch (_) { /* channel gone */ }
+      }
+    });
+  }
+})();

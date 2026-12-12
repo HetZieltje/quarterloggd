@@ -7,8 +7,10 @@
  * directly.
  *
  * UI: a Local/Cloud switch. Cloud connects through the one-time profile
- * challenge (qs2_startChallenge -> paste token on the public profile ->
- * qs2_verify); the mode flips to 'sync' only after a successful verify.
+ * challenge (qs2_startChallenge -> token on the public profile -> qs2_verify).
+ * When a Backloggd tab is available the token is written and removed
+ * automatically (content/v2-autobind.js); the manual paste step is the
+ * fallback. The mode flips to 'sync' only after a successful verify.
  */
 'use strict';
 
@@ -32,9 +34,14 @@
     disconnect: $('pp-disconnect'),
     wizard: $('pp-wizard'),
     stepUser: $('pp-step-user'),
+    stepConnect: $('pp-step-connect'),
     stepToken: $('pp-step-token'),
+    connectTitle: $('pp-connect-title'),
+    connectStatus: $('pp-connect-status'),
+    connectManual: $('pp-connect-manual'),
     username: $('pp-username'),
     start: $('pp-start'),
+    openSite: $('pp-open-site'),
     token: $('pp-token'),
     copy: $('pp-copy'),
     restart: $('pp-restart'),
@@ -53,6 +60,22 @@
     // stored challenge is pending (reopened popup resumes the flow) and while
     // the user is in the wizard; an explicit Local click clears it.
     wizardOpen: false,
+    // The automatic flow is skipped once the user chooses the manual wizard
+    // (or after a failed automatic attempt): showWizard then stays on the
+    // user/token step instead of starting a new challenge.
+    manualMode: false,
+    // One automatic attempt per Cloud click: a later render must not start a
+    // second challenge behind the user's back.
+    autoAttempted: false,
+    connecting: false,
+    // Generation counter: a newer action (manual fallback, restart, Local)
+    // invalidates the in-flight automatic flow so its late promises cannot
+    // repaint the wizard.
+    connectSeq: 0,
+    // Token this popup's automatic flow wrote into the profile bio; kept so a
+    // later successful verify (manual or automatic) can restore the bio.
+    autoWroteToken: null,
+    autoUsername: null,
     loaded: false
   };
 
@@ -141,49 +164,208 @@
       state.pendingUsername = null;
     }
     if (state.pendingToken) {
-      var exp = pending && pending.expiresAt;
-      els.token.textContent = state.pendingToken;
-      els.profileLink.href = 'https://backloggd.com/u/' + encodeURIComponent(state.pendingUsername || '') + '/settings';
-      els.expiry.textContent = exp
-        ? 'Token expires ' + formatTime(exp) + ' and is single use.'
-        : 'The token is single use and expires after 15 minutes.';
-      els.stepUser.classList.add('hidden');
-      els.stepToken.classList.remove('hidden');
-    } else {
-      els.stepUser.classList.remove('hidden');
-      els.stepToken.classList.add('hidden');
-      prefillUsername();
+      showTokenStep(pending);
+      return;
     }
+    if (state.manualMode) {
+      showUserStep();
+      return;
+    }
+    if (state.autoAttempted) {
+      // Already tried for this Cloud click: no silent second challenge.
+      showUserStep();
+      return;
+    }
+    // Automatic connect: detect the signed-in user on the active Backloggd
+    // tab, then write the token into the bio, verify and restore it. The
+    // manual wizard remains one click away (and is the failure fallback).
+    state.autoAttempted = true;
+    showConnectStep('Connecting...', 'Looking for your Backloggd tab...');
+    prefillUsername().then(function (username) {
+      if (state.pendingToken || state.manualMode) return; // the user moved on
+      if (username) autoConnect(username);
+      else showUserStep();
+    });
+  }
+
+  function showTokenStep(pending) {
+    var exp = pending && pending.expiresAt;
+    els.token.textContent = state.pendingToken;
+    els.profileLink.href = 'https://backloggd.com/settings';
+    els.expiry.textContent = exp
+      ? 'Token expires ' + formatTime(exp) + ' and is single use.'
+      : 'The token is single use and expires after 15 minutes.';
+    els.stepUser.classList.add('hidden');
+    els.stepConnect.classList.add('hidden');
+    els.stepToken.classList.remove('hidden');
+  }
+
+  function showUserStep() {
+    els.stepToken.classList.add('hidden');
+    els.stepConnect.classList.add('hidden');
+    els.stepUser.classList.remove('hidden');
+    els.openSite.classList.toggle('hidden', !!els.username.value);
+    if (els.username.value) els.start.focus();
+    else els.username.focus();
+  }
+
+  function showConnectStep(title, statusText) {
+    els.stepUser.classList.add('hidden');
+    els.stepToken.classList.add('hidden');
+    els.stepConnect.classList.remove('hidden');
+    els.connectTitle.textContent = title;
+    els.connectStatus.textContent = statusText || '';
   }
 
   // Ask the active tab's content script for the signed-in username so the
-  // user does not have to type it. The field stays editable: detection is
-  // best effort and silent when the active tab is not backloggd.com.
+  // user does not have to type it. Resolves with the username or null; the
+  // field stays editable because detection is best effort and silent when the
+  // active tab is not backloggd.com.
   function prefillUsername() {
-    if (els.username.value) return;
-    var done = false;
-    var finish = function (username) {
-      if (done) return;
-      done = true;
-      if (username && !els.username.value) {
-        els.username.value = username;
-        els.start.focus();
-      }
-    };
-    try {
-      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-        var tab = tabs && tabs[0];
-        if (!tab || typeof tab.id !== 'number') { finish(null); return; }
-        try {
-          chrome.tabs.sendMessage(tab.id, { type: 'bgd_qs_get_username' }, function (res) {
-            if (chrome.runtime.lastError) { finish(null); return; } // not a site tab
-            finish(res && res.username ? String(res.username) : null);
+    if (els.username.value) return Promise.resolve(els.username.value);
+    return new Promise(function (resolve) {
+      var done = false;
+      var finish = function (username) {
+        if (done) return;
+        done = true;
+        if (username && !els.username.value) els.username.value = username;
+        resolve(username || null);
+      };
+      try {
+        chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+          var tab = tabs && tabs[0];
+          if (!tab || typeof tab.id !== 'number') { finish(null); return; }
+          try {
+            chrome.tabs.sendMessage(tab.id, { type: 'bgd_qs_get_username' }, function (res) {
+              if (chrome.runtime.lastError) { finish(null); return; } // not a site tab
+              finish(res && res.username ? String(res.username) : null);
+            });
+          } catch (_) { finish(null); }
+        });
+      } catch (_) { finish(null); }
+      // Never let a sleeping tab hold the wizard hostage.
+      setTimeout(function () { finish(null); }, 1500);
+    });
+  }
+
+  /* -------------------------------------------------- automatic connect */
+
+  // Sends a message to the active Backloggd tab; when that tab has no content
+  // script, tries every other tab and skips the ones that fail. tab.url is not
+  // readable without the tabs permission, so candidates are filtered only when
+  // Chrome exposes a url; sendMessage errors count as "not the site tab".
+  function tryTab(tab, message) {
+    return new Promise(function (resolve) {
+      if (!tab || typeof tab.id !== 'number') { resolve(null); return; }
+      try {
+        chrome.tabs.sendMessage(tab.id, message, function (response) {
+          if (chrome.runtime.lastError) { resolve(null); return; }
+          resolve(response && typeof response === 'object' ? response : { ok: false, reason: 'no_response' });
+        });
+      } catch (_) { resolve(null); }
+    });
+  }
+
+  function sendToBackloggdTab(message) {
+    return new Promise(function (resolve) {
+      var finish = function (res) { resolve(res || { ok: false, reason: 'no_site_tab' }); };
+      try {
+        chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+          var active = tabs && tabs[0];
+          tryTab(active, message).then(function (res) {
+            if (res) { finish(res); return; }
+            try {
+              chrome.tabs.query({}, function (all) {
+                var queue = (all || []).filter(function (t) {
+                  return t && t.id !== (active && active.id) &&
+                    (!t.url || t.url.indexOf('backloggd.com') !== -1);
+                });
+                var next = function (i) {
+                  if (i >= queue.length) { finish(null); return; }
+                  tryTab(queue[i], message).then(function (r) {
+                    if (r) finish(r);
+                    else next(i + 1);
+                  });
+                };
+                next(0);
+              });
+            } catch (_) { finish(null); }
           });
-        } catch (_) { finish(null); }
+        });
+      } catch (_) { finish(null); }
+    });
+  }
+
+  function cancelAutoConnect() {
+    state.connectSeq++;
+    state.connecting = false;
+  }
+
+  function autoConnect(username) {
+    var seq = ++state.connectSeq;
+    state.connecting = true;
+    state.autoUsername = username;
+    var alive = function () { return seq === state.connectSeq; };
+    var setStatus = function (text) { if (alive()) els.connectStatus.textContent = text; };
+
+    var fail = function (message) {
+      if (!alive()) return;
+      state.connecting = false;
+      state.manualMode = true;
+      showMsg(false, message + ' Connect manually below.');
+      showWizard();
+    };
+
+    showConnectStep('Connecting as ' + username + '...', 'Starting the challenge...');
+    send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
+      if (!alive()) return;
+      if (!response.ok) return fail(response.error || 'Could not start the challenge.');
+      var challenge = response.challenge || response;
+      var token = challenge.token || '';
+      if (!token) return fail('The server did not return a token.');
+      state.pendingUsername = username;
+      state.pendingToken = token;
+      setStatus('Adding the token to your Backloggd profile...');
+      return sendToBackloggdTab({ type: 'bgd_qs_autobind_write', token: token, username: username }).then(function (write) {
+        if (!alive()) return;
+        if (!write || !write.ok) {
+          return fail('Could not update your Backloggd profile (' + ((write && write.reason) || 'no site tab') + ').');
+        }
+        state.autoWroteToken = token;
+        setStatus('Verifying...');
+        return send({ type: 'qs2_verify', token: token }).then(function (verified) {
+          if (!alive()) return;
+          if (!verified.ok) return fail(verified.error || 'Verification failed.');
+          state.pendingToken = null;
+          state.connecting = false;
+          state.wizardOpen = false;
+          showMsg(true, 'Connected as ' + (verified.username || username) + '. Turning on sync...');
+          return send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
+            if (setRes.ok && setRes.settings) state.settings = setRes.settings;
+            if (!setRes.ok) {
+              showMsg(false, 'Connected as ' + (verified.username || username)
+                + ', but turning on sync failed: ' + (setRes.error || 'unknown error') + '.');
+            }
+            return loadAll().then(function () { restoreProfile(token, username); });
+          });
+        });
       });
-    } catch (_) { finish(null); }
-    // Never let a sleeping tab hold the wizard hostage.
-    setTimeout(function () { finish(null); }, 1500);
+    }).catch(function () { fail('Could not connect automatically.'); });
+  }
+
+  // Fire and forget: the connect is already complete, the bio cleanup must
+  // never block or undo it. Only a successful restore is reported.
+  function restoreProfile(token, username) {
+    if (!token) return;
+    sendToBackloggdTab({ type: 'bgd_qs_autobind_restore', token: token, username: username }).then(function (res) {
+      if (!res || !res.ok || res.restored === false) return;
+      if (state.autoWroteToken === token) state.autoWroteToken = null;
+      var base = els.status.textContent;
+      els.status.textContent = base + ' Profile restored.';
+      setTimeout(function () {
+        if (els.status.textContent === base + ' Profile restored.') els.status.textContent = base;
+      }, 4000);
+    });
   }
 
   function render() {
@@ -252,12 +434,22 @@
   function applyMode(mode) {
     if (mode === 'sync' && !boundUser()) {
       clearMsg();
+      if (!state.wizardOpen) {
+        state.manualMode = false;
+        state.autoAttempted = false;
+      }
       state.wizardOpen = true;
       showWizard();
-      if (!els.stepUser.classList.contains('hidden')) els.username.focus();
       return;
     }
-    if (mode === 'local') state.wizardOpen = false;
+    if (mode === 'local') {
+      state.wizardOpen = false;
+      cancelAutoConnect();
+      if (state.autoWroteToken) {
+        restoreProfile(state.autoWroteToken, state.autoUsername);
+        state.autoWroteToken = null;
+      }
+    }
     send({ type: 'qs2_setSettings', patch: { storageMode: mode } }).then(function (response) {
       if (!response.ok) {
         showMsg(false, response.error || 'Could not switch mode.');
@@ -290,7 +482,7 @@
       state.pendingUsername = username;
       state.pendingToken = challenge.token || '';
       els.token.textContent = state.pendingToken;
-      els.profileLink.href = 'https://backloggd.com/u/' + encodeURIComponent(username) + '/settings';
+      els.profileLink.href = 'https://backloggd.com/settings';
       els.expiry.textContent = challenge.expiresAt
         ? 'Token expires ' + formatTime(challenge.expiresAt) + ' and is single use.'
         : 'The token is single use and expires after 15 minutes.';
@@ -304,11 +496,16 @@
   // token; the next Start overwrites the stored challenge (last writer
   // wins), so the abandoned one simply expires unused.
   function restartWizard() {
+    cancelAutoConnect();
+    if (state.autoWroteToken) {
+      restoreProfile(state.autoWroteToken, state.autoUsername);
+      state.autoWroteToken = null;
+    }
+    state.manualMode = true;
     state.pendingToken = null;
     state.pendingUsername = null;
     clearMsg();
     showWizard();
-    if (!els.stepUser.classList.contains('hidden')) els.username.focus();
   }
 
   function verify() {
@@ -336,7 +533,13 @@
           showMsg(false, 'Connected as ' + (response.username || state.pendingUsername)
             + ', but turning on sync failed: ' + (setRes.error || 'unknown error') + '.');
         }
-        return loadAll();
+        return loadAll().then(function () {
+          // The token has served its purpose (single use): remove the marker
+          // from the bio whether this popup wrote it automatically or the
+          // user pasted it. Restore only strips an exact marker line.
+          restoreProfile(token, response.username || state.pendingUsername || state.autoUsername);
+          state.autoWroteToken = null;
+        });
       });
     });
   }
@@ -416,6 +619,14 @@
     els.start.addEventListener('click', startChallenge);
     els.username.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') startChallenge();
+    });
+    els.connectManual.addEventListener('click', function () {
+      cancelAutoConnect();
+      state.manualMode = true;
+      showWizard();
+    });
+    els.openSite.addEventListener('click', function () {
+      try { chrome.tabs.create({ url: 'https://backloggd.com/' }); } catch (_) { /* popup closing */ }
     });
     els.copy.addEventListener('click', copyToken);
     els.restart.addEventListener('click', restartWizard);

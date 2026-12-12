@@ -108,6 +108,22 @@ body {
 .pp-hint { margin: 0 0 6px; font-size: 12px; color: var(--pp-muted); }
 .pp-exp { margin-top: 6px; }
 
+/* Automatic connect step: a small spinning ring while the extension talks to
+   the Backloggd tab, the sync server and back. */
+.pp-spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  vertical-align: -1px;
+  border: 2px solid var(--pp-border);
+  border-top-color: var(--pp-accent);
+  border-radius: 50%;
+  animation: pp-spin 0.8s linear infinite;
+}
+@keyframes pp-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .pp-spinner { animation: none; } }
+
 .pp-row {
   display: flex;
   gap: 6px;

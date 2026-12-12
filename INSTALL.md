@@ -43,13 +43,26 @@ The popup also has **Disconnect this browser** (when connected) and **Full optio
 
 ## Connect for Cloud sync
 
-1. Click Cloud (or set Storage mode to "Sync with server" on the options page).
-2. Enter your Backloggd username and click **Start**.
-3. Copy the one-time token (format `BQDQS-XXXXXXXX`).
-4. Paste it anywhere public on your profile - bio, a status, or a public review. The popup
-   links to `https://backloggd.com/u/<username>/settings`.
-5. Leave it visible and click **Verify and connect**.
-6. Delete the token from your profile afterwards.
+### Automatic (recommended)
+
+1. Open https://backloggd.com in a tab and make sure you are logged in.
+2. Click **Cloud** in the popup (or set Storage mode to "Sync with server" on the options
+   page).
+3. The popup detects your username from the tab and connects: it adds a one-time token
+   to your profile bio, verifies it, turns on sync and puts your original bio back.
+   Nothing has to be pasted by hand.
+4. If the automatic step cannot reach the tab or the profile form, the popup falls back
+   to the manual steps below with the same token (or click **Connect manually instead**).
+
+### Manual fallback
+
+1. Click **Cloud** and, if the username field is empty, enter your Backloggd username,
+   then click **Start**.
+2. Copy the one-time token (format `BQDQS-XXXXXXXX`).
+3. Paste it anywhere public on your profile - bio, a status, or a public review. The
+   popup links to https://backloggd.com/settings (the profile edit page).
+4. Leave it visible and click **Verify and connect**.
+5. Delete the token from your profile afterwards.
 
 The token is single use and expires 15 minutes after it is created. After a successful
 verify the extension stores the binding (user id, username, device id, server URL) and

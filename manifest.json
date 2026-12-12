@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Backloggd Quarter Stars",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": [
     "storage",
@@ -34,7 +34,8 @@
       "js": [
         "content/v2-geometry.js",
         "content/quarter-stars.js",
-        "content/v2-client.js"
+        "content/v2-client.js",
+        "content/v2-autobind.js"
       ],
       "css": [
         "content/quarter-stars.css"
