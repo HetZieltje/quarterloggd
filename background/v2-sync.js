@@ -849,6 +849,10 @@
       let queued = 0;
       for (const d of devices) queued += await store.queueSize(d.account);
       const lastPullAt = device ? await store.getLastPullAt(device.account) : settings.lastPullAt;
+      // A started-but-unverified challenge survives popup close (it lives in
+      // storage); expose it so the popup can rehydrate the wizard instead of
+      // silently invalidating the token the user already pasted.
+      const storedPending = await store.getPending();
       return {
         state: state,
         mode: settings.storageMode,
@@ -874,6 +878,11 @@
           deviceId: device.deviceId,
           serverUrl: device.serverUrl,
           boundAt: device.boundAt,
+        } : null,
+        pending: storedPending ? {
+          token: storedPending.token,
+          username: storedPending.username,
+          expiresAt: storedPending.expiresAt,
         } : null,
         keyStorage: identity.getKeyStorageKind ? identity.getKeyStorageKind() : null,
       };

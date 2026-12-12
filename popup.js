@@ -46,7 +46,12 @@
     settings: { storageMode: 'local', showOthers: true, shareEnabled: true },
     status: null,
     pendingUsername: null,
-    pendingToken: null
+    pendingToken: null,
+    // True while the connect wizard is the active surface. Set on init when a
+    // stored challenge is pending (reopened popup resumes the flow) and while
+    // the user is in the wizard; an explicit Local click clears it.
+    wizardOpen: false,
+    loaded: false
   };
 
   /* ---------------------------------------------------------------- messaging */
@@ -120,6 +125,34 @@
     return state.settings && state.settings.storageMode === 'sync' ? 'cloud' : 'local';
   }
 
+  // The wizard step depends on whether a challenge is pending. The pending
+  // challenge lives in storage (the service worker clears it on verify,
+  // disconnect, or replacement), so a reopened popup resumes exactly where
+  // the user left off instead of dropping the token they already pasted.
+  function showWizard() {
+    els.main.classList.add('hidden');
+    els.wizard.classList.remove('hidden');
+    els.disconnect.classList.add('hidden');
+    var pending = (state.status && state.status.pending) || null;
+    if (state.pendingToken && pending && pending.expiresAt && Date.now() > pending.expiresAt) {
+      state.pendingToken = null;
+      state.pendingUsername = null;
+    }
+    if (state.pendingToken) {
+      var exp = pending && pending.expiresAt;
+      els.token.textContent = state.pendingToken;
+      els.profileLink.href = 'https://backloggd.com/u/' + encodeURIComponent(state.pendingUsername || '') + '/settings';
+      els.expiry.textContent = exp
+        ? 'Token expires ' + formatTime(exp) + ' and is single use.'
+        : 'The token is single use and expires after 15 minutes.';
+      els.stepUser.classList.add('hidden');
+      els.stepToken.classList.remove('hidden');
+    } else {
+      els.stepUser.classList.remove('hidden');
+      els.stepToken.classList.add('hidden');
+    }
+  }
+
   function render() {
     var mode = currentMode();
     var user = boundUser();
@@ -138,7 +171,7 @@
       var pull = formatTime(state.status && state.status.lastPullAt);
       els.status.textContent = 'Connected as ' + user + (pull ? ' - last pull ' + pull : '');
       els.disconnect.classList.remove('hidden');
-    } else if (mode === 'local') {
+    } else if (mode === 'local' && !state.wizardOpen) {
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
       els.status.textContent = user
@@ -146,10 +179,8 @@
         : 'Ratings stay in this browser.';
       els.disconnect.classList.add('hidden');
     } else {
-      // Cloud clicked while unbound: wizard drives from here.
-      els.main.classList.add('hidden');
-      els.wizard.classList.remove('hidden');
-      els.disconnect.classList.add('hidden');
+      // Cloud clicked while unbound (or a resumed challenge): wizard drives.
+      showWizard();
     }
   }
 
@@ -157,7 +188,23 @@
     return Promise.all([send({ type: 'qs2_getSettings' }), send({ type: 'qs2_getStatus' })])
       .then(function (results) {
         if (results[0].ok) state.settings = results[0].settings || results[0];
-        if (results[1].ok) state.status = results[1].status || results[1];
+        if (results[1].ok) {
+          state.status = results[1].status || results[1];
+          // Adopt a challenge that was started in a previous popup lifetime;
+          // drop the in-memory copy when the service worker no longer has one.
+          var pending = state.status && state.status.pending;
+          if (!boundUser()) {
+            state.pendingToken = pending && pending.token ? (state.pendingToken || pending.token) : null;
+            if (state.pendingToken && !state.pendingUsername) state.pendingUsername = pending.username || null;
+          }
+          // First load only: a stored challenge means the user is mid-connect
+          // (the popup was closed on them) - resume the wizard. Later loads
+          // keep whatever surface the user chose.
+          if (!state.loaded) {
+            state.wizardOpen = !boundUser() && !!(state.status && state.status.pending);
+            state.loaded = true;
+          }
+        }
         render();
       });
   }
@@ -167,13 +214,12 @@
   function applyMode(mode) {
     if (mode === 'sync' && !boundUser()) {
       clearMsg();
-      els.main.classList.add('hidden');
-      els.wizard.classList.remove('hidden');
-      els.stepUser.classList.remove('hidden');
-      els.stepToken.classList.add('hidden');
-      els.username.focus();
+      state.wizardOpen = true;
+      showWizard();
+      if (!els.stepUser.classList.contains('hidden')) els.username.focus();
       return;
     }
+    if (mode === 'local') state.wizardOpen = false;
     send({ type: 'qs2_setSettings', patch: { storageMode: mode } }).then(function (response) {
       if (!response.ok) {
         showMsg(false, response.error || 'Could not switch mode.');
@@ -189,6 +235,7 @@
   /* ------------------------------------------------------------------ connect */
 
   function startChallenge() {
+    if (els.start.disabled) return; // Enter key must not bypass the in-flight guard
     var username = els.username.value.trim();
     if (!USERNAME_RE.test(username)) {
       showMsg(false, 'Enter your Backloggd username (letters, digits, _ or -, up to 32 chars).');
@@ -226,12 +273,20 @@
       els.verify.disabled = false;
       if (!response.ok) {
         showMsg(false, response.error || 'Verification failed. Is the token still visible on your profile?');
-        return;
+        // A dead challenge (expired, consumed elsewhere, replaced) must not
+        // trap the wizard on the token step: reload state; the wizard re-derives
+        // its step from the service worker's pending challenge.
+        return loadAll();
       }
       state.pendingToken = null;
+      state.wizardOpen = false;
       showMsg(true, 'Connected as ' + (response.username || state.pendingUsername) + '. Turning on sync...');
       return send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
         if (setRes.ok && setRes.settings) state.settings = setRes.settings;
+        if (!setRes.ok) {
+          showMsg(false, 'Connected as ' + (response.username || state.pendingUsername)
+            + ', but turning on sync failed: ' + (setRes.error || 'unknown error') + '.');
+        }
         return loadAll();
       });
     });
@@ -250,7 +305,7 @@
       var selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      showMsg(false, 'Copy manually: the token is selected.');
+      showMsg(true, 'Copy manually: the token is selected.');
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, fail);
@@ -259,15 +314,30 @@
     }
   }
 
+  // Native confirm() steals focus, which destroys an action popup before the
+  // dialog can answer. Two-step inline confirm instead.
+  var disconnectArmed = false;
+  var disarmTimer = null;
+  function disarmDisconnect() {
+    disconnectArmed = false;
+    if (disarmTimer) { clearTimeout(disarmTimer); disarmTimer = null; }
+    els.disconnect.textContent = 'Disconnect this browser';
+  }
   function disconnect() {
-    if (!window.confirm('Disconnect this browser from Cloud sync? Local ratings stay on this device.')) return;
+    if (!disconnectArmed) {
+      disconnectArmed = true;
+      els.disconnect.textContent = 'Really disconnect? Click again to confirm';
+      disarmTimer = setTimeout(disarmDisconnect, 5000);
+      return;
+    }
+    disarmDisconnect();
     send({ type: 'qs2_disconnect' }).then(function (response) {
       if (!response.ok) {
         showMsg(false, response.error || 'Could not disconnect.');
         return;
       }
-      state.settings.storageMode = 'local';
       state.status = null;
+      state.wizardOpen = false;
       showMsg(true, 'Disconnected.');
       return loadAll();
     });
