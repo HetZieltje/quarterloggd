@@ -137,6 +137,18 @@
   right: 7.5%;
 }
 
+/* v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25 slot is
+ * never a rating), so its dead half-slot must not reserve width: the user
+ * caught the empty half-column between the 0.5 bar and the 0.75 bar as open
+ * space on the axis for no reason (0.5-1.0 is three quarters, three bars, no
+ * hole). The paint pass marks the lowest column qs-half-col; flex-grow 0.5
+ * against the other columns' 1 shrinks it to exactly half a column, so its
+ * single full-width 0.5 bar is the same pixel width as every other quarter
+ * bar and 0.5 / 0.75 / 1.0 read as three contiguous bars. */
+#ratings-bars-height .top-tooltip.qs-half-col {
+  flex-grow: 0.5;
+}
+
 /* v1.7.2: the site's `#ratings-bars-height .col:hover .bar-h` highlighted BOTH
  * quarter bars. Restore per-bar hover using the site's own colors (no new
  * visual style): only the bar under the pointer gets the hover color.

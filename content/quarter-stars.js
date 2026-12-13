@@ -2248,7 +2248,11 @@
     }
     // Sorted views render bare static rows inside the columns (no .user-rating).
     const gidOfCol = col => {
-      const card = col.querySelector('.user-rating[game_id]');
+      // v2.5.11: the foreign rating page's columns carry the game id on a card
+      // without the own page's .user-rating class, so the generic [game_id]
+      // lookup runs before the static-row fallback - without it every foreign
+      // column resolved to null and the filter hid nothing (the user caught it).
+      const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
       if (card) return card.getAttribute('game_id');
       const row = col.querySelector('.star-ratings-static');
       return row ? rowGameId(row) : null;
@@ -2541,7 +2545,12 @@
       if (grid && grid.style.display === 'none') grid.style.display = '';
       restoreShowingCount();
     };
-    const m = collectionScope() ? /(?:^|[;/])rating:(\d+)(?::[a-z]+)?(?:[;/]|$)/.exec(location.pathname) : null;
+    // v2.5.11: the rating filter also refines a FOREIGN user's collection view
+    // (/u/<other>/games/<tab>/by/<sort>/rating:N/): the user caught it not
+    // hiding the games that should not be there on other people's pages. The
+    // exact quarters there come from the V2 client's published show-others map
+    // (window.__bgdQS2Profile), the same source the foreign sort branch reads.
+    const m = (collectionScope() || foreignCollectionScope()) ? /(?:^|[;/])rating:(\d+)(?::[a-z]+)?(?:[;/]|$)/.exec(location.pathname) : null;
     if (!m) {
       restore();
       filterIntended = null;
@@ -2664,13 +2673,23 @@
     }
     const intended = filterIntended.value;
     const gidOfCol = col => {
-      const card = col.querySelector('.user-rating[game_id]');
+      // v2.5.11: the foreign rating page's columns carry the game id on a card
+      // without the own page's .user-rating class, so the generic [game_id]
+      // lookup runs before the static-row fallback - without it every foreign
+      // column resolved to null and the filter hid nothing (the user caught it).
+      const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
       if (card) return card.getAttribute('game_id');
       const row = col.querySelector('.star-ratings-static');
       return row ? rowGameId(row) : null;
     };
     const ids = cols.map(gidOfCol).filter(Boolean);
-    const key = cols.map(c => gidOfCol(c) + ':' + serverStarsOf(c)).join(',');
+    // v2.5.11: on a foreign page the published map's version joins the cache
+    // key so a refreshed map re-applies the filter even when the grid did not
+    // change (same rule as the foreign sort's cache key).
+    const foreignFilter = !collectionScope() && foreignCollectionScope();
+    const pubNow = foreignFilter ? window.__bgdQS2Profile : null;
+    const key = cols.map(c => gidOfCol(c) + ':' + serverStarsOf(c)).join(',') +
+      (foreignFilter ? '|pub:' + (pubNow ? pubNow.version : 0) : '');
     const apply = () => {
       const decisions = cols.map(col => {
         const gid = gidOfCol(col);
@@ -2715,23 +2734,46 @@
     };
     if (key === filterExactKey) { apply(); return; }
     const req = ++filterReqSeq;
-    chrome.storage.local.get(ids.map(starsKey), items => {
-      if (req !== filterReqSeq || !collectionScope()) return;
-      if (chrome.runtime && chrome.runtime.lastError) { restore(); return; } // show, don't blank
+    const populate = items => {
+      if (req !== filterReqSeq || !(collectionScope() || foreignFilter)) return;
       filterExactKey = key;
       filterExactStars.clear();
+      // v2.5.11: foreign pages read the published show-others map for the exact
+      // quarters; rows without an exact value fall back to the server-rendered
+      // value, exactly like the own path falls back from storage to the server.
+      const pub = foreignFilter ? window.__bgdQS2Profile : null;
+      const pubOk = !!pub && pub.username === pageUserOf() && pub.ratings instanceof Map;
       cols.forEach(col => {
         const gid = gidOfCol(col);
         if (gid == null) return;
-        const lv = validStoredStars(items ? items[starsKey(gid)] : null);
         const sv = serverStarsOf(col);
-        // v1.9.2: same account-consistency gate as initGame - a stale local
-        // value must not override a genuinely different server rating.
-        const usable = lv != null && (sv === 0 || Math.floor(lv * 2) === Math.floor(sv * 2)) ? lv : null;
-        filterExactStars.set(gid, usable != null ? usable : (sv > 0 ? sv : null));
+        let v;
+        if (foreignFilter) {
+          const exact = pubOk ? pub.ratings.get(gid) : null;
+          v = exact != null ? exact : (sv > 0 ? sv : null);
+        } else {
+          const lv = validStoredStars(items ? items[starsKey(gid)] : null);
+          // v1.9.2: same account-consistency gate as initGame - a stale local
+          // value must not override a genuinely different server rating.
+          const usable = lv != null && (sv === 0 || Math.floor(lv * 2) === Math.floor(sv * 2)) ? lv : null;
+          v = usable != null ? usable : (sv > 0 ? sv : null);
+        }
+        filterExactStars.set(gid, v);
       });
       apply();
-    });
+    };
+    if (foreignFilter) {
+      // The published map may not have arrived yet (the client fetches after
+      // load): populate now with what exists and let the bgd-qs2-profile
+      // listener re-run this refine when the map lands.
+      populate(null);
+    } else {
+      chrome.storage.local.get(ids.map(starsKey), items => {
+        if (req !== filterReqSeq || !collectionScope()) return;
+        if (chrome.runtime && chrome.runtime.lastError) { restore(); return; } // show, don't blank
+        populate(items);
+      });
+    }
     // v1.9.5: a column hidden earlier that morphed OUT of #user_games must not
     // stay hidden forever - restore anything hidden that is not in this grid.
     document.querySelectorAll('[data-qs-rating-hidden]').forEach(c => {
@@ -2908,20 +2950,29 @@
         // site's .bar-h is absolutely positioned at the full column width, so
         // two bars left at the native shape stack and the column reads as one
         // bar. Split the column in half. Every column - the lowest included -
-        // uses this same geometry so all bars are the same width; the lowest
-        // column's left slot (0.25) is never a rating, so it stays an empty
-        // stub while the 0.5 bar sits on the right half like every other
-        // column's upper bar (the old full-width 0.5 bar read double-width).
+        // uses this same geometry so all bars are the same width.
         bars[0].style.display = '';
         bars[0].style.width = '50%';
         bars[0].style.left = '0';
         bars[1].style.width = '50%';
         bars[1].style.left = '50%';
-        // The lowest column's dead 0.25 slot collapses to zero width so the
-        // column shows a SINGLE flush-left 0.5 bar and no phantom second slot
-        // beside it - the user caught the dead slot lighting on hover next to
-        // the 0.5 and reading the column as two bars again.
-        if (n === 1) bars[1].style.width = '0';
+        // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
+        // slot is never a rating). Its dead half used to reserve a whole
+        // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
+        // showed three bars with a hole between them (the user caught the open
+        // space on the axis for no reason). The lowest column now shrinks to
+        // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar fills
+        // the whole half-slot at exactly the same pixel width as every other
+        // quarter bar, flush at the chart's left edge, and the dead slot stops
+        // reserving space - 0.5, 0.75 and 1.0 read as three contiguous bars
+        // with the normal seams between them.
+        if (n === 1) {
+          col.classList.add('qs-half-col');
+          bars[0].style.width = '100%';
+          bars[1].style.width = '0';
+        } else {
+          col.classList.remove('qs-half-col');
+        }
         // v1.7.5 (user diagnosis): the hitbox is the FULL-HEIGHT anchor, like
         // the native bars, not the painted bar height. The pointer's x position
         // picks the quarter (left half = lower, right half = upper), so hovering
@@ -3324,6 +3375,9 @@
   // writes style attributes only, which the scan observer does not watch.
   window.addEventListener('bgd-qs2-profile', () => {
     try { refineNativeSort(); } catch (err) { console.warn(LOG, 'post-publish refine failed:', err); }
+    // v2.5.11: the foreign rating filter reads the published map too, so a map
+    // landing after the first refine must re-run the filter refine as well.
+    try { refineNativeRatingPage(); } catch (err) { console.warn(LOG, 'post-publish filter refine failed:', err); }
   });
   document.addEventListener('turbo:click', () => {
     // v1.9.3: a navigation STARTS here. Retire the previous page's resolved

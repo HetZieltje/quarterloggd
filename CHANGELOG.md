@@ -68,6 +68,36 @@
 
 ### Fixed
 
+- (2.5.11) The rating filter now hides games on OTHER people's pages too. The
+  quarter filter page (/u/<user>/games/<tab>/by/<sort>/rating:N/) hid
+  non-matching cards at quarter precision on the signed-in user's own page but
+  did nothing elsewhere: the whole filter refine was gated on the own-profile
+  collection scope, so on a foreign page no game was ever hidden - the user
+  caught it live. The foreign page now resolves the same intent and hides the
+  same set: exact quarters come from the V2 client's published show-others map
+  (the source the foreign sort branch already reads), rows without an exact
+  value fall back to the server-rendered value exactly like the own path falls
+  back from storage, the column's game id resolves from the foreign card's own
+  [game_id] attribute, a map landing after the first refine re-runs the filter
+  through the publish event, and the cache key carries the map version so a
+  refreshed map re-applies. The plain rating-page visit (no ?qs) keeps the
+  bin's lower quarter exactly like the own page.
+
+- (2.5.11) The Personal Ratings quarter histogram's lowest column no longer
+  leaves a hole of empty space beside the 0.5 bar. The column holds one real
+  quarter - the 0.25 slot is never a rating - but its dead half-slot still
+  reserved a whole half-column of width, so the 0.5-1.0 span (three quarters:
+  0.5, 0.75, 1.0) rendered as three bars with open space between the first two
+  for no reason; the user caught it by eye on the live page. The lowest column
+  now shrinks to half a column (qs-half-col, flex-grow 0.5 against the other
+  columns' 1): its single 0.5 bar fills that whole half-slot at exactly the
+  same pixel width as every other quarter bar, flush at the chart's left edge,
+  the dead slot collapses to zero width, and 0.5 / 0.75 / 1.0 read as three
+  contiguous bars with the normal seams between them. Own page and other users'
+  pages share the geometry; the toggle-off undo restores the full column; the
+  V1 and profile suites assert the half-width column, the equal bar widths in
+  real pixels and the collapsed dead slot.
+
 - (2.5.10) The Personal Ratings quarter histogram's hover colour now follows
   the pointer anywhere in a column, matching stock. The site lights a bar from
   the column hover - any y within the graph at that bar's x - but the quarter

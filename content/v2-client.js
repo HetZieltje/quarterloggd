@@ -512,21 +512,28 @@
       // this by eye on the live page: a "10 bar histogram" of 20 nodes).
       // Split the column in half - left quarter on the left half, right
       // quarter on the right half - matching the hover hitbox's half split.
-      // Every column - the lowest included - uses this same half-column
-      // geometry, so every bar is the same width. The lowest column's left
-      // slot (0.25) is never a rating, so it stays an empty stub while the 0.5
-      // bar sits on the right half exactly like every other column's upper bar
-      // (the old full-width 0.5 bar read double-width beside the half bars).
       bars[0].style.display = '';
       bars[0].style.width = '50%';
       bars[0].style.left = '0';
       bars[1].style.width = '50%';
       bars[1].style.left = '50%';
-      // The lowest column's dead 0.25 slot collapses to zero width so the
-      // column shows a SINGLE flush-left 0.5 bar and no phantom second slot
-      // beside it - the user caught the dead slot lighting on hover next to
-      // the 0.5 and reading the column as two bars again.
-      if (n === 1) bars[1].style.width = '0';
+      // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
+      // slot is never a rating). Its dead half used to reserve a whole
+      // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
+      // showed three bars with a hole between them (the user caught the open
+      // space on the axis for no reason). The lowest column now shrinks to
+      // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar fills
+      // the whole half-slot at exactly the same pixel width as every other
+      // quarter bar, flush at the chart's left edge, and the dead slot stops
+      // reserving space - 0.5, 0.75 and 1.0 read as three contiguous bars
+      // with the normal seams between them.
+      if (n === 1) {
+        col.classList.add('qs-half-col');
+        bars[0].style.width = '100%';
+        bars[1].style.width = '0';
+      } else {
+        col.classList.remove('qs-half-col');
+      }
       // The hitbox is the FULL-HEIGHT anchor, like the native bars: the
       // pointer's x position picks the quarter (left half = lower, right half
       // = upper), so hovering anywhere in the column always matches a bar and
@@ -651,6 +658,9 @@
         bar.style.width = seed && seed.width ? seed.width : '';
         bar.style.left = seed && seed.left ? seed.left : '';
       }
+      // v2.5.11: the half-width lowest column goes back to a full column.
+      const col = a.closest('.top-tooltip');
+      if (col) col.classList.remove('qs-half-col');
       a.removeAttribute('data-qs-quarters');
       delete a.__qsQc;
       delete a.__qsTipWired;
