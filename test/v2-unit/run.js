@@ -7,6 +7,7 @@ const harness = require('./harness.js');
 
 require('./identity.test.js');
 require('./store.test.js');
+require('./scope.test.js');
 require('./sync.test.js');
 require('./session.test.js');
 require('./router.test.js');

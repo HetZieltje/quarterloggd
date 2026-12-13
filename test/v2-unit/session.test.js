@@ -49,7 +49,7 @@ test('getSession returns null until a session is reported; record lives under bg
   await rig.store.setSession({ username: 'TestUser', signedIn: true, at: 12345 });
   const dump = await rig.store.get(null);
   assert.ok(dump['bgd_qs2_session'], 'expected the bgd_qs2_session key');
-  assert.deepEqual(await rig.store.getSession(), { username: 'TestUser', signedIn: true, at: 12345 });
+  assert.deepEqual(await rig.store.getSession(), { username: 'TestUser', signedIn: true, at: 12345, sid: null });
 });
 
 test('setSession normalizes; getSession hides malformed records (legacy fallback)', async function () {
@@ -57,7 +57,7 @@ test('setSession normalizes; getSession hides malformed records (legacy fallback
   await rig.store.setSession({ username: '', signedIn: 'yes', at: 0 });
   assert.deepEqual(
     await rig.store.getSession(),
-    { username: null, signedIn: false, at: rig.clock.now }
+    { username: null, signedIn: false, at: rig.clock.now, sid: null }
   );
   await rig.seed({ 'bgd_qs2_session': 'garbage' });
   assert.equal(await rig.store.getSession(), null);
@@ -286,7 +286,7 @@ test('bgd_qs2_session: only content-script senders are accepted', async function
   assert.deepEqual(await router.handle(msg, { tab: { id: 3 } }), { ok: true });
   assert.deepEqual(
     await rig.store.getSession(),
-    { username: 'acct', signedIn: true, at: rig.clock.now }
+    { username: 'acct', signedIn: true, at: rig.clock.now, sid: null }
   );
 });
 
@@ -297,7 +297,7 @@ test('bgd_qs2_session: username normalization and signed-out reports', async fun
   await router.handle({ type: 'bgd_qs2_session', signedIn: true, username: 'bad name!' }, tab);
   assert.equal((await rig.store.getSession()).username, null);
   await router.handle({ type: 'bgd_qs2_session', signedIn: false, username: 'acct' }, tab);
-  assert.deepEqual(await rig.store.getSession(), { username: null, signedIn: false, at: rig.clock.now });
+  assert.deepEqual(await rig.store.getSession(), { username: null, signedIn: false, at: rig.clock.now, sid: null });
   const ok32 = 'a'.repeat(32);
   await router.handle({ type: 'bgd_qs2_session', signedIn: true, username: ok32 }, tab);
   assert.equal((await rig.store.getSession()).username, ok32);
@@ -351,7 +351,7 @@ test('qs2_getStatus exposes session and activeAccount for every session rule', a
     await rig.bind('acct', { deviceId: 'd1' });
     await setSession(rig, false, null);
     const res = await makeRouter(rig).handle({ type: 'qs2_getStatus' });
-    assert.deepEqual(res.status.session, { username: null, signedIn: false, at: rig.clock.now });
+    assert.deepEqual(res.status.session, { username: null, signedIn: false, at: rig.clock.now, sid: null });
     assert.equal(res.status.activeAccount, null);
   }
   // signed in with binding -> that username; without -> null

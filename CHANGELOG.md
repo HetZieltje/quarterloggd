@@ -2,6 +2,14 @@
 
 ### Added
 
+- (2.5.16) Registry foundation for the user_id rewrite: a scope registry
+  (name aliases, uid/publicId indexes, per-name proofs, active_scope) adopted
+  metadata-only at startup with device-first repair. No behavior change -
+  nothing reads the registry to alter a decision yet, every rating stays in
+  its legacy name scope, and the release is fully reversible per the R1
+  rollback tier: older builds ignore
+  the new keys entirely.
+
 - (2.5.6) Another user's profile now shows the quarter-precision Personal
   Ratings histogram the extension already renders on your own page. The site's
   ten half-star columns seed their quarter counts from their own tooltips and

@@ -106,6 +106,139 @@
     return null;
   }
 
+  /* ---------------- scope registry: pure helpers ---------------- */
+  // One chrome.storage.local.set is the batch unit available; whether a kill
+  // mid-write can tear a batch is unproven, so every registry write below is
+  // one set batch followed by a remove batch, and repair rebuilds from the
+  // device record if the pair is interrupted.
+
+  const REGISTRY_V = 1;
+  const REUSE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+  const PROOF_READ_TTL_MS = 15 * 60 * 1000;
+  const PROOF_DEVICE_TTL_MS = 60 * 1000;
+  const COMBINE_GC_MS = 24 * 60 * 60 * 1000;
+  const ACTIVE_SCOPE_KEY = PREFIX + 'active_scope';
+  const SCOPE_BOOT_KEY = PREFIX + 'scope_boot';
+  const COMBINE_PLAN_KEY = PREFIX + 'combine_plan';
+  const SCOPE_PREFIX = PREFIX + 'scope_';
+  const UID_PREFIX = PREFIX + 'uid_';
+  const PUB_PREFIX = PREFIX + 'pub_';
+  const PROOF_PREFIX = PREFIX + 'proof_';
+  const RETIRED_PREFIX = PREFIX + 'retired_';
+  const MERGE_PREFIX = PREFIX + 'merge_';
+
+  // The alias-key suffix. The content script's copy must match byte-for-byte.
+  function nameKey(username) {
+    if (typeof username !== 'string' || !username) return null;
+    try { return encodeURIComponent(username.toLowerCase()); } catch (_) { return null; }
+  }
+  function validUserId(v) {
+    if (typeof v === 'boolean' || v === null || v === undefined) return null;
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  function validPublicId(v) {
+    return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+  }
+  // A sid is a bare encoded name (never contains ':') or a fork 'u:<identity>'.
+  function isValidSid(sid) {
+    if (typeof sid !== 'string' || !sid || sid.length > 160) return false;
+    if (sid.indexOf('/') !== -1 || /[\x00-\x1f\x7f]/.test(sid)) return false;
+    return sid.indexOf(':') === -1 || /^u:[A-Za-z0-9_-]+$/.test(sid);
+  }
+  function forkSid(userId, publicId) {
+    const p = validPublicId(publicId);
+    if (p) return 'u:' + p;
+    const u = validUserId(userId);
+    return u ? 'u:' + u : null;
+  }
+  function identityOf(rec) {
+    if (!rec || typeof rec !== 'object') return null;
+    const userId = validUserId(rec.userId);
+    if (!userId) return null;
+    return { userId: userId, publicId: validPublicId(rec.publicId) };
+  }
+  function publicIdsCompatible(a, b) {
+    const pa = validPublicId(a);
+    const pb = validPublicId(b);
+    return pa === null || pb === null || pa === pb;
+  }
+  function identityCompatible(a, b) {
+    const ia = identityOf(a);
+    const ib = identityOf(b);
+    if (!ia || !ib) return false;
+    return ia.userId === ib.userId && publicIdsCompatible(ia.publicId, ib.publicId);
+  }
+  function scopeKey(nk) { return SCOPE_PREFIX + nk; }
+  function uidKey(userId) { return UID_PREFIX + userId; }
+  function pubKey(publicId) { return PUB_PREFIX + publicId; }
+  function proofKey(nk) { return PROOF_PREFIX + nk; }
+  function retiredKey(deviceId) { return RETIRED_PREFIX + deviceId; }
+  function mergeKey(srcSid) { return MERGE_PREFIX + srcSid; }
+  function isRegistryKey(key) {
+    if (typeof key !== 'string') return false;
+    return key === ACTIVE_SCOPE_KEY || key === SCOPE_BOOT_KEY || key === COMBINE_PLAN_KEY ||
+      key.indexOf(SCOPE_PREFIX) === 0 || key.indexOf(UID_PREFIX) === 0 ||
+      key.indexOf(PUB_PREFIX) === 0 || key.indexOf(PROOF_PREFIX) === 0 ||
+      key.indexOf(RETIRED_PREFIX) === 0 || key.indexOf(MERGE_PREFIX) === 0;
+  }
+  // Combine winner rule for one game: src wins only when stamped and strictly
+  // newer under (updatedAt, deviceId); ties and stamps-less sources keep dst.
+  function lwwSrcWins(srcMeta, dstMeta) {
+    const stamped = function (m) {
+      return !!(m && typeof m === 'object' && Number.isFinite(m.updatedAt) && m.updatedAt > 0);
+    };
+    if (!stamped(srcMeta)) return false;
+    if (!stamped(dstMeta)) return true;
+    if (srcMeta.updatedAt !== dstMeta.updatedAt) return srcMeta.updatedAt > dstMeta.updatedAt;
+    return String(srcMeta.deviceId || '') > String(dstMeta.deviceId || '');
+  }
+  function accountGroupKey(account) {
+    try { return encodeURIComponent(decodeURIComponent(String(account)).toLowerCase()); }
+    catch (_) { return String(account).toLowerCase(); }
+  }
+  function displayNameFor(account) {
+    try { return decodeURIComponent(String(account)); } catch (_) { return String(account); }
+  }
+  function parseLogKey(key) {
+    if (typeof key !== 'string' || key.indexOf('bgd_qs_log_') !== 0) return null;
+    const rest = key.slice('bgd_qs_log_'.length);
+    let m = /^(.+)_(\d+)$/.exec(rest);
+    if (m) return { account: m[1], gameId: m[2] };
+    m = /^(\d+)$/.exec(rest);
+    if (m) return { account: '', gameId: m[1] };
+    return null;
+  }
+  // Account-bearing key -> {family, account, gameId?}. Null for globals,
+  // registry keys and the unscoped '' family (content-script migration owns it).
+  function parseAccountKey(key) {
+    if (typeof key !== 'string' || isRegistryKey(key)) return null;
+    let p = parseStarsKey(key);
+    if (p) return p.account ? { family: 'stars', account: p.account, gameId: p.gameId } : null;
+    p = parseLogKey(key);
+    if (p) return p.account ? { family: 'log', account: p.account, gameId: p.gameId } : null;
+    const restOf = function (prefix) {
+      return key.indexOf(prefix) === 0 ? key.slice(prefix.length) : null;
+    };
+    let rest = restOf(PREFIX + 'meta_');
+    if (rest !== null) {
+      const m = /^(.+)_(\d+)$/.exec(rest);
+      return m ? { family: 'meta', account: m[1], gameId: m[2] } : null;
+    }
+    const whole = [
+      [PREFIX + 'queue_', 'queue'],
+      [PREFIX + 'dev_', 'dev'],
+      [PREFIX + 'migrated_', 'migrated'],
+      [PREFIX + 'apply_', 'apply'],
+      [PREFIX + 'lastpull_', 'lastpull'],
+    ];
+    for (let i = 0; i < whole.length; i++) {
+      rest = restOf(whole[i][0]);
+      if (rest !== null) return rest ? { family: whole[i][1], account: rest } : null;
+    }
+    return null;
+  }
+
   function createStore(options) {
     const opts = options || {};
     const chromeApi = opts.chrome || (typeof chrome !== 'undefined' ? chrome : null);
@@ -303,16 +436,22 @@
     // getSession() returns null when no session was ever reported. A stored
     // record that lost its shape (foreign writer, partial write) also reads
     // as null so the engine falls back to legacy behavior instead of gating
-    // on garbage.
-    async function getSession() {
-      const items = await get(SESSION_KEY);
-      const value = items[SESSION_KEY];
+    // on garbage. The widened normalizer also carries sid (an SW-resolved
+    // display hint, never a gate input): a valid sid or null, garbage nulls.
+    // Older readers pick known fields and ignore sid, so the write is safe
+    // to roll back to.
+    function normalizeSessionValue(value) {
       if (!value || typeof value !== 'object' || typeof value.signedIn !== 'boolean') return null;
       return {
         username: typeof value.username === 'string' && value.username ? value.username : null,
         signedIn: value.signedIn,
         at: Number.isFinite(value.at) && value.at > 0 ? value.at : 0,
+        sid: isValidSid(value.sid) ? value.sid : null,
       };
+    }
+    async function getSession() {
+      const items = await get(SESSION_KEY);
+      return normalizeSessionValue(items[SESSION_KEY]);
     }
     function setSession(session) {
       const s = session || {};
@@ -320,6 +459,7 @@
         username: typeof s.username === 'string' && s.username ? s.username : null,
         signedIn: s.signedIn === true,
         at: Number.isFinite(s.at) && s.at > 0 ? s.at : now(),
+        sid: isValidSid(s.sid) ? s.sid : null,
       };
       return set({ [SESSION_KEY]: record });
     }
@@ -565,6 +705,1363 @@
       return out;
     }
 
+    /* ---------------- scope registry ---------------- */
+    // Lock ownership: caller-holds methods (planBind, commitBind,
+    // executeCombine) take no lock and may only run inside a registry lock the
+    // caller holds. Internal-lock methods take withRegistryLock themselves and
+    // share the snapshot helpers below; they must never call each other (the
+    // lock chains are not reentrant, so nesting queues forever).
+    function withRegistryLock(fn) {
+      return withLock('registry', fn);
+    }
+    function invalidIdentityError() {
+      return new Error('scope_invalid_identity');
+    }
+    function normalizeAliasEntry(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !isValidSid(raw.sid)) return null;
+      return {
+        sid: raw.sid,
+        userId: validUserId(raw.userId),
+        publicId: validPublicId(raw.publicId),
+        username: typeof raw.username === 'string' ? raw.username : '',
+        at: Number.isFinite(raw.at) && raw.at > 0 ? raw.at : 0,
+      };
+    }
+    function normalizeProofEntry(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+      const userId = validUserId(raw.userId);
+      if (!userId) return null;
+      const source = raw.source === 'bind' || raw.source === 'read' || raw.source === 'device'
+        ? raw.source : null;
+      if (!source) return null;
+      return {
+        userId: userId,
+        publicId: validPublicId(raw.publicId),
+        username: typeof raw.username === 'string' && raw.username ? raw.username : '',
+        at: Number.isFinite(raw.at) && raw.at > 0 ? raw.at : 0,
+        source: source,
+      };
+    }
+    function isUsableDeviceRecord(rec) {
+      return !!(rec && typeof rec === 'object' && !Array.isArray(rec) &&
+        validUserId(rec.userId) &&
+        typeof rec.deviceId === 'string' && rec.deviceId.length > 0 &&
+        typeof rec.username === 'string' && rec.username.length > 0 &&
+        Number.isFinite(rec.boundAt) && rec.boundAt > 0);
+    }
+    function collectDevices(all) {
+      const valid = [];
+      const invalid = [];
+      const prefix = PREFIX + 'dev_';
+      Object.keys(all).sort().forEach(function (k) {
+        if (k.indexOf(prefix) !== 0) return;
+        const sid = k.slice(prefix.length);
+        const rec = all[k];
+        if (isUsableDeviceRecord(rec)) {
+          valid.push({
+            sid: sid, record: rec,
+            userId: validUserId(rec.userId), publicId: validPublicId(rec.publicId),
+          });
+        } else {
+          invalid.push(sid);
+        }
+      });
+      return { valid: valid, invalid: invalid };
+    }
+    function candidateSidFor(devs, userId, publicId, all) {
+      const sids = devs.map(function (d) { return d.sid; }).sort();
+      if (sids.length === 1) return sids[0];
+      const bySid = {};
+      devs.forEach(function (d) { bySid[d.sid] = d; });
+      const idxOk = function (raw) {
+        return !!(raw && typeof raw === 'object' && sids.indexOf(raw.sid) !== -1 &&
+          validUserId(raw.userId) === userId && publicIdsCompatible(raw.publicId, publicId));
+      };
+      if (idxOk(all[uidKey(userId)])) return all[uidKey(userId)].sid;
+      if (publicId && idxOk(all[pubKey(publicId)])) return all[pubKey(publicId)].sid;
+      for (let i = 0; i < sids.length; i++) {
+        const nk = nameKey(bySid[sids[i]].record.username);
+        const alias = nk ? all[scopeKey(nk)] : null;
+        if (alias && alias.sid === sids[i]) return sids[i];
+      }
+      return sids[0];
+    }
+    // Identity groups over valid devices. A rowid-reuse userId (several distinct
+    // non-null publicIds) splits into one identity per publicId; the uid_ index
+    // then follows the latest boundAt device across the whole userId group.
+    function identityGroupsFromValid(valid, all) {
+      const byUser = {};
+      valid.forEach(function (d) {
+        (byUser[d.userId] = byUser[d.userId] || []).push(d);
+      });
+      const userGroups = [];
+      const identities = [];
+      const conflicts = [];
+      Object.keys(byUser).sort(function (a, b) { return Number(a) - Number(b); }).forEach(function (uk) {
+        const userId = Number(uk);
+        const devs = byUser[uk];
+        const pubs = {};
+        devs.forEach(function (d) { if (d.publicId) pubs[d.publicId] = true; });
+        const pubList = Object.keys(pubs).sort();
+        if (pubList.length > 1) {
+          let latest = devs[0];
+          devs.forEach(function (d) {
+            const cur = latest.record.boundAt;
+            if (d.record.boundAt > cur ||
+                (d.record.boundAt === cur && d.sid < latest.sid)) latest = d;
+          });
+          const subs = {};
+          devs.forEach(function (d) {
+            const key = d.publicId || '';
+            (subs[key] = subs[key] || []).push(d);
+          });
+          const subgroups = Object.keys(subs).sort().map(function (pk) {
+            const sub = subs[pk];
+            const id = {
+              userId: userId, publicId: pk || null, devs: sub,
+              sids: sub.map(function (d) { return d.sid; }).sort(),
+              candidateSid: candidateSidFor(sub, userId, pk || null, all),
+              conflict: sub.length > 1, rowidReuse: true,
+            };
+            identities.push(id);
+            if (id.conflict) conflicts.push({ userId: userId, publicId: id.publicId, sids: id.sids.slice() });
+            return id;
+          });
+          userGroups.push({ userId: userId, devs: devs, rowidReuse: true, subgroups: subgroups, uidCandidateSid: latest.sid, uidCandidateDev: latest });
+        } else {
+          const pub = pubList.length ? pubList[0] : null;
+          const id = {
+            userId: userId, publicId: pub, devs: devs,
+            sids: devs.map(function (d) { return d.sid; }).sort(),
+            candidateSid: candidateSidFor(devs, userId, pub, all),
+            conflict: devs.length > 1, rowidReuse: false,
+          };
+          identities.push(id);
+          if (id.conflict) conflicts.push({ userId: userId, publicId: pub, sids: id.sids.slice() });
+          const candDev = devs.filter(function (d) { return d.sid === id.candidateSid; })[0];
+          userGroups.push({ userId: userId, devs: devs, rowidReuse: false, subgroups: [id], uidCandidateSid: id.candidateSid, uidCandidateDev: candDev });
+        }
+      });
+      const conflictSids = new Set();
+      conflicts.forEach(function (c) { c.sids.forEach(function (s) { conflictSids.add(s); }); });
+      return { userGroups: userGroups, identities: identities, conflicts: conflicts, conflictSids: conflictSids };
+    }
+    function findInSnapshot(all, identity) {
+      const collected = collectDevices(all);
+      const matches = collected.valid.filter(function (d) {
+        return identityCompatible({ userId: d.userId, publicId: d.publicId }, identity);
+      });
+      if (matches.length !== 1) return null;
+      return { sid: matches[0].sid, record: matches[0].record };
+    }
+    function queuedAlias(all, setBatch, nk) {
+      const key = scopeKey(nk);
+      if (setBatch && setBatch[key]) return normalizeAliasEntry(setBatch[key]);
+      return normalizeAliasEntry(all[key]);
+    }
+
+    /* ---------------- registry reads (internal-lock) ---------------- */
+
+    function getScopeByName(username) {
+      return withRegistryLock(async function () {
+        const nk = nameKey(username);
+        if (!nk) return null;
+        const items = await get(scopeKey(nk));
+        const entry = normalizeAliasEntry(items[scopeKey(nk)]);
+        if (!entry) return null;
+        if (!entry.username) entry.username = String(username);
+        return entry;
+      });
+    }
+    function getUidScope(userId) {
+      return withRegistryLock(async function () {
+        const uid = validUserId(userId);
+        if (!uid) return null;
+        const items = await get(uidKey(uid));
+        return normalizeAliasEntry(items[uidKey(uid)]);
+      });
+    }
+    function getPubScope(publicId) {
+      return withRegistryLock(async function () {
+        const pid = validPublicId(publicId);
+        if (!pid) return null;
+        const items = await get(pubKey(pid));
+        return normalizeAliasEntry(items[pubKey(pid)]);
+      });
+    }
+    function findDeviceByIdentity(identity) {
+      return withRegistryLock(async function () {
+        const id = identityOf(identity);
+        if (!id) return null;
+        const all = await get(null);
+        return findInSnapshot(all, id);
+      });
+    }
+    function resolveScope(username, opts) {
+      return withRegistryLock(async function () {
+        const fallback = function (sid) {
+          return {
+            sid: sid, userId: null, publicId: null,
+            username: typeof username === 'string' ? username : '',
+            at: 0, source: 'fallback',
+          };
+        };
+        if (typeof username !== 'string' || !username) return fallback('');
+        const nk = nameKey(username);
+        let bare = '';
+        try { bare = encodeURIComponent(username); } catch (_) { bare = username; }
+        if (!nk) return fallback(bare);
+        const items = await get(scopeKey(nk));
+        const existing = normalizeAliasEntry(items[scopeKey(nk)]);
+        if (existing) {
+          return {
+            sid: existing.sid, userId: existing.userId, publicId: existing.publicId,
+            username: existing.username || username, at: existing.at, source: 'alias',
+          };
+        }
+        if (opts && opts.create === false) return fallback(bare);
+        const entry = { sid: bare, userId: null, publicId: null, username: username, at: now() };
+        await set({ [scopeKey(nk)]: entry });
+        return {
+          sid: bare, userId: null, publicId: null,
+          username: username, at: entry.at, source: 'fresh',
+        };
+      });
+    }
+    function getActiveScope() {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const direct = all[ACTIVE_SCOPE_KEY];
+        if (isValidSid(direct)) return direct;
+        const legacy = all[ACTIVE_KEY];
+        if (typeof legacy === 'string' && legacy) {
+          const nk = nameKey(displayNameFor(legacy));
+          const alias = nk ? normalizeAliasEntry(all[scopeKey(nk)]) : null;
+          if (alias) return alias.sid;
+          if (isValidSid(legacy)) return legacy;
+          if (all[devKey(legacy)]) return legacy;
+        }
+        return null;
+      });
+    }
+    function setActiveScope(sid) {
+      return withRegistryLock(async function () {
+        if (isValidSid(sid)) await set({ [ACTIVE_SCOPE_KEY]: sid });
+        else await remove(ACTIVE_SCOPE_KEY);
+      });
+    }
+    function getProof(username) {
+      return withRegistryLock(async function () {
+        const nk = nameKey(username);
+        if (!nk) return null;
+        const items = await get(proofKey(nk));
+        return normalizeProofEntry(items[proofKey(nk)]);
+      });
+    }
+    function setProof(proof) {
+      return withRegistryLock(async function () {
+        const p = proof || {};
+        const userId = validUserId(p.userId);
+        const nk = nameKey(p.username);
+        if (!userId || !nk) throw invalidIdentityError();
+        const source = p.source === 'read' || p.source === 'device' ? p.source : 'bind';
+        const record = {
+          userId: userId,
+          publicId: validPublicId(p.publicId),
+          username: p.username,
+          at: Number.isFinite(p.at) && p.at > 0 ? p.at : now(),
+          source: source,
+        };
+        await set({ [proofKey(nk)]: record });
+        return record;
+      });
+    }
+    function clearProof(username) {
+      return withRegistryLock(async function () {
+        const nk = nameKey(username);
+        if (!nk) return;
+        await remove(proofKey(nk));
+      });
+    }
+    function listParked() {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const out = [];
+        Object.keys(all).sort().forEach(function (k) {
+          if (k.indexOf(RETIRED_PREFIX) !== 0) return;
+          const park = all[k];
+          if (!park || typeof park !== 'object' || Array.isArray(park)) return;
+          out.push({
+            deviceId: k.slice(RETIRED_PREFIX.length),
+            sid: typeof park.sid === 'string' ? park.sid : '',
+            reason: typeof park.reason === 'string' && park.reason ? park.reason : 'superseded',
+            parkedAt: Number.isFinite(park.parkedAt) ? park.parkedAt : 0,
+            attempts: Number.isFinite(park.attempts) && park.attempts >= 0 ? Math.floor(park.attempts) : 0,
+            lastError: typeof park.lastError === 'string' ? park.lastError : null,
+            nextRetryAt: Number.isFinite(park.nextRetryAt) ? park.nextRetryAt : 0,
+            record: park.record || null,
+          });
+        });
+        return out;
+      });
+    }
+    function listScopes() {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const collected = collectDevices(all);
+        const groups = identityGroupsFromValid(collected.valid, all);
+        const devBySid = {};
+        collected.valid.forEach(function (d) { devBySid[d.sid] = d; });
+        const aliasBySid = {};
+        const indexBySid = {};
+        const journalSids = new Set();
+        Object.keys(all).sort().forEach(function (k) {
+          if (k.indexOf(SCOPE_PREFIX) === 0) {
+            const a = normalizeAliasEntry(all[k]);
+            if (a && !aliasBySid[a.sid]) aliasBySid[a.sid] = a;
+          } else if (k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
+            const e = normalizeAliasEntry(all[k]);
+            if (e) indexBySid[e.sid] = e;
+          } else if (k.indexOf(MERGE_PREFIX) === 0) {
+            journalSids.add(k.slice(MERGE_PREFIX.length));
+            const j = all[k];
+            if (j && typeof j === 'object' && typeof j.dstSid === 'string') journalSids.add(j.dstSid);
+          }
+        });
+        const sids = new Set();
+        Object.keys(all).forEach(function (k) {
+          const p = parseAccountKey(k);
+          if (p) sids.add(p.account);
+        });
+        return Array.from(sids).sort().map(function (sid) {
+          let stars = 0;
+          let meta = 0;
+          Object.keys(all).forEach(function (k) {
+            const ps = parseStarsKey(k);
+            if (ps && ps.account === sid) stars++;
+          });
+          const metaPrefix = PREFIX + 'meta_' + sid + '_';
+          Object.keys(all).forEach(function (k) {
+            if (k.indexOf(metaPrefix) === 0 && /^\d+$/.test(k.slice(metaPrefix.length))) meta++;
+          });
+          const q = all[queueKey(sid)];
+          const qmap = q && typeof q === 'object' && !Array.isArray(q) ? q : {};
+          let queuedLive = 0;
+          let queuedDead = 0;
+          Object.keys(qmap).forEach(function (g) {
+            if (qmap[g] && qmap[g].dead === true) queuedDead++;
+            else queuedLive++;
+          });
+          const lp = all[lastPullKey(sid)];
+          const lastPullServerAt = lp && typeof lp === 'object' && Number.isFinite(lp.serverAt) && lp.serverAt > 0
+            ? lp.serverAt : 0;
+          const dev = devBySid[sid] || null;
+          const orphan = !dev && !aliasBySid[sid] && !indexBySid[sid] && !journalSids.has(sid);
+          return {
+            sid: sid,
+            usernameHint: dev ? dev.record.username : (aliasBySid[sid] ? (aliasBySid[sid].username || sid) : sid),
+            userId: dev ? dev.userId : (indexBySid[sid] ? indexBySid[sid].userId : (aliasBySid[sid] ? aliasBySid[sid].userId : null)),
+            publicId: dev ? dev.publicId : (indexBySid[sid] ? indexBySid[sid].publicId : (aliasBySid[sid] ? aliasBySid[sid].publicId : null)),
+            deviceId: dev ? dev.record.deviceId : null,
+            stars: stars,
+            meta: meta,
+            queuedLive: queuedLive,
+            queuedDead: queuedDead,
+            lastPullServerAt: lastPullServerAt,
+            migrated: all[migratedKey(sid)] === true,
+            orphan: orphan,
+            conflict: groups.conflictSids.has(sid),
+          };
+        });
+      });
+    }
+    // Reuse is allowed only when alias, both indexes (when known), the live
+    // device record, the server URL, the freshness window and the park and
+    // conflict checks all agree; any disagreement mints fresh. A future stamp
+    // counts as stale so a moved clock cannot extend trust.
+    function pickReuseDevice(username, serverUrl) {
+      return withRegistryLock(async function () {
+        const deny = function (reason) { return { reuse: false, reason: reason }; };
+        const nk = nameKey(username);
+        if (!nk) return deny('no_alias');
+        const all = await get(null);
+        const alias = normalizeAliasEntry(all[scopeKey(nk)]);
+        if (!alias || !alias.userId) return deny('no_alias');
+        const uidIdx = normalizeAliasEntry(all[uidKey(alias.userId)]);
+        if (!uidIdx || uidIdx.sid !== alias.sid) return deny('index_mismatch');
+        if (alias.publicId) {
+          const pubIdx = normalizeAliasEntry(all[pubKey(alias.publicId)]);
+          if (!pubIdx || pubIdx.sid !== alias.sid) return deny('index_mismatch');
+        }
+        const devRaw = all[devKey(alias.sid)];
+        if (!isUsableDeviceRecord(devRaw)) return deny('no_device');
+        if (validUserId(devRaw.userId) !== alias.userId) return deny('no_device');
+        if (!publicIdsCompatible(devRaw.publicId, alias.publicId)) return deny('no_device');
+        if (alias.publicId && uidIdx.publicId && uidIdx.publicId !== alias.publicId) return deny('index_mismatch');
+        if (devRaw.serverUrl !== serverUrl) return deny('server_mismatch');
+        const stamp = Math.max(alias.at || 0, devRaw.boundAt || 0);
+        const age = now() - stamp;
+        if (!(age >= 0 && age <= REUSE_MAX_AGE_MS)) return deny('stale_alias');
+        const park = all[retiredKey(devRaw.deviceId)];
+        if (park && typeof park === 'object' &&
+            (park.reason === 'superseded' || park.reason === 'combine')) return deny('parked');
+        const collected = collectDevices(all);
+        const others = collected.valid.filter(function (d) {
+          return d.sid !== alias.sid &&
+            identityCompatible({ userId: d.userId, publicId: d.publicId }, { userId: alias.userId, publicId: alias.publicId });
+        });
+        if (others.length) return deny('conflict');
+        return {
+          reuse: true, deviceId: devRaw.deviceId, sid: alias.sid,
+          userId: alias.userId, reason: 'ok',
+        };
+      });
+    }
+
+    /* ---------------- registry writes (internal-lock) ---------------- */
+
+    function parkDevice(sid, reason) {
+      return withRegistryLock(async function () {
+        if (!isValidSid(sid)) return null;
+        const k = devKey(sid);
+        const items = await get(k);
+        const rec = items[k];
+        if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
+        const why = ['superseded', 'disconnect', 'combine', 'conflict'].indexOf(reason) !== -1
+          ? reason : 'superseded';
+        const t = now();
+        const park = {
+          record: JSON.parse(JSON.stringify(rec)), sid: sid, reason: why,
+          parkedAt: t, attempts: 0, lastError: null, nextRetryAt: t,
+        };
+        await set({ [retiredKey(rec.deviceId)]: park });
+        return park;
+      });
+    }
+    function removePark(deviceId) {
+      return withRegistryLock(async function () {
+        if (typeof deviceId !== 'string' || !deviceId) return;
+        await remove(retiredKey(deviceId));
+      });
+    }
+    function updateParkAttempt(deviceId, patch) {
+      return withRegistryLock(async function () {
+        if (typeof deviceId !== 'string' || !deviceId) return null;
+        const k = retiredKey(deviceId);
+        const items = await get(k);
+        const park = items[k];
+        if (!park || typeof park !== 'object' || Array.isArray(park)) return null;
+        park.attempts = (Number.isFinite(park.attempts) && park.attempts >= 0 ? Math.floor(park.attempts) : 0) + 1;
+        if (patch && Object.prototype.hasOwnProperty.call(patch, 'lastError')) {
+          park.lastError = patch.lastError === null || patch.lastError === undefined
+            ? null : String(patch.lastError);
+        }
+        if (patch && Number.isFinite(patch.nextRetryAt)) park.nextRetryAt = patch.nextRetryAt;
+        await set({ [k]: park });
+        return park;
+      });
+    }
+    function repointAlias(username, identity) {
+      return withRegistryLock(async function () {
+        const id = identityOf(identity);
+        const nk = nameKey(username);
+        if (!id || !nk) throw invalidIdentityError();
+        const all = await get(null);
+        const found = findInSnapshot(all, id);
+        if (!found) throw new Error('scope_not_found');
+        const t = now();
+        const entry = {
+          sid: found.sid, userId: id.userId, publicId: id.publicId,
+          username: typeof found.record.username === 'string' && found.record.username
+            ? found.record.username : username,
+          at: t,
+        };
+        const batch = {};
+        batch[scopeKey(nk)] = entry;
+        batch[uidKey(id.userId)] = entry;
+        if (id.publicId) batch[pubKey(id.publicId)] = entry;
+        const active = all[ACTIVE_KEY];
+        if (typeof active === 'string' && active) {
+          const ank = nameKey(displayNameFor(active));
+          const cur = ank ? normalizeAliasEntry(all[scopeKey(ank)]) : null;
+          if (cur && cur.sid === found.sid) {
+            batch[ACTIVE_KEY] = encodeURIComponent(username);
+            batch[ACTIVE_SCOPE_KEY] = found.sid;
+          }
+        }
+        await set(batch);
+        return found.sid;
+      });
+    }
+    // Storage steps for a finished revoke/disconnect/401: clear the session
+    // sid hint when it named this sid, then remove the device slot and any
+    // active pointer still naming it. Index and alias stay as sid memory.
+    function clearBindingLocal(sid) {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const rec = all[devKey(sid)] || null;
+        const sess = normalizeSessionValue(all[SESSION_KEY]);
+        if (sess && sess.sid === sid) {
+          await set({
+            [SESSION_KEY]: {
+              username: sess.username, signedIn: sess.signedIn, at: sess.at, sid: null,
+            },
+          });
+        }
+        const removals = [devKey(sid)];
+        if (all[ACTIVE_SCOPE_KEY] === sid) {
+          removals.push(ACTIVE_SCOPE_KEY);
+          if (rec && typeof rec.username === 'string' &&
+              all[ACTIVE_KEY] === encodeURIComponent(rec.username)) {
+            removals.push(ACTIVE_KEY);
+          }
+        }
+        const pending = all[PENDING_KEY];
+        if (rec && pending && pending.deviceId === rec.deviceId) removals.push(PENDING_KEY);
+        await remove(removals);
+        return rec;
+      });
+    }
+
+    /* ---------------- bind planning (caller-holds: no lock taken) ---------------- */
+    // Canonical pick: a compatible index wins (rename keeps its sid); else a
+    // pre-bind or same-identity alias adopts its sid; else a first bind with no
+    // history adopts the bare encoded name; anything else forks. Invalid
+    // identity throws scope_invalid_identity before any write.
+    async function planBind(input) {
+      const verified = (input && input.verified) || {};
+      const device = (input && input.device) || {};
+      const userId = validUserId(verified.userId);
+      const pubRaw = verified.publicId;
+      const publicId = pubRaw === undefined || pubRaw === null ? null : validPublicId(pubRaw);
+      const username = typeof verified.username === 'string' && verified.username ? verified.username : null;
+      const deviceId = typeof device.deviceId === 'string' && device.deviceId ? device.deviceId : null;
+      const serverUrl = typeof device.serverUrl === 'string' && device.serverUrl ? device.serverUrl : null;
+      if (!userId || (pubRaw !== undefined && pubRaw !== null && !publicId) ||
+          !username || !deviceId || !serverUrl) {
+        throw invalidIdentityError();
+      }
+      const nk = nameKey(username);
+      if (!nk) throw invalidIdentityError();
+      const t = now();
+      const keys = [scopeKey(nk), uidKey(userId)];
+      if (publicId) keys.push(pubKey(publicId));
+      const items = await get(keys);
+      const alias = normalizeAliasEntry(items[scopeKey(nk)]);
+      const uidIdx = normalizeAliasEntry(items[uidKey(userId)]);
+      const pubIdx = publicId ? normalizeAliasEntry(items[pubKey(publicId)]) : null;
+      let canonicalSid = null;
+      const idxEntry = pubIdx || uidIdx;
+      if (idxEntry && idxEntry.sid &&
+          identityCompatible(idxEntry, { userId: userId, publicId: publicId })) {
+        canonicalSid = idxEntry.sid;
+      } else if (alias && alias.userId === null) {
+        canonicalSid = alias.sid;
+      } else if (alias && alias.userId === userId && publicIdsCompatible(alias.publicId, publicId)) {
+        canonicalSid = alias.sid;
+      } else if (!alias && !uidIdx && !pubIdx) {
+        canonicalSid = encodeURIComponent(username);
+      } else {
+        canonicalSid = forkSid(userId, publicId);
+      }
+      const isFork = canonicalSid.indexOf('u:') === 0;
+      const devItems = await get(devKey(canonicalSid));
+      const existingDev = devItems[devKey(canonicalSid)];
+      let superseded = null;
+      if (existingDev && typeof existingDev === 'object' && !Array.isArray(existingDev) &&
+          typeof existingDev.deviceId === 'string' && existingDev.deviceId &&
+          existingDev.deviceId !== deviceId) {
+        superseded = { sid: canonicalSid, deviceId: existingDev.deviceId };
+      }
+      const session = await getSession();
+      const sessionMatch = !!(session && session.signedIn && session.username &&
+        session.username.toLowerCase() === username.toLowerCase());
+      const newRecord = {
+        userId: userId, publicId: publicId, username: username,
+        deviceId: deviceId, serverUrl: serverUrl, boundAt: t,
+      };
+      const batch = {};
+      batch[devKey(canonicalSid)] = newRecord;
+      const idxEntryOut = {
+        sid: canonicalSid, userId: userId, publicId: publicId, username: username, at: t,
+      };
+      batch[uidKey(userId)] = idxEntryOut;
+      if (publicId) batch[pubKey(publicId)] = idxEntryOut;
+      batch[scopeKey(nk)] = idxEntryOut;
+      batch[proofKey(nk)] = {
+        userId: userId, publicId: publicId, username: username, at: t, source: 'bind',
+      };
+      batch[ACTIVE_SCOPE_KEY] = canonicalSid;
+      batch[ACTIVE_KEY] = encodeURIComponent(username);
+      if (sessionMatch) {
+        batch[SESSION_KEY] = {
+          username: session.username, signedIn: true,
+          at: session.at > 0 ? session.at : t, sid: canonicalSid,
+        };
+      }
+      return {
+        canonicalSid: canonicalSid, isFork: isFork, adopt: !isFork,
+        superseded: superseded, newRecord: newRecord, batch: batch,
+        userId: userId, publicId: publicId, username: username, nameKey: nk,
+        deviceId: deviceId, serverUrl: serverUrl, sessionMatch: sessionMatch, at: t,
+      };
+    }
+    // Caller holds pending wrapping registry and has parked any superseded
+    // slot occupant; the park assert keeps that order honest.
+    async function commitBind(plan) {
+      if (!plan || !plan.canonicalSid || !plan.batch) throw new Error('scope_batch_failed');
+      if (plan.superseded) {
+        const items = await get(retiredKey(plan.superseded.deviceId));
+        if (!items[retiredKey(plan.superseded.deviceId)]) throw new Error('scope_batch_failed');
+      }
+      await set(plan.batch);
+      await remove(PENDING_KEY);
+      return { sid: plan.canonicalSid, supersededParked: !!plan.superseded };
+    }
+
+    /* ---------------- combine (caller-holds phases P1-P9) ---------------- */
+
+    function mergeQueueMaps(srcQ, dstQ) {
+      const src = srcQ && typeof srcQ === 'object' && !Array.isArray(srcQ) ? srcQ : {};
+      const dst = dstQ && typeof dstQ === 'object' && !Array.isArray(dstQ) ? dstQ : {};
+      const num = function (v) { return Number.isFinite(v) ? v : 0; };
+      const out = {};
+      const games = new Set(Object.keys(src).concat(Object.keys(dst)));
+      games.forEach(function (g) {
+        const eS = src[g];
+        const eD = dst[g];
+        if (!eS) { out[g] = Object.assign({}, eD); return; }
+        if (!eD) { out[g] = Object.assign({}, eS); return; }
+        let winner = eD;
+        let loser = eS;
+        const srcNewer = num(eS.updatedAt) > num(eD.updatedAt) ||
+          (num(eS.updatedAt) === num(eD.updatedAt) &&
+            String(eS.deviceId || '') > String(eD.deviceId || ''));
+        if (srcNewer) { winner = eS; loser = eD; }
+        const merged = Object.assign({}, winner);
+        if (eS.stars === eD.stars && eS.updatedAt === eD.updatedAt) {
+          merged.attempts = Math.max(num(eS.attempts), num(eD.attempts));
+        }
+        out[g] = merged;
+        void loser;
+      });
+      return out;
+    }
+    function computeCombinePreview(all, srcSid, dstSid) {
+      if (!isValidSid(srcSid) || !isValidSid(dstSid)) return { error: 'combine_not_found' };
+      if (srcSid === dstSid) return { error: 'combine_same_scope' };
+      const exists = function (sid) {
+        return Object.keys(all).some(function (k) {
+          const p = parseAccountKey(k);
+          return !!(p && p.account === sid);
+        });
+      };
+      if (!exists(srcSid) || !exists(dstSid)) return { error: 'combine_not_found' };
+      const srcId = identityOf(all[devKey(srcSid)]);
+      const dstId = identityOf(all[devKey(dstSid)]);
+      let kase = null;
+      if (!srcId && dstId) kase = 'A';
+      else if (srcId && dstId) {
+        if (!identityCompatible(srcId, dstId)) return { error: 'combine_cross_account' };
+        kase = 'B';
+      } else if (srcId && !dstId) kase = 'C';
+      else kase = 'E';
+      let games = 0;
+      let conflictsNoStamp = 0;
+      Object.keys(all).forEach(function (k) {
+        const ps = parseStarsKey(k);
+        if (!ps || ps.account !== srcSid) return;
+        const g = ps.gameId;
+        const sMeta = all[metaKey(srcSid, g)] || null;
+        const dMeta = all[metaKey(dstSid, g)] || null;
+        const dstHas = all[starsKey(dstSid, g)] !== undefined;
+        if (lwwSrcWins(sMeta, dMeta)) games++;
+        else if (!(sMeta && Number.isFinite(sMeta.updatedAt) && sMeta.updatedAt > 0) && dstHas) {
+          conflictsNoStamp++;
+        }
+      });
+      const mergedQ = mergeQueueMaps(all[queueKey(srcSid)], all[queueKey(dstSid)]);
+      const queueLive = Object.keys(mergedQ).filter(function (g) {
+        return !(mergedQ[g] && mergedQ[g].dead === true);
+      }).length;
+      if (queueLive > 5000) return { error: 'combine_queue_cap' };
+      return {
+        case: kase,
+        srcUserId: srcId ? srcId.userId : null,
+        srcPublicId: srcId ? srcId.publicId : null,
+        dstUserId: dstId ? dstId.userId : null,
+        dstPublicId: dstId ? dstId.publicId : null,
+        counts: { games: games, conflictsNoStamp: conflictsNoStamp, queueLive: queueLive },
+        deviceAction: { A: 'keep_dst', B: 'park_src', C: 'move_device', E: 'none' }[kase],
+      };
+    }
+    function previewCombine(srcSid, dstSid) {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const prev = computeCombinePreview(all, srcSid, dstSid);
+        if (prev.error) return prev;
+        const plan = {
+          srcSid: srcSid, dstSid: dstSid,
+          srcUserId: prev.srcUserId, srcPublicId: prev.srcPublicId,
+          dstUserId: prev.dstUserId, dstPublicId: prev.dstPublicId,
+          case: prev.case, counts: prev.counts, deviceAction: prev.deviceAction,
+          createdAt: now(),
+        };
+        await set({ [COMBINE_PLAN_KEY]: plan });
+        return plan;
+      });
+    }
+    function normalizeJournal(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+      if (typeof raw.dstSid !== 'string' || !raw.dstSid) return null;
+      return {
+        dstSid: raw.dstSid,
+        phase: typeof raw.phase === 'string' ? raw.phase : 'copying',
+        switched: raw.switched === true,
+        srcUserId: validUserId(raw.srcUserId),
+        srcPublicId: validPublicId(raw.srcPublicId),
+        dstUserId: validUserId(raw.dstUserId),
+        dstPublicId: validPublicId(raw.dstPublicId),
+        parkedDeviceId: typeof raw.parkedDeviceId === 'string' && raw.parkedDeviceId ? raw.parkedDeviceId : null,
+        counts: raw.counts && typeof raw.counts === 'object' ? raw.counts : null,
+        at: Number.isFinite(raw.at) && raw.at > 0 ? raw.at : 0,
+        updatedAt: Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? raw.updatedAt : 0,
+      };
+    }
+    // Phases P1-P9. Caller holds the registry lock; the engine pause lives in
+    // the SW wrapper (hooks), never in the store. Copying is idempotent, so a
+    // crashed run resumes by re-running to completion.
+    async function executeCombine(planArg, hooks) {
+      hooks = hooks || {};
+      if (!planArg || !isValidSid(planArg.srcSid) || !isValidSid(planArg.dstSid)) {
+        throw new Error('combine_not_found');
+      }
+      const srcSid = planArg.srcSid;
+      const dstSid = planArg.dstSid;
+      if (srcSid === dstSid) throw new Error('combine_same_scope');
+      if (planArg.createdAt && now() - planArg.createdAt > 10 * 60 * 1000) {
+        throw new Error('combine_plan_stale');
+      }
+      let all = await get(null);
+      const prev = computeCombinePreview(all, srcSid, dstSid);
+      if (prev.error) throw new Error(prev.error);
+      if (planArg.counts &&
+          (planArg.counts.games !== prev.counts.games ||
+           planArg.counts.conflictsNoStamp !== prev.counts.conflictsNoStamp ||
+           planArg.counts.queueLive !== prev.counts.queueLive)) {
+        throw new Error('combine_plan_stale');
+      }
+      const kase = prev.case;
+      const counts = prev.counts;
+      const t0 = now();
+      const journal = {
+        dstSid: dstSid, phase: 'copying', switched: false,
+        srcUserId: prev.srcUserId, srcPublicId: prev.srcPublicId,
+        dstUserId: prev.dstUserId, dstPublicId: prev.dstPublicId,
+        parkedDeviceId: null, counts: counts, at: t0, updatedAt: t0,
+      };
+      const writeJournal = async function (phase, extra) {
+        journal.phase = phase;
+        journal.updatedAt = now();
+        if (extra) Object.assign(journal, extra);
+        await set({ [mergeKey(srcSid)]: Object.assign({}, journal) });
+      };
+      await writeJournal('copying');
+      // P2: copy per game, winners via apply() so echo suppression works.
+      const snapshot = {};
+      const srcStars0 = await listStars(srcSid);
+      const gameIds = Object.keys(srcStars0).sort(function (a, b) { return Number(a) - Number(b); });
+      for (let i = 0; i < gameIds.length; i++) {
+        const g = gameIds[i];
+        const sStars = srcStars0[g];
+        const sMeta = await getMeta(srcSid, g);
+        const dMeta = await getMeta(dstSid, g);
+        snapshot[g] = {
+          stars: sStars,
+          updatedAt: sMeta && Number.isFinite(sMeta.updatedAt) ? sMeta.updatedAt : 0,
+        };
+        if (lwwSrcWins(sMeta, dMeta)) {
+          await apply(dstSid, g, sStars, {
+            updatedAt: sMeta.updatedAt,
+            deviceId: sMeta.deviceId || 'combine',
+            syncedAt: sMeta.syncedAt !== undefined ? sMeta.syncedAt : null,
+          });
+        }
+      }
+      const srcQ0 = await getQueue(srcSid);
+      const srcQKeys = Object.keys(srcQ0).sort(function (a, b) { return Number(a) - Number(b); });
+      for (let i = 0; i < srcQKeys.length; i++) {
+        const g = srcQKeys[i];
+        const e = srcQ0[g];
+        if (!e || e.stars !== 0) continue;
+        const dstStars = await getStars(dstSid, g);
+        if (dstStars === undefined) continue;
+        const dMeta = await getMeta(dstSid, g);
+        if (lwwSrcWins({ updatedAt: e.updatedAt, deviceId: e.deviceId }, dMeta)) {
+          await apply(dstSid, g, 0, {
+            updatedAt: e.updatedAt, deviceId: e.deviceId || 'combine', syncedAt: null,
+          });
+          snapshot[g] = { stars: 0, updatedAt: e.updatedAt };
+        }
+      }
+      all = await get(null);
+      const logKeys = Object.keys(all).filter(function (k) {
+        const p = parseLogKey(k);
+        return !!(p && p.account === srcSid);
+      }).sort();
+      for (let i = 0; i < logKeys.length; i++) {
+        const p = parseLogKey(logKeys[i]);
+        const dk = logKey(dstSid, p.gameId);
+        if (all[dk] === undefined) await set({ [dk]: all[logKeys[i]] });
+      }
+      // P3: queue union, migrated OR, lastpull pair with greater serverAt.
+      const srcQ = await getQueue(srcSid);
+      const dstQ = await getQueue(dstSid);
+      const merged = mergeQueueMaps(srcQ, dstQ);
+      await withLock('queue:' + dstSid, async function () {
+        const batch = {};
+        batch[queueKey(dstSid)] = merged;
+        const srcMig = await isMigrated(srcSid);
+        const dstMig = await isMigrated(dstSid);
+        if (srcMig || dstMig) batch[migratedKey(dstSid)] = true;
+        const sLp = await getLastPullMeta(srcSid);
+        const dLp = await getLastPullMeta(dstSid);
+        if (sLp.serverAt > dLp.serverAt) {
+          batch[lastPullKey(dstSid)] = { serverAt: sLp.serverAt, wallAt: sLp.wallAt };
+        }
+        await set(batch);
+      });
+      // P4
+      await writeJournal('copied');
+      // P5: case B parks the source device verbatim before its slot is freed.
+      let parkedDeviceId = null;
+      let parkRecord = null;
+      if (kase === 'B') {
+        const srcDev = await getDevice(srcSid);
+        if (srcDev && srcDev.deviceId) {
+          parkRecord = {
+            record: JSON.parse(JSON.stringify(srcDev)), sid: srcSid,
+            reason: 'combine', parkedAt: now(), attempts: 0, lastError: null, nextRetryAt: now(),
+          };
+          await set({ [retiredKey(srcDev.deviceId)]: parkRecord });
+          parkedDeviceId = srcDev.deviceId;
+          await writeJournal('copied', { parkedDeviceId: parkedDeviceId });
+        }
+      }
+      // P6: the switch is one set batch; the alias never points at a
+      // half-copied scope because this runs only after copied.
+      const switchAt = now();
+      const moveDev = kase === 'C' ? await getDevice(srcSid) : null;
+      const dstDev = kase === 'C' ? moveDev : await getDevice(dstSid);
+      const dstIdentity = identityOf(dstDev);
+      all = await get(null);
+      const switchBatch = {};
+      Object.keys(all).forEach(function (k) {
+        if (k.indexOf(SCOPE_PREFIX) !== 0) return;
+        const a = normalizeAliasEntry(all[k]);
+        if (a && a.sid === srcSid) {
+          switchBatch[k] = {
+            sid: dstSid,
+            userId: dstIdentity ? dstIdentity.userId : a.userId,
+            publicId: dstIdentity ? dstIdentity.publicId : a.publicId,
+            username: a.username, at: switchAt,
+          };
+        }
+      });
+      if (dstIdentity) {
+        const idx = {
+          sid: dstSid, userId: dstIdentity.userId, publicId: dstIdentity.publicId,
+          username: dstDev && dstDev.username ? dstDev.username : displayNameFor(dstSid),
+          at: switchAt,
+        };
+        switchBatch[uidKey(dstIdentity.userId)] = idx;
+        if (dstIdentity.publicId) switchBatch[pubKey(dstIdentity.publicId)] = idx;
+      }
+      if (kase === 'C' && moveDev) {
+        switchBatch[devKey(dstSid)] = moveDev;
+        if (dstSid.indexOf(':') === -1 && dstIdentity) {
+          const nk = nameKey(displayNameFor(dstSid));
+          if (nk) {
+            switchBatch[scopeKey(nk)] = {
+              sid: dstSid, userId: dstIdentity.userId, publicId: dstIdentity.publicId,
+              username: displayNameFor(dstSid), at: switchAt,
+            };
+          }
+        }
+      }
+      if (all[ACTIVE_SCOPE_KEY] === srcSid) {
+        switchBatch[ACTIVE_SCOPE_KEY] = dstSid;
+        const disp = dstDev && dstDev.username ? dstDev.username : displayNameFor(dstSid);
+        switchBatch[ACTIVE_KEY] = encodeURIComponent(disp);
+      }
+      const sessNow = normalizeSessionValue(all[SESSION_KEY]);
+      if (sessNow && sessNow.sid === srcSid) {
+        switchBatch[SESSION_KEY] = {
+          username: sessNow.username, signedIn: sessNow.signedIn, at: sessNow.at, sid: dstSid,
+        };
+      }
+      journal.switched = true;
+      switchBatch[mergeKey(srcSid)] = Object.assign({}, journal, {
+        phase: 'cleanup', switched: true, parkedDeviceId: parkedDeviceId, updatedAt: switchAt,
+      });
+      await set(switchBatch);
+      // P7: compare-before-delete per game; a late source write inside the
+      // pass is re-copied (bounded passes), never silently dropped.
+      const firstRemove = [
+        queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid),
+      ];
+      if (kase === 'B' || kase === 'C') firstRemove.push(devKey(srcSid));
+      await remove(firstRemove);
+      let remaining = Object.keys(snapshot).sort(function (a, b) { return Number(a) - Number(b); });
+      let passes = 0;
+      while (remaining.length) {
+        passes++;
+        const changed = [];
+        for (let i = 0; i < remaining.length; i++) {
+          const g = remaining[i];
+          const curStars = await getStars(srcSid, g);
+          if (curStars === undefined) continue;
+          const curMeta = await getMeta(srcSid, g);
+          const curUpd = curMeta && Number.isFinite(curMeta.updatedAt) ? curMeta.updatedAt : 0;
+          const snap = snapshot[g];
+          if (snap && snap.stars === curStars && snap.updatedAt === curUpd) continue;
+          const dMeta = await getMeta(dstSid, g);
+          if (lwwSrcWins(curMeta, dMeta) && curStars !== 0) {
+            await apply(dstSid, g, curStars, {
+              updatedAt: curMeta.updatedAt,
+              deviceId: curMeta.deviceId || 'combine', syncedAt: null,
+            });
+          }
+          snapshot[g] = { stars: curStars, updatedAt: curUpd };
+          changed.push(g);
+        }
+        const stable = remaining.filter(function (g) { return changed.indexOf(g) === -1; });
+        if (stable.length) {
+          const keys = [];
+          stable.forEach(function (g) {
+            keys.push(starsKey(srcSid, g));
+            keys.push(metaKey(srcSid, g));
+            keys.push(logKey(srcSid, g));
+          });
+          for (let i = 0; i < keys.length; i += 500) {
+            await remove(keys.slice(i, i + 500));
+          }
+        }
+        remaining = changed;
+        if (remaining.length && passes >= 3) {
+          await writeJournal('copying', { switched: true, parkedDeviceId: parkedDeviceId });
+          throw new Error('combine_cleanup_failed');
+        }
+      }
+      all = await get(null);
+      const leftoverLog = Object.keys(all).filter(function (k) {
+        const p = parseLogKey(k);
+        return !!(p && p.account === srcSid);
+      });
+      for (let i = 0; i < leftoverLog.length; i += 500) {
+        await remove(leftoverLog.slice(i, i + 500));
+      }
+      // P8: revoke the parked source device signed by the survivor.
+      let revokePending = false;
+      if (parkedDeviceId) {
+        if (typeof hooks.revokeParked === 'function') {
+          try {
+            const signer = await getDevice(dstSid);
+            const r = await hooks.revokeParked(parkRecord, signer);
+            if (r && r.ok) await remove(retiredKey(parkedDeviceId));
+            else revokePending = true;
+          } catch (_) {
+            revokePending = true;
+          }
+        } else {
+          revokePending = true;
+        }
+      }
+      // P9
+      await set({
+        [mergeKey(srcSid)]: Object.assign({}, journal, {
+          phase: 'done', switched: true, parkedDeviceId: parkedDeviceId,
+          at: now(), updatedAt: now(),
+        }),
+      });
+      return {
+        merged: counts.games, conflictsNoStamp: counts.conflictsNoStamp,
+        queueLive: counts.queueLive, parkedDeviceId: parkedDeviceId,
+        revokePending: revokePending, case: kase,
+      };
+    }
+    function resumeCombine(srcSid, hooks) {
+      return withRegistryLock(async function () {
+        const items = await get(mergeKey(srcSid));
+        const j = normalizeJournal(items[mergeKey(srcSid)]);
+        if (!j) return { error: 'combine_not_found' };
+        if (j.phase === 'done') {
+          // A late source write inside the GC window still re-copies; after
+          // the window the journal is swept and the family surfaces as an
+          // orphan in listScopes instead of being deleted here.
+          const all = await get(null);
+          const reappeared = Object.keys(all).some(function (k) {
+            const p = parseAccountKey(k);
+            return !!(p && p.account === srcSid);
+          });
+          if (!reappeared) return { ok: true, done: true };
+        }
+        const plan = {
+          srcSid: srcSid, dstSid: j.dstSid,
+          srcUserId: j.srcUserId, srcPublicId: j.srcPublicId,
+          dstUserId: j.dstUserId, dstPublicId: j.dstPublicId,
+          createdAt: now(),
+        };
+        return executeCombine(plan, hooks || {});
+      });
+    }
+    function discardCombine(srcSid) {
+      return withRegistryLock(async function () {
+        await remove(mergeKey(srcSid));
+        const items = await get(COMBINE_PLAN_KEY);
+        const plan = items[COMBINE_PLAN_KEY];
+        if (plan && typeof plan === 'object' && plan.srcSid === srcSid) {
+          await remove(COMBINE_PLAN_KEY);
+        }
+        return { ok: true };
+      });
+    }
+    function getCombineJournal(srcSid) {
+      return withRegistryLock(async function () {
+        const items = await get(mergeKey(srcSid));
+        return normalizeJournal(items[mergeKey(srcSid)]);
+      });
+    }
+    function listCombineJournals() {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const out = [];
+        Object.keys(all).sort().forEach(function (k) {
+          if (k.indexOf(MERGE_PREFIX) !== 0) return;
+          const j = normalizeJournal(all[k]);
+          if (j) out.push(Object.assign({ srcSid: k.slice(MERGE_PREFIX.length) }, j));
+        });
+        return out;
+      });
+    }
+
+    /* ---------------- adoption + repair (internal-lock) ---------------- */
+
+    function adoptionWrites(all, setBatch, report) {
+      const groups = {};
+      Object.keys(all).forEach(function (k) {
+        const p = parseAccountKey(k);
+        if (!p) return;
+        if (p.account.indexOf(':') !== -1) return; // fork sids are repair's job
+        const gk = accountGroupKey(p.account);
+        const g = groups[gk] = groups[gk] || {
+          accounts: {}, devs: [],
+        };
+        if (!g.accounts[p.account]) g.accounts[p.account] = true;
+        if (p.family === 'dev') {
+          const rec = all[k];
+          if (isUsableDeviceRecord(rec)) {
+            g.devs.push({
+              sid: p.account, record: rec,
+              userId: validUserId(rec.userId), publicId: validPublicId(rec.publicId),
+            });
+          }
+        }
+      });
+      const activeAccount = typeof all[ACTIVE_KEY] === 'string' && all[ACTIVE_KEY] ? all[ACTIVE_KEY] : null;
+      Object.keys(groups).sort().forEach(function (gk) {
+        const g = groups[gk];
+        const accts = Object.keys(g.accounts).sort();
+        const devAccts = [];
+        g.devs.forEach(function (d) { if (devAccts.indexOf(d.sid) === -1) devAccts.push(d.sid); });
+        devAccts.sort();
+        let canonical = null;
+        if (accts.length === 1) canonical = accts[0];
+        else if (devAccts.length === 1) canonical = devAccts[0];
+        else if (devAccts.length > 1) {
+          canonical = activeAccount && devAccts.indexOf(activeAccount) !== -1 ? activeAccount : devAccts[0];
+        } else {
+          canonical = activeAccount && accts.indexOf(activeAccount) !== -1 ? activeAccount : accts[0];
+        }
+        let aliasUid = null;
+        let aliasPub = null;
+        if (g.devs.length) {
+          const uids = {};
+          const pubs = {};
+          g.devs.forEach(function (d) {
+            uids[d.userId] = true;
+            if (d.publicId) pubs[d.publicId] = true;
+          });
+          if (Object.keys(uids).length === 1) {
+            aliasUid = Number(Object.keys(uids)[0]);
+            if (Object.keys(pubs).length === 1) aliasPub = Object.keys(pubs)[0];
+          }
+        }
+        const canonDev = g.devs.filter(function (d) { return d.sid === canonical; })[0] || null;
+        const entry = {
+          sid: canonical, userId: aliasUid, publicId: aliasPub,
+          username: displayNameFor(canonical),
+          at: canonDev ? canonDev.record.boundAt : now(),
+        };
+        const existing = normalizeAliasEntry(all[scopeKey(gk)]);
+        const differs = !existing || existing.sid !== entry.sid ||
+          existing.userId !== entry.userId || existing.publicId !== entry.publicId ||
+          existing.username !== entry.username;
+        if (differs) setBatch[scopeKey(gk)] = entry;
+        if (accts.length > 1) {
+          let reason = 'case-variant-unbound';
+          if (devAccts.length === 1) reason = 'case-variant';
+          else if (devAccts.length > 1) {
+            reason = aliasUid ? 'same-uid-two-scopes' : 'two-uids-one-name';
+          }
+          report.duplicates.push({ key: gk, accounts: accts.slice(), reason: reason });
+        }
+      });
+    }
+    function repairWrites(all, setBatch, removeList, report) {
+      const collected = collectDevices(all);
+      report.invalidDevices = collected.invalid.slice();
+      const valid = collected.valid;
+      const validBySid = {};
+      valid.forEach(function (d) { validBySid[d.sid] = d; });
+      const groups = identityGroupsFromValid(valid, all);
+      report.conflicts = groups.conflicts;
+      const queueIndex = function (key, entry) {
+        const existing = normalizeAliasEntry(all[key]);
+        if (existing && existing.sid === entry.sid && existing.userId === entry.userId &&
+            existing.publicId === entry.publicId && existing.username === entry.username) {
+          return;
+        }
+        setBatch[key] = entry;
+        if (report.indexFixed.indexOf(key) === -1) report.indexFixed.push(key);
+      };
+      groups.userGroups.forEach(function (ug) {
+        const cand = ug.uidCandidateDev;
+        if (!cand) return;
+        const entry = {
+          sid: cand.sid, userId: ug.userId, publicId: cand.publicId,
+          username: cand.record.username, at: cand.record.boundAt,
+        };
+        queueIndex(uidKey(ug.userId), entry);
+        if (ug.rowidReuse) {
+          ug.subgroups.forEach(function (sub) {
+            if (!sub.publicId) return;
+            const sd = sub.devs.filter(function (d) { return d.sid === sub.candidateSid; })[0];
+            if (!sd) return;
+            queueIndex(pubKey(sub.publicId), {
+              sid: sd.sid, userId: ug.userId, publicId: sub.publicId,
+              username: sd.record.username, at: sd.record.boundAt,
+            });
+          });
+        } else if (cand.publicId) {
+          queueIndex(pubKey(cand.publicId), entry);
+        }
+      });
+      const ownerHasDevice = function (userId, publicId) {
+        return valid.some(function (d) {
+          return d.userId === userId && publicIdsCompatible(publicId, d.publicId);
+        });
+      };
+      const queueRemove = function (key) {
+        if (setBatch[key]) return;
+        if (removeList.indexOf(key) === -1) removeList.push(key);
+      };
+      Object.keys(all).forEach(function (k) {
+        if (k.indexOf(UID_PREFIX) === 0) {
+          const suffix = k.slice(UID_PREFIX.length);
+          const uid = /^\d+$/.test(suffix) ? validUserId(suffix) : null;
+          const entry = all[k];
+          const norm = normalizeAliasEntry(entry);
+          if (!uid || !norm || norm.userId !== uid) { queueRemove(k); return; }
+          const sidDev = validBySid[norm.sid] || null;
+          const mine = sidDev && sidDev.userId === uid &&
+            publicIdsCompatible(norm.publicId, sidDev.publicId);
+          if (!mine && sidDev && !ownerHasDevice(uid, norm.publicId)) queueRemove(k);
+        } else if (k.indexOf(PUB_PREFIX) === 0) {
+          const pid = k.slice(PUB_PREFIX.length);
+          const entry = all[k];
+          const norm = normalizeAliasEntry(entry);
+          if (!validPublicId(pid) || !norm || norm.publicId !== pid) { queueRemove(k); return; }
+          const sidDev = validBySid[norm.sid] || null;
+          const mine = sidDev && sidDev.publicId === pid;
+          const owner = valid.some(function (d) { return d.publicId === pid; });
+          if (!mine && sidDev && !owner) queueRemove(k);
+        }
+      });
+      // Alias enforcement is narrow: only names carried by a live device.
+      const byNk = {};
+      valid.forEach(function (d) {
+        const nk = nameKey(d.record.username);
+        if (nk) (byNk[nk] = byNk[nk] || []).push(d);
+      });
+      const activeAccount = typeof all[ACTIVE_KEY] === 'string' && all[ACTIVE_KEY] ? all[ACTIVE_KEY] : null;
+      Object.keys(byNk).sort().forEach(function (nk) {
+        const devs = byNk[nk];
+        let chosen = devs[0];
+        let mixedIdentities = false;
+        if (devs.length > 1) {
+          const sameId = devs.every(function (d) {
+            return identityCompatible(
+              { userId: d.userId, publicId: d.publicId },
+              { userId: devs[0].userId, publicId: devs[0].publicId });
+          });
+          if (sameId) {
+            const idn = groups.identities.filter(function (i) {
+              return i.userId === devs[0].userId &&
+                i.sids.indexOf(devs[0].sid) !== -1;
+            })[0];
+            chosen = devs.filter(function (d) {
+              return idn && d.sid === idn.candidateSid;
+            })[0] || devs.slice().sort(function (a, b) {
+              return a.sid < b.sid ? -1 : 1;
+            })[0];
+          } else {
+            mixedIdentities = true;
+            const act = devs.filter(function (d) { return d.sid === activeAccount; })[0];
+            if (act) chosen = act;
+            else {
+              chosen = devs.slice().sort(function (a, b) {
+                if (b.record.boundAt !== a.record.boundAt) return b.record.boundAt - a.record.boundAt;
+                return a.sid < b.sid ? -1 : 1;
+              })[0];
+            }
+          }
+        }
+        // Mixed identities under one name: the sid still resolves
+        // deterministically, but no uid is asserted for the name.
+        const expected = {
+          sid: chosen.sid,
+          userId: mixedIdentities ? null : chosen.userId,
+          publicId: mixedIdentities ? null : chosen.publicId,
+          username: chosen.record.username, at: chosen.record.boundAt,
+        };
+        const key = scopeKey(nk);
+        const existing = normalizeAliasEntry(all[key]);
+        const differs = !existing || existing.sid !== expected.sid ||
+          existing.userId !== expected.userId || existing.publicId !== expected.publicId ||
+          existing.username !== expected.username || existing.at !== expected.at;
+        if (differs) {
+          setBatch[key] = expected;
+          if (report.aliasFixed.indexOf(key) === -1) report.aliasFixed.push(key);
+        }
+      });
+      if (activeAccount) {
+        const nk = accountGroupKey(activeAccount);
+        const eff = queuedAlias(all, setBatch, nk);
+        const desired = eff ? eff.sid : (isValidSid(activeAccount) ? activeAccount : null);
+        if (desired && all[ACTIVE_SCOPE_KEY] !== desired) {
+          setBatch[ACTIVE_SCOPE_KEY] = desired;
+        }
+      }
+      const sess = normalizeSessionValue(all[SESSION_KEY]);
+      if (sess) {
+        let desiredSid = null;
+        if (sess.signedIn && sess.username) {
+          const nk = nameKey(sess.username);
+          const eff = nk ? queuedAlias(all, setBatch, nk) : null;
+          desiredSid = eff ? eff.sid : null;
+        }
+        if (sess.sid !== desiredSid) {
+          setBatch[SESSION_KEY] = {
+            username: sess.username, signedIn: sess.signedIn, at: sess.at, sid: desiredSid,
+          };
+        }
+      }
+      // Parks: a park whose device is live again at its slot is crash residue,
+      // unless a combine switch consumed it (then the retry completes it).
+      const journals = {};
+      Object.keys(all).forEach(function (k) {
+        if (k.indexOf(MERGE_PREFIX) === 0) journals[k.slice(MERGE_PREFIX.length)] = all[k];
+      });
+      const switchedPark = function (deviceId) {
+        return Object.keys(journals).some(function (src) {
+          const j = journals[src];
+          return !!(j && typeof j === 'object' && j.switched === true &&
+            j.parkedDeviceId === deviceId);
+        });
+      };
+      Object.keys(all).sort().forEach(function (k) {
+        if (k.indexOf(RETIRED_PREFIX) !== 0) return;
+        const park = all[k];
+        const deviceId = k.slice(RETIRED_PREFIX.length);
+        if (!park || typeof park !== 'object' || Array.isArray(park)) return;
+        if (typeof park.sid !== 'string') return;
+        const live = all[devKey(park.sid)];
+        if (live && typeof live === 'object' && live.deviceId === deviceId &&
+            !switchedPark(deviceId)) {
+          queueRemove(k);
+          report.parksRemoved.push(deviceId);
+        }
+      });
+      report.journals = [];
+      Object.keys(journals).sort().forEach(function (src) {
+        const j = journals[src];
+        if (!j || typeof j !== 'object') return;
+        if (j.phase === 'done') {
+          const at = Number.isFinite(j.at) && j.at > 0 ? j.at : 0;
+          const srcEmpty = !Object.keys(all).some(function (k) {
+            const p = parseAccountKey(k);
+            return !!(p && p.account === src);
+          });
+          if (now() - at > COMBINE_GC_MS && srcEmpty) queueRemove(mergeKey(src));
+        } else {
+          report.journals.push(src);
+        }
+      });
+      const pending = all[PENDING_KEY];
+      if (pending && typeof pending === 'object' &&
+          valid.some(function (d) { return d.record.deviceId === pending.deviceId; })) {
+        queueRemove(PENDING_KEY);
+      }
+    }
+    function ensureScopeRegistry(opts) {
+      const adopt = !opts || opts.adopt !== false;
+      return withRegistryLock(async function () {
+        const report = {
+          ok: true, adopted: false, indexFixed: [], aliasFixed: [],
+          conflicts: [], invalidDevices: [], parksRemoved: [],
+          journals: [], duplicates: [], activeScope: null,
+        };
+        let all = await get(null);
+        const boot = all[SCOPE_BOOT_KEY];
+        const bootOk = !!(boot && typeof boot === 'object' && !Array.isArray(boot) &&
+          Number(boot.v) >= REGISTRY_V);
+        const setBatch = {};
+        const removeList = [];
+        try {
+          if (!bootOk && adopt) {
+            report.adopted = true;
+            adoptionWrites(all, setBatch, report);
+            // Repair diffs against the post-adoption snapshot, so its writes
+            // join the same batch instead of rewriting adoption's keys.
+            Object.assign(all, setBatch);
+          }
+          repairWrites(all, setBatch, removeList, report);
+          const setKeys = Object.keys(setBatch);
+          if (setKeys.length) {
+            await set(setBatch);
+            Object.assign(all, setBatch);
+          }
+          const removals = removeList.filter(function (k) { return all[k] !== undefined; });
+          if (removals.length) await remove(removals);
+          if (!bootOk && adopt) {
+            await set({ [SCOPE_BOOT_KEY]: { v: REGISTRY_V, at: now() } });
+          }
+        } catch (err) {
+          try { await setLastError('scope_repair_failed'); } catch (_) { /* best effort */ }
+          throw err;
+        }
+        report.invalidDevices.sort();
+        report.indexFixed.sort();
+        report.aliasFixed.sort();
+        report.activeScope = isValidSid(all[ACTIVE_SCOPE_KEY]) ? all[ACTIVE_SCOPE_KEY] : null;
+        if (report.invalidDevices.length) {
+          try { await setLastError('scope_repair_failed'); } catch (_) { /* best effort */ }
+        }
+        return report;
+      });
+    }
+
     return {
       chrome: chromeApi,
       settingsKey: SETTINGS_KEY,
@@ -610,6 +2107,34 @@
       listStars: listStars,
       withAccountLock: withAccountLock,
       withPendingLock: withPendingLock,
+      withRegistryLock: withRegistryLock,
+      getScopeByName: getScopeByName,
+      getUidScope: getUidScope,
+      getPubScope: getPubScope,
+      findDeviceByIdentity: findDeviceByIdentity,
+      resolveScope: resolveScope,
+      getActiveScope: getActiveScope,
+      setActiveScope: setActiveScope,
+      getProof: getProof,
+      setProof: setProof,
+      clearProof: clearProof,
+      listParked: listParked,
+      listScopes: listScopes,
+      pickReuseDevice: pickReuseDevice,
+      planBind: planBind,
+      commitBind: commitBind,
+      repointAlias: repointAlias,
+      parkDevice: parkDevice,
+      removePark: removePark,
+      updateParkAttempt: updateParkAttempt,
+      clearBindingLocal: clearBindingLocal,
+      ensureScopeRegistry: ensureScopeRegistry,
+      previewCombine: previewCombine,
+      executeCombine: executeCombine,
+      resumeCombine: resumeCombine,
+      discardCombine: discardCombine,
+      getCombineJournal: getCombineJournal,
+      listCombineJournals: listCombineJournals,
     };
   }
 
@@ -635,6 +2160,32 @@
     applyKey: applyKey,
     lastPullKey: lastPullKey,
     parseStarsKey: parseStarsKey,
+    REGISTRY_V: REGISTRY_V,
+    REUSE_MAX_AGE_MS: REUSE_MAX_AGE_MS,
+    PROOF_READ_TTL_MS: PROOF_READ_TTL_MS,
+    PROOF_DEVICE_TTL_MS: PROOF_DEVICE_TTL_MS,
+    COMBINE_GC_MS: COMBINE_GC_MS,
+    ACTIVE_SCOPE_KEY: ACTIVE_SCOPE_KEY,
+    SCOPE_BOOT_KEY: SCOPE_BOOT_KEY,
+    COMBINE_PLAN_KEY: COMBINE_PLAN_KEY,
+    nameKey: nameKey,
+    validUserId: validUserId,
+    validPublicId: validPublicId,
+    isValidSid: isValidSid,
+    forkSid: forkSid,
+    identityOf: identityOf,
+    identityCompatible: identityCompatible,
+    scopeKey: scopeKey,
+    uidKey: uidKey,
+    pubKey: pubKey,
+    proofKey: proofKey,
+    retiredKey: retiredKey,
+    mergeKey: mergeKey,
+    isRegistryKey: isRegistryKey,
+    lwwSrcWins: lwwSrcWins,
+    accountGroupKey: accountGroupKey,
+    parseAccountKey: parseAccountKey,
+    parseLogKey: parseLogKey,
     createStore: createStore,
   };
 });

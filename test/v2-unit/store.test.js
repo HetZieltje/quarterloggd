@@ -92,6 +92,63 @@ test('startup cleanup removes a lingering 2.1-2.2 bio marker and nothing else', 
   await rig.store.removeLegacyBioMarker();
 });
 
+test('session widening keeps a valid sid, nulls garbage, and still drops unknown fields', async function () {
+  const rig = createRig();
+  await rig.store.setSession({
+    username: 'Alice', signedIn: true, at: 12345, sid: 'Alice', verifiedUserId: 7, bogus: 'x',
+  });
+  assert.deepEqual(await rig.store.getSession(),
+    { username: 'Alice', signedIn: true, at: 12345, sid: 'Alice' });
+  await rig.store.setSession({ username: 'Alice', signedIn: true, at: 12346, sid: 'bad/sid' });
+  assert.equal((await rig.store.getSession()).sid, null);
+  await rig.store.setSession({ username: 'Alice', signedIn: true, at: 12347, sid: 42 });
+  assert.equal((await rig.store.getSession()).sid, null);
+  await rig.seed({ 'bgd_qs2_session': { username: 'Bob', signedIn: true, at: 9, sid: 'u:5', extra: 1 } });
+  assert.deepEqual(await rig.store.getSession(),
+    { username: 'Bob', signedIn: true, at: 9, sid: 'u:5' });
+});
+
+test('u:<identity> sids parse and list in isolation from bare-name prefixes', async function () {
+  const rig = createRig();
+  assert.deepEqual(QS2Store.parseStarsKey('bgd_qs_stars_u:5_111'), { account: 'u:5', gameId: '111' });
+  assert.deepEqual(QS2Store.parseStarsKey('bgd_qs_stars_u:abcDEF0123_42'), { account: 'u:abcDEF0123', gameId: '42' });
+  await rig.seed({
+    'bgd_qs_stars_u:7_111': 4,
+    'bgd_qs_stars_u:7_x_111': 2,
+    'bgd_qs2_meta_u:7_111': { updatedAt: 1, deviceId: 'd', syncedAt: null },
+    'bgd_qs2_meta_u:7_x_111': { updatedAt: 2, deviceId: 'd', syncedAt: null },
+  });
+  assert.deepEqual(await rig.store.listStars('u:7'), { '111': 4 });
+  assert.deepEqual(Object.keys(await rig.store.listMeta('u:7')), ['111']);
+});
+
+test('registry lock: caller-holds bind inside withRegistryLock completes; internal ops compose under pending', async function () {
+  const rig = createRig();
+  await rig.seed({
+    [QS2Store.PENDING_KEY]: {
+      token: 't', username: 'Alice', deviceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      serverUrl: 'http://localhost:8787', expiresAt: rig.clock.now + 600000, createdAt: rig.clock.now,
+    },
+  });
+  const committed = await rig.store.withPendingLock(async function () {
+    return rig.store.withRegistryLock(async function () {
+      const plan = await rig.store.planBind({
+        verified: { userId: 7, publicId: null, username: 'Alice' },
+        device: { deviceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', serverUrl: 'http://localhost:8787' },
+      });
+      return rig.store.commitBind(plan);
+    });
+  });
+  assert.equal(committed.sid, 'Alice');
+  assert.equal((await rig.store.getDevice('Alice')).userId, 7);
+  // Internal-lock park composes under the pending lock without nesting registry.
+  await rig.store.withPendingLock(async function () {
+    const park = await rig.store.parkDevice('Alice', 'disconnect');
+    assert.ok(park);
+  });
+  assert.equal((await rig.store.listParked()).length, 1);
+});
+
 test('stale apply markers do not suppress a later real edit', async function () {
   const rig = createRig();
   await rig.store.apply('acct', '111', 4.25, { updatedAt: 10, deviceId: 'd1', syncedAt: 10 });

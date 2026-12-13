@@ -38,6 +38,17 @@
   const powApi = deps.pow || globalThis.QS2Pow || null;
   const connectApi = deps.connect || globalThis.QS2Connect || null;
   const now = deps.now || function () { return Date.now(); };
+  // Registry bootstrap gate: a promise (or thunk returning one) settling once
+  // adoption/repair finishes. The router awaits it before dispatch so a
+  // message can never observe a half-built registry; unit rigs omit it.
+  const registryReadyDep = deps.registryReady;
+  function whenRegistryReady() {
+    let p = null;
+    try {
+      p = typeof registryReadyDep === 'function' ? registryReadyDep() : registryReadyDep;
+    } catch (_) { return Promise.resolve(); }
+    return Promise.resolve(p).catch(function () { return null; });
+  }
 
   // The Backloggd origin the pre-poll reads. Anubis-free surface, no
   // credentials: the browser cookie jar is never involved.
@@ -209,34 +220,62 @@
     };
   }
 
-  // Post-bind housekeeping shared by every successful verify path: store the
-  // device record, apply the sharing preference, and arm sync.
+  // Post-bind housekeeping shared by every successful verify path: commit the
+  // registry bind batch, apply the sharing preference, and arm sync.
   async function adoptBinding(verified, pending, settings) {
     const username = verified.username;
     const userId = verified.userId;
-    const account = encodeURIComponent(username);
+    const publicId = verified.publicId === undefined ? null : verified.publicId;
+    const device = { deviceId: pending.deviceId, serverUrl: pending.serverUrl };
+    const verifiedInput = { userId: userId, publicId: publicId, username: username };
     // The verify round-trip is long: a newer challenge or a disconnect may
     // have replaced/cleared the pending record meanwhile. Claim the binding
     // under the pending lock, re-checking that THIS challenge is still the
     // stored one, so an old verify can neither consume a newer challenge nor
-    // resurrect a disconnected device.
+    // resurrect a disconnected device. Lock order is pending > registry:
+    // planBind/commitBind run inside the registry section (they take no lock),
+    // while the park (which takes the registry lock itself) runs with only
+    // the pending lock held, so the registry lock is never nested.
     const claimed = await store.withPendingLock(async function () {
       const current = await store.getPending();
       if (!current || current.token !== pending.token || current.deviceId !== pending.deviceId) {
-        return false;
+        return { error: 'challenge_superseded' };
       }
-      await store.setDevice(account, {
-        userId: userId,
-        username: username,
-        deviceId: pending.deviceId,
-        serverUrl: pending.serverUrl,
-        boundAt: now(),
+      let peek = null;
+      try {
+        peek = await store.planBind({ verified: verifiedInput, device: device });
+      } catch (err) {
+        if (err && err.message === 'scope_invalid_identity') {
+          return { error: 'scope_invalid_identity' };
+        }
+        throw err;
+      }
+      let supersededParkedId = null;
+      if (peek.superseded && peek.superseded.deviceId !== pending.deviceId) {
+        // Park the slot occupant verbatim before its slot is reused; a failed
+        // park aborts with no batch writes and keeps the pending challenge.
+        let parked = null;
+        try {
+          parked = await store.parkDevice(peek.canonicalSid, 'superseded');
+        } catch (_) {
+          return { error: 'scope_batch_failed' };
+        }
+        if (!parked) return { error: 'scope_batch_failed' };
+        supersededParkedId = peek.superseded.deviceId;
+      }
+      const committed = await store.withRegistryLock(async function () {
+        const again = await store.getPending();
+        if (!again || again.token !== pending.token || again.deviceId !== pending.deviceId) {
+          return null;
+        }
+        const fresh = await store.planBind({ verified: verifiedInput, device: device });
+        return store.commitBind(fresh);
       });
-      await store.setActiveAccount(account);
-      await store.clearPending();
-      return true;
+      if (!committed) return { error: 'challenge_superseded' };
+      return { sid: committed.sid, supersededParkedId: supersededParkedId };
     });
-    if (!claimed) return { ok: false, error: 'challenge_superseded' };
+    if (claimed.error) return { ok: false, error: claimed.error };
+    const account = claimed.sid;
     // Apply this install's sharing preference at bind time: the server
     // defaults to shared, and a user who turned sharing off before
     // connecting must not be shared until they say so. Best-effort - a
@@ -251,6 +290,22 @@
       await store.setSharePushPending(!shareRes.ok);
     } catch (_) {
       await store.setSharePushPending(true);
+    }
+    // Revoke a superseded slot occupant signed by the new device. Failure
+    // keeps the park for boot/manual retry; the bind is already committed.
+    if (claimed.supersededParkedId) {
+      try {
+        const res = await engine.signedRequest(
+          { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
+          'DELETE',
+          '/v1/devices/' + encodeURIComponent(claimed.supersededParkedId),
+        );
+        const alreadyDead = res && res.status === 401 && res.json &&
+          (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
+        if ((res && res.ok) || alreadyDead) {
+          try { await store.removePark(claimed.supersededParkedId); } catch (_) { /* park stays */ }
+        }
+      } catch (_) { /* park stays for retry */ }
     }
     if (settings.storageMode === 'sync') await engine.enableSync();
     return { ok: true, username: username, userId: userId, account: account };
@@ -734,6 +789,9 @@
     if (!isExtensionSender(sender) && !CONTENT_SCRIPT_TYPES[type]) {
       return { ok: false, error: 'invalid_sender' };
     }
+    // Never dispatch against a half-built registry: adoption/repair settles
+    // first (fail-open - a failed repair still dispatches on legacy keys).
+    await whenRegistryReady();
     try {
       switch (type) {
         case 'qs2_getSettings': return await getSettings();
@@ -778,6 +836,7 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   const store = QS2Store.createStore({ chrome: chrome });
   const identity = QS2Identity.createIdentity({ chrome: chrome });
   const engine = QS2Sync.createEngine({ store: store, identity: identity, chrome: chrome });
+  let registryReady = Promise.resolve();
   const router = __QS2CreateRouter({
     store: store,
     identity: identity,
@@ -787,6 +846,7 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     fetchImpl: (typeof fetch === 'function') ? fetch.bind(globalThis) : null,
     pow: QS2Pow,
     connect: QS2Connect,
+    registryReady: function () { return registryReady; },
   });
 
   chrome.storage.onChanged.addListener(function (changes, areaName) {
@@ -806,5 +866,40 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   // (2.5.13): delete any lingering copy at startup so it is never carried
   // forward. remove() is a no-op when the key is absent.
   store.removeLegacyBioMarker().catch(function () {});
-  engine.start().catch(function () {});
+  // Registry first: adoption/repair settles before the engine's first pull,
+  // and the router awaits the same promise before dispatching. A failure is
+  // fail-open on legacy keys (the pre-registry behavior), recorded once.
+  registryReady = store.ensureScopeRegistry().catch(function (err) {
+    return store.setLastError('scope_registry_failed');
+  });
+  registryReady.then(function () { return engine.start(); }).catch(function () {});
+  // Park retries after repair: complete revokes whose park survived a crash
+  // or a failed disconnect. Best-effort only; never blocks engine start.
+  async function retryParkedRevoke(park) {
+    const record = park && park.record;
+    if (!record || !record.deviceId) return;
+    let signer = null;
+    if (park.reason === 'disconnect') {
+      signer = record;
+    } else {
+      // Superseded/combine parks are revoked by a surviving device of the
+      // same identity bound on the park's server.
+      const devices = await store.listDevices();
+      signer = devices.filter(function (d) {
+        return d.userId === record.userId && d.serverUrl === record.serverUrl &&
+          d.deviceId !== record.deviceId;
+      })[0] || null;
+    }
+    if (!signer) return;
+    const res = await engine.signedRequest(
+      signer, 'DELETE', '/v1/devices/' + encodeURIComponent(record.deviceId));
+    const alreadyDead = res && res.status === 401 && res.json &&
+      (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
+    if ((res && res.ok) || alreadyDead) await store.removePark(record.deviceId);
+  }
+  registryReady.then(function () { return store.listParked(); }).then(function (parks) {
+    (parks || []).forEach(function (park) {
+      retryParkedRevoke(park).catch(function () {});
+    });
+  }).catch(function () {});
 }
