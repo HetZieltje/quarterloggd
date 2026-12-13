@@ -40,6 +40,7 @@ test('validate accepts a well-formed export and normalizes it', () => {
   const result = core.validate(exportObject());
   assert.equal(result.ok, true);
   assert.deepEqual(result.value, exportObject());
+  assert.deepEqual(result.warnings, []);
 });
 
 test('validate accepts an empty ratings array', () => {
@@ -70,7 +71,7 @@ test('validate accepts 1- and 12-digit game ids and rejects other shapes', () =>
 });
 
 test('validate rejects non-quarter, out-of-range and non-numeric stars', () => {
-  for (const stars of [0, 0.1, 0.25, 0.3, 4.2500001, 5.25, -1, NaN, Infinity, '4', null, undefined]) {
+  for (const stars of [0.1, 0.25, 0.3, 4.2500001, 5.25, -1, NaN, Infinity, '4', null, undefined]) {
     const result = core.validate(exportObject({ ratings: [rating({ stars })] }));
     assert.equal(result.ok, false, String(stars));
     assert.match(result.error, /stars/);
@@ -87,10 +88,16 @@ test('validate requires updatedAt to be a positive safe integer', () => {
   }
 });
 
-test('validate rejects tombstones (exports never carry them)', () => {
-  const result = core.validate(exportObject({ ratings: [rating({ stars: 0 })] }));
-  assert.equal(result.ok, false);
-  assert.match(result.error, /stars/);
+test('validate accepts stars-0 tombstones with ONE aggregate warning', () => {
+  // The worker applies stars 0 as a delete, so the pre-check must not block it.
+  const result = core.validate(exportObject({
+    ratings: [rating({ gameId: '1', stars: 0 }), rating({ gameId: '2', stars: 0 }), rating({ gameId: '3' })]
+  }));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.ratings.length, 3);
+  assert.equal(result.value.ratings[0].stars, 0);
+  assert.equal(result.warnings.length, 1, 'one line, not one per record');
+  assert.match(result.warnings[0], /2 tombstone records/);
 });
 
 test('validate accepts a title string but rejects other title types and oversize titles', () => {
@@ -111,7 +118,7 @@ test('validate drops unknown fields, including log ids', () => {
   assert.equal('logId' in result.value.ratings[0], false);
 });
 
-test('validate rejects malformed envelopes', () => {
+test('validate hard-fails on envelopes the worker also rejects', () => {
   const cases = [
     [null, /object/],
     [[], /object/],
@@ -119,11 +126,6 @@ test('validate rejects malformed envelopes', () => {
     [exportObject({ format: 'other' }), /format/],
     [exportObject({ version: 2 }), /version/],
     [exportObject({ version: '1' }), /version/],
-    [exportObject({ exportedAt: 0 }), /exportedAt/],
-    [exportObject({ exportedAt: 'now' }), /exportedAt/],
-    [exportObject({ exportedBy: 7 }), /exportedBy/],
-    [exportObject({ extensionVersion: '' }), /extensionVersion/],
-    [exportObject({ extensionVersion: 2 }), /extensionVersion/],
     [exportObject({ ratings: 'nope' }), /ratings/]
   ];
   for (const [data, pattern] of cases) {
@@ -133,6 +135,32 @@ test('validate rejects malformed envelopes', () => {
   }
 });
 
+test('validate only warns on envelope metadata the worker ignores', () => {
+  // importRatings never reads these three fields, so none of them can block an
+  // import that the worker would accept.
+  const cases = [
+    [exportObject({ exportedAt: 0 }), /exportedAt/],
+    [exportObject({ exportedAt: 'now' }), /exportedAt/],
+    [exportObject({ exportedBy: 7 }), /exportedBy/],
+    [exportObject({ exportedBy: 'x'.repeat(129) }), /exportedBy/],
+    [exportObject({ extensionVersion: '' }), /extensionVersion/],
+    [exportObject({ extensionVersion: 2 }), /extensionVersion/]
+  ];
+  for (const [data, pattern] of cases) {
+    const result = core.validate(data);
+    assert.equal(result.ok, true, String(data));
+    assert.ok(result.warnings.some((w) => pattern.test(w)), JSON.stringify(result.warnings));
+  }
+  const missing = exportObject();
+  delete missing.exportedAt;
+  delete missing.extensionVersion;
+  const result = core.validate(missing);
+  assert.equal(result.ok, true);
+  assert.equal(result.warnings.length, 2);
+  assert.equal(result.value.exportedAt, 0);
+  assert.equal(result.value.extensionVersion, null);
+});
+
 test('validate allows exportedBy to be null or absent', () => {
   assert.equal(core.validate(exportObject({ exportedBy: null })).ok, true);
   const data = exportObject();
@@ -140,6 +168,7 @@ test('validate allows exportedBy to be null or absent', () => {
   const result = core.validate(data);
   assert.equal(result.ok, true);
   assert.equal(result.value.exportedBy, null);
+  assert.deepEqual(result.warnings, []);
 });
 
 test('validate rejects duplicate game ids in one file', () => {
@@ -166,6 +195,15 @@ test('parse handles valid and invalid JSON without throwing', () => {
   const valid = core.parse(JSON.stringify(exportObject()));
   assert.equal(valid.ok, true);
   assert.equal(valid.value.ratings.length, 1);
+  assert.deepEqual(valid.warnings, []);
+
+  // The worker-accepted shape passes the pre-check with warnings, not an error.
+  const loose = core.parse(JSON.stringify(exportObject({
+    exportedAt: 'now',
+    ratings: [rating({ stars: 0 })]
+  })));
+  assert.equal(loose.ok, true);
+  assert.equal(loose.warnings.length, 2);
 
   const invalid = core.parse('{not json');
   assert.equal(invalid.ok, false);
@@ -202,6 +240,9 @@ test('createExport throws on invalid records', () => {
   assert.throws(() => core.createExport([rating({ gameId: 'abc' })], { extensionVersion: '2.0.0' }), /gameId/);
   assert.throws(() => core.createExport([rating({ updatedAt: 0 })], { extensionVersion: '2.0.0' }), /updatedAt/);
   assert.throws(() => core.createExport('nope', { extensionVersion: '2.0.0' }), /array/);
+  // The writer stays strict even though the import pre-check only warns.
+  assert.throws(() => core.createExport([rating()], {}), /extensionVersion/);
+  assert.throws(() => core.createExport([rating()], { extensionVersion: '2.0.0', now: 0 }), /exportedAt/);
 });
 
 test('merge unions disjoint records sorted by game id', () => {

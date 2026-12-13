@@ -110,7 +110,10 @@
   function field(gameId) {
     // v1.3.18: filter by dataset instead of interpolating the id into a selector
     // (arbitrary ids from callers could throw SyntaxError).
-    var id = String(gameId);
+    // Race#9 remainder: a page-supplied object can still throw from toString();
+    // the readers are synchronous API surface, so contain it as "no field".
+    var id;
+    try { id = String(gameId); } catch (_) { return null; }
     var all = document.querySelectorAll(".qs-field");
     for (var i = 0; i < all.length; i++) {
       if (all[i].dataset.gameId === id) return all[i];

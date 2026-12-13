@@ -78,74 +78,48 @@ test('username validation matches the server charset rule', function () {
   assert.equal(QS2Identity.validateUsername('x'.repeat(33)), false);
 });
 
-// Minimal IndexedDB stand-in: opening succeeds, but the key read fails.
-function createFailingIndexedDb() {
-  const db = {
-    objectStoreNames: { contains: function () { return true; } },
-    transaction: function () {
-      return {
-        objectStore: function () {
-          return {
-            get: function () {
-              const req = {};
-              setImmediate(function () {
-                req.error = new Error('idb_read_failed');
-                if (req.onerror) req.onerror();
-              });
-              return req;
-            },
-          };
-        },
-      };
-    },
-  };
-  return {
-    open: function () {
-      const req = { result: db };
-      setImmediate(function () {
-        if (req.onupgradeneeded) req.onupgradeneeded();
-        if (req.onsuccess) req.onsuccess();
-      });
-      return req;
-    },
-  };
-}
-
-test('getKeypair throws on an IndexedDB read failure instead of regenerating the key', async function () {
-  const rig = createRig();
-  const identity = QS2Identity.createIdentity({
-    chrome: rig.chrome,
-    crypto: crypto,
-    indexedDB: createFailingIndexedDb(),
-  });
-  await assert.rejects(function () { return identity.getKeypair(); }, /identity_read_failed/);
-  assert.equal(identity.getKeyStorageKind(), 'error');
-  // Never fell through to generating an extractable key over the existing one.
-  const dump = rig.chrome.storage.local._dump();
-  assert.equal(dump[QS2Identity.FALLBACK_JWK_KEY], undefined);
-});
-
-// Minimal IndexedDB stand-in: opens fine, the record is always absent, writes succeed.
-function createEmptyIndexedDb() {
-  const store = new Map();
+// Minimal IndexedDB stand-in with the two stores v2-identity uses. `stores`
+// maps store name -> Map and is exposed so tests can inspect what was
+// persisted; `failGet`/`failPut` name a store whose operation fails.
+function createIndexedDb(options) {
+  const opts = options || {};
+  const stores = { keys: new Map(), 'fallback-keys': new Map() };
+  if (opts.seed) {
+    Object.keys(opts.seed).forEach(function (name) {
+      const map = new Map();
+      const entries = opts.seed[name];
+      Object.keys(entries).forEach(function (key) { map.set(key, entries[key]); });
+      stores[name] = map;
+    });
+  }
   function makeDb() {
-    const db = {
-      objectStoreNames: { contains: function () { return true; } },
-      transaction: function () {
+    return {
+      objectStoreNames: { contains: function (name) { return Object.prototype.hasOwnProperty.call(stores, name); } },
+      transaction: function (name) {
         const tx = {};
         tx.objectStore = function () {
           return {
             get: function (key) {
               const req = {};
               setImmediate(function () {
-                req.result = store.has(key) ? store.get(key) : null;
+                if (opts.failGet === name) {
+                  req.error = new Error('idb_read_failed');
+                  if (req.onerror) req.onerror();
+                  return;
+                }
+                req.result = stores[name].has(key) ? stores[name].get(key) : null;
                 if (req.onsuccess) req.onsuccess();
               });
               return req;
             },
             put: function (value, key) {
               setImmediate(function () {
-                store.set(key, value);
+                if (opts.failPut === name) {
+                  tx.error = new Error('idb_write_failed');
+                  if (tx.onerror) tx.onerror();
+                  return;
+                }
+                stores[name].set(key, value);
                 if (tx.oncomplete) tx.oncomplete();
               });
               return {};
@@ -155,9 +129,9 @@ function createEmptyIndexedDb() {
         return tx;
       },
     };
-    return db;
   }
   return {
+    stores: stores,
     open: function () {
       const req = { result: makeDb() };
       setImmediate(function () {
@@ -169,24 +143,80 @@ function createEmptyIndexedDb() {
   };
 }
 
-test('getKeypair adopts a stored fallback JWK instead of generating a fresh key', async function () {
+test('getKeypair throws on an IndexedDB read failure instead of regenerating the key', async function () {
   const rig = createRig();
-  // What a previous transient IDB write failure left behind: the server has
-  // already seen this public half, so this JWK IS the bound identity.
-  const prior = await QS2Identity.generateKeypair(crypto, true);
-  const priorJwk = await crypto.subtle.exportKey('jwk', prior.privateKey);
-  await rig.seed({ [QS2Identity.FALLBACK_JWK_KEY]: priorJwk });
-
+  const idb = createIndexedDb({ failGet: 'keys' });
   const identity = QS2Identity.createIdentity({
     chrome: rig.chrome,
     crypto: crypto,
-    indexedDB: createEmptyIndexedDb(), // IDB works now, record absent
+    indexedDB: idb,
   });
+  await assert.rejects(function () { return identity.getKeypair(); }, /identity_read_failed/);
+  assert.equal(identity.getKeyStorageKind(), 'error');
+  // Never fell through to generating an extractable key over the existing one.
+  const dump = rig.chrome.storage.local._dump();
+  assert.equal(dump[QS2Identity.FALLBACK_JWK_KEY], undefined);
+  assert.equal(idb.stores['fallback-keys'].size, 0);
+});
+
+test('without IndexedDB the fallback stays in chrome.storage.local and is adopted', async function () {
+  const rig = createRig(); // the rig sets indexedDB: null
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: null });
   const kp = await identity.getKeypair();
   assert.equal(identity.getKeyStorageKind(), 'storage-fallback');
+  assert.ok(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY]);
+  // A service-worker restart (fresh identity) adopts the same JWK.
+  const identity2 = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: null });
+  const kp2 = await identity2.getKeypair();
+  assert.equal(kp2.publicJwk.x, kp.publicJwk.x);
+  assert.equal(kp2.publicJwk.y, kp.publicJwk.y);
+});
+
+test('a CryptoKey write failure isolates the fallback JWK in the dedicated store', async function () {
+  const rig = createRig();
+  const idb = createIndexedDb({ failPut: 'keys' }); // IDB exists, cannot persist CryptoKey
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  const kp = await identity.getKeypair();
+  assert.equal(identity.getKeyStorageKind(), 'indexeddb-fallback');
+  assert.equal(kp.fallback, true);
+  const stored = idb.stores['fallback-keys'].get('device-key');
+  assert.ok(stored && stored.d, 'the JWK lives in the dedicated store');
+  assert.equal(stored.x, kp.publicJwk.x);
+  assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined,
+    'chrome.storage.local is not written when the dedicated store works');
+});
+
+test('getKeypair adopts the fallback JWK from the dedicated store instead of regenerating', async function () {
+  const rig = createRig();
+  // What an earlier "cannot persist CryptoKey" platform left behind: the
+  // server has already seen this public half, so this JWK IS the identity.
+  const prior = await QS2Identity.generateKeypair(crypto, true);
+  const priorJwk = await crypto.subtle.exportKey('jwk', prior.privateKey);
+  const idb = createIndexedDb({ seed: { 'fallback-keys': { 'device-key': priorJwk } } });
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  const kp = await identity.getKeypair();
+  assert.equal(identity.getKeyStorageKind(), 'indexeddb-fallback');
   assert.equal(kp.fallback, true);
   // Same identity as the stored fallback - NOT a fresh non-extractable key
   // that would orphan the bound server identity.
   assert.equal(kp.publicJwk.x, priorJwk.x);
   assert.equal(kp.publicJwk.y, priorJwk.y);
+  assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined);
+});
+
+test('a loose chrome.storage.local JWK is adopted and moved into the dedicated store', async function () {
+  const rig = createRig();
+  const prior = await QS2Identity.generateKeypair(crypto, true);
+  const priorJwk = await crypto.subtle.exportKey('jwk', prior.privateKey);
+  await rig.seed({ [QS2Identity.FALLBACK_JWK_KEY]: priorJwk });
+
+  const idb = createIndexedDb(); // IDB works now, main record absent
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  const kp = await identity.getKeypair();
+  assert.equal(identity.getKeyStorageKind(), 'indexeddb-fallback');
+  assert.equal(kp.publicJwk.x, priorJwk.x);
+  assert.equal(kp.publicJwk.y, priorJwk.y);
+  assert.equal(idb.stores['fallback-keys'].get('device-key').x, priorJwk.x);
+  assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined,
+    'the loose copy is removed after the move');
 });

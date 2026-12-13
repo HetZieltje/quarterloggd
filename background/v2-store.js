@@ -26,6 +26,11 @@
   // legacy behavior.
   const SESSION_KEY = PREFIX + 'session';
   const SHARE_PUSH_PENDING_KEY = PREFIX + 'share_push_pending';
+  // The 2.1-2.2 bio flow wrote a verify marker here and autobind stripped it
+  // after a successful restore. Autobind was deleted in 2.5.13, so nothing
+  // reads or writes the key now; it is named once so startup can delete a
+  // lingering copy.
+  const LEGACY_BIO_MARKER_KEY = PREFIX + 'autobind_marker';
   const DEFAULT_SERVER_URL = 'https://qs-sync.qs-sync.workers.dev';
   // Apply markers are short-lived: a storage event is delivered promptly after
   // the write, so anything older than this is stale bookkeeping, not an echo.
@@ -276,6 +281,12 @@
         out.push(Object.assign({ account: k.slice(prefix.length) }, rec));
       });
       return out;
+    }
+
+    // One-time cleanup of the dead bio verify marker: remove is a no-op when
+    // the key is absent, and the key is never written again.
+    function removeLegacyBioMarker() {
+      return remove(LEGACY_BIO_MARKER_KEY);
     }
 
     async function getActiveAccount() {
@@ -577,6 +588,7 @@
       listDevices: listDevices,
       getActiveAccount: getActiveAccount,
       setActiveAccount: setActiveAccount,
+      removeLegacyBioMarker: removeLegacyBioMarker,
       getSession: getSession,
       setSession: setSession,
       getPending: getPending,
@@ -607,6 +619,7 @@
     PENDING_KEY: PENDING_KEY,
     ACTIVE_KEY: ACTIVE_KEY,
     SESSION_KEY: SESSION_KEY,
+    LEGACY_BIO_MARKER_KEY: LEGACY_BIO_MARKER_KEY,
     DEFAULT_SERVER_URL: DEFAULT_SERVER_URL,
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
     ECHO_TTL_MS: ECHO_TTL_MS,

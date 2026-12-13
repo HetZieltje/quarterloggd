@@ -16,18 +16,22 @@
  *
  * Rules enforced here:
  *  - gameId is a string of 1-12 digits (the server's `^[0-9]{1,12}$` shape);
- *  - stars is a quarter step in [0.5, 5]; tombstones (stars 0) are never
- *    exported and are rejected on import;
+ *  - stars is a quarter step in [0.5, 5], or 0 on import (a tombstone clears
+ *    the rating); tombstones are never exported;
  *  - updatedAt is a positive safe integer;
  *  - at most 50000 ratings, no duplicate gameIds in one file;
  *  - merge() is last-write-wins per gameId by updatedAt and only ever handles
  *    rating records - log ids are never read, copied or written.
  *
- * validate()/parse() are the options page's PRE-CHECK, intentionally stricter
- * than the worker's importer (background/sw.js importRatings): the worker
- * accepts a looser envelope and stars 0 (a tombstone clears a rating), while
- * this module checks the backup file the extension itself writes. A file
- * rejected here may still import server-side; the worker is the authority.
+ * validate()/parse() are the options page's PRE-CHECK; the worker's importer
+ * (background/sw.js importRatings) is the authority. The pre-check still
+ * HARD-FAILS on what the worker rejects (non-JSON, wrong format/version, a
+ * non-array ratings list) plus what a backup should never be (malformed
+ * records, duplicate gameIds, over the 50000 cap). Where the worker would
+ * still accept the file it only WARNS: missing/invalid envelope metadata
+ * (exportedAt, exportedBy and extensionVersion are ignored by the worker) and
+ * stars-0 tombstones (the worker applies them as deletes). Warnings never
+ * block an import; the result carries them in `warnings`.
  */
 (function (root, factory) {
   'use strict';
@@ -74,10 +78,12 @@
     return a < b ? -1 : a > b ? 1 : 0;
   }
 
-  /* Normalizes one rating record. `allowTombstone` is only used by merge()
-   * for the existing side: a stored tombstone (stars 0) is a real LWW record
-   * and must be able to win against an older imported value. Export/import
-   * records never allow it. Unknown fields (logId, deviceId, ...) are dropped. */
+  /* Normalizes one rating record. `allowTombstone` is used by merge() for the
+   * existing side and by validate() on import: a stored/imported tombstone
+   * (stars 0) is a real LWW record that clears a rating, so it must be able to
+   * win against an older value. createExport never allows it. Unknown fields
+   * (logId, deviceId, ...) are dropped; the result flags a tombstone so the
+   * caller can count them into one warning. */
   function normalizeRecord(raw, where, allowTombstone) {
     if (!isPlainObject(raw)) return fail(where + ': not an object');
     if (typeof raw.gameId !== 'string' || !GAME_ID_RE.test(raw.gameId)) {
@@ -101,30 +107,39 @@
     }
     out.stars = stars;
     out.updatedAt = raw.updatedAt;
-    return { ok: true, value: out };
+    return { ok: true, value: out, tombstone: stars === 0 };
   }
 
-  /* Strict validation of a parsed export object. Returns
-   * { ok: true, value } with a normalized copy, or { ok: false, error }. */
+  /* Validation of a parsed export object. Returns
+   * { ok: true, value, warnings } with a normalized copy, or
+   * { ok: false, error }. Hard failures are reserved for what the worker
+   * rejects or what a backup must never contain; everything the worker would
+   * still import becomes a warning. */
   function validate(data) {
     if (!isPlainObject(data)) return fail('export must be a JSON object');
     if (data.format !== FORMAT) return fail("format must be '" + FORMAT + "'");
     if (data.version !== VERSION) return fail('version must be ' + VERSION);
-    if (!isPositiveInteger(data.exportedAt)) {
-      return fail('exportedAt must be a positive integer');
-    }
+    var warnings = [];
+    // The worker ignores these three envelope fields entirely, so a missing or
+    // odd value cannot stop an import - warn and keep what is usable.
+    var exportedAt = 0;
+    if (isPositiveInteger(data.exportedAt)) exportedAt = data.exportedAt;
+    else warnings.push('exportedAt is missing or not a positive integer (the worker ignores it)');
     var exportedBy = null;
     if (data.exportedBy !== undefined && data.exportedBy !== null) {
       if (typeof data.exportedBy !== 'string') {
-        return fail('exportedBy must be a string or null');
+        warnings.push('exportedBy is not a string (the worker ignores it)');
+      } else if (data.exportedBy.length > MAX_EXPORTED_BY_LENGTH) {
+        warnings.push('exportedBy is too long (the worker ignores it)');
+      } else {
+        exportedBy = data.exportedBy;
       }
-      if (data.exportedBy.length > MAX_EXPORTED_BY_LENGTH) {
-        return fail('exportedBy is too long');
-      }
-      exportedBy = data.exportedBy;
     }
-    if (typeof data.extensionVersion !== 'string' || !data.extensionVersion) {
-      return fail('extensionVersion must be a non-empty string');
+    var extensionVersion = null;
+    if (typeof data.extensionVersion === 'string' && data.extensionVersion) {
+      extensionVersion = data.extensionVersion;
+    } else {
+      warnings.push('extensionVersion is missing or not a string (the worker ignores it)');
     }
     if (!Array.isArray(data.ratings)) return fail('ratings must be an array');
     if (data.ratings.length > MAX_RATINGS) {
@@ -132,23 +147,32 @@
     }
     var seen = Object.create(null);
     var ratings = [];
+    var tombstones = 0;
     for (var i = 0; i < data.ratings.length; i++) {
-      var result = normalizeRecord(data.ratings[i], 'ratings[' + i + ']', false);
+      var result = normalizeRecord(data.ratings[i], 'ratings[' + i + ']', true);
       if (!result.ok) return result;
       if (seen[result.value.gameId]) {
         return fail('ratings[' + i + ']: duplicate gameId ' + result.value.gameId);
       }
       seen[result.value.gameId] = true;
+      if (result.tombstone) tombstones++;
       ratings.push(result.value);
+    }
+    // One aggregate line, not one per record: a 50000-tombstone file must not
+    // produce a 50000-entry warning list.
+    if (tombstones) {
+      warnings.push(tombstones + ' tombstone record' + (tombstones === 1 ? '' : 's') +
+        ' (stars 0) clear ratings on import');
     }
     return {
       ok: true,
+      warnings: warnings,
       value: {
         format: FORMAT,
         version: VERSION,
-        exportedAt: data.exportedAt,
+        exportedAt: exportedAt,
         exportedBy: exportedBy,
-        extensionVersion: data.extensionVersion,
+        extensionVersion: extensionVersion,
         ratings: ratings
       }
     };
@@ -197,6 +221,10 @@
       ratings: ratings
     });
     if (!exportObject.ok) throw new Error(exportObject.error);
+    // validate() only WARNS on envelope metadata because an imported file may
+    // legitimately be loose; the file this extension WRITES must stay fully
+    // valid, so a warning here is a caller bug.
+    if (exportObject.warnings.length) throw new Error(exportObject.warnings[0]);
     return exportObject.value;
   }
 

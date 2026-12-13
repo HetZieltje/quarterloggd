@@ -284,24 +284,34 @@
     return [...document.querySelectorAll('.qs-field')].filter(w => w.dataset.gameId === id);
   }
 
+  // Race#9 remainder: render has no caller that can recover from a throw - it
+  // would strand busy, abort a committed mutation's repaint, or leave a
+  // half-painted widget set. Every paint step is contained: log and keep going.
+  // State stays the source of truth, so the next scan repaints the DOM.
+  function guardRender(label, fn) {
+    try { return fn(); } catch (err) { console.error(LOG, label + ' render failed:', err); return undefined; }
+  }
+
   function renderAll(gameId) {
     const s = state.get(gameId);
     const hasPreview = previews.has(gameId) && previews.get(gameId) != null;
     const stars = hasPreview ? previews.get(gameId) : (s ? s.stars : 0);
-    const fields = fieldsFor(gameId);
-    fields.forEach(w => paintWidget(w, stars, s, hasPreview));
+    const fields = guardRender('fields', () => fieldsFor(gameId)) || [];
+    fields.forEach(w => guardRender('widget', () => paintWidget(w, stars, s, hasPreview)));
     // × clear-button visibility follows the COMMITTED rating (not hover preview).
     // v1.3.16: modal clones now carry a × too, so no :not([data-qs-modal]) filter.
-    fields.forEach(w => w.querySelectorAll('.qs-cancel').forEach(c => {
+    fields.forEach(w => guardRender('cancel', () => w.querySelectorAll('.qs-cancel').forEach(c => {
       c.classList.toggle('d-none', !(s && s.stars > 0));
-    }));
+    })));
     // keep the log modal's hidden mirror radio in sync with committed stars.
     // v1.13.17: only while the modal still belongs to THIS game - a shared modal
     // repopulated for another game must not have the old game's rollback written
     // into its fresh radio group (it would clobber the new prefill).
-    if (s && fields.some(w => w.dataset.qsModal === '1') && String(modalGameId()) === String(gameId)) {
-      syncMirrorRadio(gameId, s.stars);
-    }
+    guardRender('mirror', () => {
+      if (s && fields.some(w => w.dataset.qsModal === '1') && String(modalGameId()) === String(gameId)) {
+        syncMirrorRadio(gameId, s.stars);
+      }
+    });
   }
 
   /* ---------------- widget ---------------- */
@@ -585,22 +595,26 @@
     const id = String(gameId);
     const byGame = sel => [...document.querySelectorAll(sel)].filter(el => el.getAttribute('game_id') === id);
     // T(): fill the Played status button + record play_type on its button
-    byGame('.played-btn-container').forEach(el => {
-      el.classList.add('btn-play-fill');
-      const btn = el.querySelector('button');
-      if (btn) btn.setAttribute('play_type', logStatus || '');
+    guardRender('played status', () => {
+      byGame('.played-btn-container').forEach(el => {
+        el.classList.add('btn-play-fill');
+        const btn = el.querySelector('button');
+        if (btn) btn.setAttribute('play_type', logStatus || '');
+      });
     });
     // A(): swap the Log button for its "Edit your logs" variant. NOTE: the
     // minified original uses an unquoted [game_id=N] selector, which is invalid
     // CSS for numeric values (querySelectorAll throws SyntaxError) — we filter
     // by attribute instead of interpolating the id into a selector at all.
-    byGame('.log-editor-btn').forEach(el => {
-      el.classList.add('btn-general');
-      el.classList.remove('btn-main');
-      const nw = el.querySelector('.log-editor-btn-new');
-      const ed = el.querySelector('.log-editor-btn-edit');
-      if (nw) nw.classList.add('d-none');
-      if (ed) ed.classList.remove('d-none');
+    guardRender('log button', () => {
+      byGame('.log-editor-btn').forEach(el => {
+        el.classList.add('btn-general');
+        el.classList.remove('btn-main');
+        const nw = el.querySelector('.log-editor-btn-new');
+        const ed = el.querySelector('.log-editor-btn-edit');
+        if (nw) nw.classList.add('d-none');
+        if (ed) ed.classList.remove('d-none');
+      });
     });
   }
 
@@ -1626,8 +1640,10 @@
   // is nothing of ours to zero anywhere else.
   function zeroStaticRowsFor(gameId) {
     if (!isOwnProfileSurface()) return;
-    document.querySelectorAll('.star-ratings-static').forEach(r => {
-      if (rowGameId(r) === gameId) bgdFixStaticRow(r, 0);
+    guardRender('zero static rows', () => {
+      document.querySelectorAll('.star-ratings-static').forEach(r => {
+        if (rowGameId(r) === gameId) bgdFixStaticRow(r, 0);
+      });
     });
   }
 
@@ -1636,9 +1652,11 @@
   // immediately instead of waiting for an unrelated scan() to happen.
   function paintStaticRowsFor(gameId, stars) {
     if (!isOwnProfileSurface()) return;
-    document.querySelectorAll('.star-ratings-static').forEach(r => {
-      if (rowGameId(r) !== gameId) return;
-      if (bgdFixStaticRow(r, stars)) recentlyFixedRows.set(r, Date.now());
+    guardRender('paint static rows', () => {
+      document.querySelectorAll('.star-ratings-static').forEach(r => {
+        if (rowGameId(r) !== gameId) return;
+        if (bgdFixStaticRow(r, stars)) recentlyFixedRows.set(r, Date.now());
+      });
     });
     patchProfileCardsFor(gameId, stars);
   }
@@ -1653,17 +1671,19 @@
   }
   function patchProfileCardsFor(gameId, stars) {
     if (!isOwnProfileSurface()) return;
-    profileCardsFor(gameId).forEach(card => {
-      const exact = String(stars * 2); // our value on the site's 0-10 scale
-      // v1.9.4/1.9.5: keep the SERVER-rendered value accurate before patching, so
-      // later scans never compare local against itself. A value we did not write
-      // ourselves is the server's (site re-render, clear, new submit).
-      const cur = card.getAttribute('data-rating') || '0';
-      if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
-      if (cur !== exact) card.setAttribute('data-rating', exact);
-      card.dataset.qsLocalWritten = exact;
-      const row = card.querySelector('.star-ratings-static');
-      if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
+    guardRender('paint profile cards', () => {
+      profileCardsFor(gameId).forEach(card => {
+        const exact = String(stars * 2); // our value on the site's 0-10 scale
+        // v1.9.4/1.9.5: keep the SERVER-rendered value accurate before patching, so
+        // later scans never compare local against itself. A value we did not write
+        // ourselves is the server's (site re-render, clear, new submit).
+        const cur = card.getAttribute('data-rating') || '0';
+        if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
+        if (cur !== exact) card.setAttribute('data-rating', exact);
+        card.dataset.qsLocalWritten = exact;
+        const row = card.querySelector('.star-ratings-static');
+        if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
+      });
     });
   }
 
@@ -1671,13 +1691,15 @@
   // rating — zero the cards' data-rating so tippy renders empty like the site.
   function zeroProfileCardsFor(gameId) {
     if (!isOwnProfileSurface()) return;
-    profileCardsFor(gameId).forEach(card => {
-      // v1.9.5: a clear is a server fact too - keep the preserved value honest.
-      card.setAttribute('data-qs-server-rating', '0');
-      card.dataset.qsLocalWritten = '0';
-      if (card.getAttribute('data-rating') !== '0') card.setAttribute('data-rating', '0');
-      const row = card.querySelector('.star-ratings-static');
-      if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, 0);
+    guardRender('zero profile cards', () => {
+      profileCardsFor(gameId).forEach(card => {
+        // v1.9.5: a clear is a server fact too - keep the preserved value honest.
+        card.setAttribute('data-qs-server-rating', '0');
+        card.dataset.qsLocalWritten = '0';
+        if (card.getAttribute('data-rating') !== '0') card.setAttribute('data-rating', '0');
+        const row = card.querySelector('.star-ratings-static');
+        if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, 0);
+      });
     });
   }
 
@@ -1818,7 +1840,11 @@
   // This thin delegate keeps every V1 call site — and the __bgdQSDebug hook —
   // behavior-identical; the geometry function is pure DOM over its arguments.
   function bgdFixStaticRow(rowEl, stars) {
-    return window.__bgdQSGeometry.fixStaticRow(rowEl, stars);
+    // The geometry module is a separate content script: if it failed to load (or
+    // a hostile row shape makes it throw), every caller is a paint path that must
+    // keep going. Report "not painted" so callers fall back to the site's render.
+    try { return window.__bgdQSGeometry.fixStaticRow(rowEl, stars); }
+    catch (err) { console.error(LOG, 'static row geometry failed:', err); return false; }
   }
 
   // Tippy rating tooltips: popper clones live in the shared page DOM, so this
@@ -2055,7 +2081,10 @@
   // foreign profile rows through the same path). This delegate keeps every V1
   // call site — and the __bgdQSDebug hook — behavior-identical.
   function rowGameId(row) {
-    return window.__bgdQSGeometry.rowGameId(row);
+    // Same containment as bgdFixStaticRow: resolution is a paint-path step and a
+    // throw here used to abort the whole scan sweep. Unknown id = leave the row.
+    try { return window.__bgdQSGeometry.rowGameId(row); }
+    catch (err) { console.error(LOG, 'row game id resolution failed:', err); return null; }
   }
 
   function fixStaticRows() {
@@ -3334,8 +3363,8 @@
           delete f.dataset.qsUpgraded;
           delete f.dataset.qsFilterUpgraded;
         }
-        if (f.querySelector('input[name="filters[rating]"]')) { upgradeFilterField(f); return; }
-        upgradeField(f);
+        if (f.querySelector('input[name="filters[rating]"]')) { guardRender('filter upgrade', () => upgradeFilterField(f)); return; }
+        guardRender('widget upgrade', () => upgradeField(f));
       });
       // v1.10.2: a restored Turbo snapshot has the attribute but no live widget
       // listeners. Drop every dead filter clone - the upgrade loop above
@@ -3358,21 +3387,23 @@
       // (search results, listing cards reuse the same widget partial but the
       // wrapper may differ). Only auto-upgrade pure-widget containers; anything
       // else is logged for diagnosis instead of being guessed at.
-      scanRadioGroups();
-      scanModal();
+      // Each step is independent: one hostile surface must not abort the rest
+      // of the sweep. A contained step logs and the next scan retries it.
+      guardRender('radio groups', scanRadioGroups);
+      guardRender('modal scan', scanModal);
       // v1.9.3: run BEFORE upgradeProfileCards/fixStaticRows, which overwrite
       // [data-rating] with our local value (that made the filter's account gate
       // circular).
-      refineNativeRatingPage();
+      guardRender('rating page refine', refineNativeRatingPage);
       // v1.11.3 (deep audit M5): run the sort BEFORE fixStaticRows rewrites the
       // server's % widths to px (the fallback would otherwise read nothing).
-      refineNativeSort(); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
-      upgradeProfileCards();
-      fixStaticRows();
-      healRecentRows();
-      adoptRenderedLogIds(); // Surface NEW-1: recover log ids the site knows but we never captured
-      refinePersonalRatings(); // v1.6.7: exact values appended to the site's own ratings tooltips
-      refineActiveFilterChip(); // v1.10.6: the active-filter chip shows the exact quarter
+      guardRender('sort refine', refineNativeSort); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
+      guardRender('profile cards', upgradeProfileCards);
+      guardRender('static rows', fixStaticRows);
+      guardRender('recent rows', healRecentRows);
+      guardRender('log id adoption', adoptRenderedLogIds); // Surface NEW-1: recover log ids the site knows but we never captured
+      guardRender('personal ratings', refinePersonalRatings); // v1.6.7: exact values appended to the site's own ratings tooltips
+      guardRender('active filter chip', refineActiveFilterChip); // v1.10.6: the active-filter chip shows the exact quarter
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids
       // are monotonic so remembering them costs a tiny entry per call and is the
@@ -3770,7 +3801,7 @@
     // v1.13.19: the modal is already hidden, so modalGameId() would say 'modal';
     // read the container/form directly so a group repopulated for ANOTHER game
     // is never overwritten with the closed game's prefill.
-    restoreModalFieldNative(modalField, modalGameIdAny() || 'modal');
+    guardRender('modal restore', () => restoreModalFieldNative(modalField, modalGameIdAny() || 'modal'));
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => migrateUnscopedStorage(scan));
   else migrateUnscopedStorage(scan);
@@ -3780,6 +3811,9 @@
   // the main world, so this hook must not collide with it.
   window.__bgdQSDebug = {
     state, previews, scan, submitRating, clearRating, logKey, starsKey, initGame,
+    // Race#9 remainder: the render entry points exposed so a probe can force a
+    // paint throw and assert the caller still sees a consistent state/busy.
+    renderAll, setStateStars, applySitePostRateUI,
     // v1.3.13: surface helpers exposed for live probing (preview-browser tests
     // drive these directly — e.g. F2 seedState preservation, F3 modal recovery).
     fixStaticRows, upgradeProfileCards, isOwnProfileSurface, selfUsername,

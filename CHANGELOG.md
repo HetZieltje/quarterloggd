@@ -68,6 +68,16 @@
 
 ### Fixed
 
+- (2.5.14) Render can no longer strand state, revert a committed rating, or leave a
+  half-painted widget set. Every paint path in content/quarter-stars.js - renderAll and
+  each widget, the cancel and mirror passes, applySitePostRateUI's two blocks, the
+  static-row and profile-card repaint helpers, the geometry and row-id delegates, every
+  step of the healing scan, the modal restore - and the bridge's field reader are now
+  contained individually: a throw logs and the next paint continues, so one hostile
+  surface no longer aborts the rest. State stays the source of truth and busy is never
+  touched by render, so the next scan repaints the DOM. The submit/clear committed-vs-
+  failed discipline is unchanged.
+
 - (2.5.13) A server URL carrying a path no longer breaks every signed request.
   The client's canonical origin line is now the bare URL origin (scheme, host
   and port) instead of the raw string with trailing slashes stripped, matching
@@ -398,6 +408,35 @@
   `challenges_outstanding` / `challenge_expired` explain themselves.
 
 ### Changed
+
+- (2.5.14) The options-page export pre-check now soft-warns where the worker would still
+  accept the file. Stars-0 tombstones (aggregated into one line) and missing envelope
+  metadata - exportedAt, exportedBy, extensionVersion, which the importer never reads -
+  come back as result.warnings and the import proceeds; hard failures remain only for what
+  the worker's importer also rejects (non-JSON, wrong format or version, malformed
+  records, duplicate gameIds, over the 50000 cap). The export the extension writes stays
+  strict - createExport still throws on any warning - and the options page appends the
+  warnings to the import result.
+
+- (2.5.14) The fallback device key is isolated and surfaced. When IndexedDB exists but
+  cannot persist a non-extractable CryptoKey, the fallback JWK now lives in a dedicated
+  IndexedDB store instead of loose in chrome.storage.local; only when IndexedDB is absent
+  entirely does it stay in chrome.storage.local. A legacy loose JWK is adopted and moved
+  into the dedicated store, and the bound identity is still adopted on re-read, never
+  regenerated. The options page shows a warning line whenever the key is in fallback mode,
+  so the reduced assurance is visible rather than silent.
+
+- (2.5.14) The dead 2.1-2.2 bio verify marker is removed. The service worker deletes a
+  lingering bgd_qs2_autobind_marker key from storage once at startup - no button, no
+  ongoing auto-strip - so the residue the deleted autobind path used to clean up is gone
+  for good.
+
+- (2.5.14) The sync state machine distinguishes a mode refresh from an operation
+  completion. refreshMode still owns the engine lifecycle (reading settings, disabling
+  or re-arming the pull alarm); a new refreshState re-derives state from the stored
+  devices and session after a push, pull or revocation without re-reading settings or
+  touching the alarm. Both share one derivation, and device revocation still clears the
+  unbound state. Public behavior is unchanged for every caller.
 
 - (2.5.13) The minimum rating is 0.5 everywhere. 0.25 stopped being a product
   value in v1.8.0 - the client already floors at 0.5 and never paints it - but

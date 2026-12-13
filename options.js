@@ -250,11 +250,15 @@
   /* ------------------------------------------------------------------- status */
 
   // The status/challenge responses already carry the key storage kind; this is
-  // the only place it is shown to the user.
+  // the only place it is shown to the user. Both fallbacks mean an extractable
+  // JWK had to be persisted; only the destination differs.
   function setKeyStorageWarning(kind) {
     if (!els.keyStorageWarning) return;
     if (kind === 'storage-fallback') {
-      els.keyStorageWarning.textContent = 'Warning: this browser cannot store the sync key in secure IndexedDB, so it is kept as an extractable key in extension storage. Reconnecting on a browser with non-extractable key storage is safer.';
+      els.keyStorageWarning.textContent = 'Warning: this browser cannot store the sync key in secure IndexedDB, so it is kept as an extractable key in ordinary extension storage. Reconnecting on a browser with non-extractable key storage is safer.';
+      els.keyStorageWarning.classList.remove('hidden');
+    } else if (kind === 'indexeddb-fallback') {
+      els.keyStorageWarning.textContent = 'Warning: this browser cannot store the sync key as a non-extractable key, so an extractable copy is kept in the extension\'s isolated key store. Reconnecting on a browser with non-extractable key storage is safer.';
       els.keyStorageWarning.classList.remove('hidden');
     } else if (kind === 'error') {
       els.keyStorageWarning.textContent = 'The sync key could not be read from secure storage. Existing data was not overwritten; reconnect if sync stops working.';
@@ -266,7 +270,7 @@
 
   function renderStatus(status) {
     status = status || {};
-    setKeyStorageWarning(status.keyStorage);
+    setKeyStorageWarning(status.keyStorage || (status.keyStorageFallback ? 'storage-fallback' : null));
     var user = boundUsername();
     var identity = sessionIdentity(status);
     var session = status.session;
@@ -486,7 +490,8 @@
       els.challengeExpiry.textContent = challenge.expiresAt
         ? 'Token expires ' + formatTime(challenge.expiresAt) + ' (single use).'
         : 'Token is single use and expires after 15 minutes.';
-      if (response.fallbackKey) setKeyStorageWarning('storage-fallback');
+      if (response.keyStorage) setKeyStorageWarning(response.keyStorage);
+      else if (response.fallbackKey) setKeyStorageWarning('storage-fallback');
       showResult(els.connectResult, true,
         'Challenge created. Create a public list titled with the token (or paste it in your bio), then verify. The popup checks automatically.');
     });
@@ -654,6 +659,10 @@
         } else {
           message = 'Imported ' + count + ' rating' + (count === 1 ? '' : 's') + ' from ' + file.name + '.';
         }
+        // Soft pre-check notes (loose envelope, tombstones): the import went
+        // through, but the user should know what the worker will do with it.
+        var preWarnings = parsed.warnings || [];
+        if (preWarnings.length) message += ' Warnings: ' + preWarnings.join('; ') + '.';
         showResult(els.importResult, true, message);
         return loadStatus();
       });

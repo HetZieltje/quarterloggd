@@ -171,7 +171,13 @@
         createdAt: now(),
       });
     });
-    return { ok: true, token: token, expiresAt: expiresAt, fallbackKey: !!kp.fallback };
+    return {
+      ok: true,
+      token: token,
+      expiresAt: expiresAt,
+      fallbackKey: !!kp.fallback,
+      keyStorage: identity.getKeyStorageKind ? identity.getKeyStorageKind() : null,
+    };
   }
 
   // Shared gate for the verify-shaped calls: the pending challenge must be
@@ -800,5 +806,9 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     return true; // async response
   });
 
+  // The 2.1-2.2 bio verify marker has no reader since autobind was deleted
+  // (2.5.13): delete any lingering copy at startup so it is never carried
+  // forward. remove() is a no-op when the key is absent.
+  store.removeLegacyBioMarker().catch(function () {});
   engine.start().catch(function () {});
 }

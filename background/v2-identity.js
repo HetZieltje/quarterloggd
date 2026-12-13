@@ -4,8 +4,10 @@
 // as a NON-EXTRACTABLE CryptoKey in the service worker's own IndexedDB on the
 // extension origin: content-script IndexedDB belongs to backloggd.com, and a
 // key there would hand the site a signing oracle. Platforms that cannot persist
-// CryptoKey objects fall back to an extractable JWK in chrome.storage.local,
-// which the options UI flags (see getKeyStorageKind()).
+// CryptoKey objects fall back to an extractable JWK in a DEDICATED IndexedDB
+// store (isolated from every other extension key); only when IndexedDB is
+// absent entirely does it live in chrome.storage.local. The options UI flags
+// either fallback (see getKeyStorageKind()).
 //
 // Plain script (no bundler): loads as QS2Identity in the service worker via
 // importScripts and as a CommonJS module under Node for the unit tests.
@@ -17,8 +19,11 @@
   'use strict';
 
   const DB_NAME = 'bgd_qs2_identity';
-  const DB_VERSION = 1;
+  // v2: the dedicated fallback store. The upgrade creates it next to the
+  // CryptoKey store, so an existing install gains it on the next open.
+  const DB_VERSION = 2;
   const DB_STORE = 'keys';
+  const FALLBACK_DB_STORE = 'fallback-keys';
   const KEY_ID = 'device-key';
   const FALLBACK_JWK_KEY = 'bgd_qs2_device_key_jwk';
   const USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -207,6 +212,15 @@
         });
       });
     }
+    function storageRemove(key) {
+      return new Promise(function (resolve, reject) {
+        chromeApi.storage.local.remove(key, function () {
+          const err = chromeApi.runtime && chromeApi.runtime.lastError;
+          if (err) reject(new Error(err.message));
+          else resolve();
+        });
+      });
+    }
 
     function openDb() {
       return new Promise(function (resolve, reject) {
@@ -215,28 +229,29 @@
         req.onupgradeneeded = function () {
           const db = req.result;
           if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
+          if (!db.objectStoreNames.contains(FALLBACK_DB_STORE)) db.createObjectStore(FALLBACK_DB_STORE);
         };
         req.onsuccess = function () { resolve(req.result); };
         req.onerror = function () { reject(req.error || new Error('indexeddb_open_failed')); };
       });
     }
 
-    function idbGet() {
+    function idbGetFrom(storeName, key) {
       return openDb().then(function (db) {
         return new Promise(function (resolve, reject) {
-          const tx = db.transaction(DB_STORE, 'readonly');
-          const req = tx.objectStore(DB_STORE).get(KEY_ID);
+          const tx = db.transaction(storeName, 'readonly');
+          const req = tx.objectStore(storeName).get(key);
           req.onsuccess = function () { resolve(req.result || null); };
           req.onerror = function () { reject(req.error || new Error('indexeddb_read_failed')); };
         });
       });
     }
 
-    function idbPut(record) {
+    function idbPutTo(storeName, key, record) {
       return openDb().then(function (db) {
         return new Promise(function (resolve, reject) {
-          const tx = db.transaction(DB_STORE, 'readwrite');
-          tx.objectStore(DB_STORE).put(record, KEY_ID);
+          const tx = db.transaction(storeName, 'readwrite');
+          tx.objectStore(storeName).put(record, key);
           tx.oncomplete = function () { resolve(); };
           tx.onerror = function () { reject(tx.error || new Error('indexeddb_write_failed')); };
           tx.onabort = function () { reject(tx.error || new Error('indexeddb_write_aborted')); };
@@ -244,30 +259,88 @@
       });
     }
 
-    // Fallback ladder from section 5.1: extractable JWK in chrome.storage.local,
-    // flagged in the UI via getKeyStorageKind() === 'storage-fallback'.
-    async function loadFallback() {
+    function idbGet() { return idbGetFrom(DB_STORE, KEY_ID); }
+    function idbPut(record) { return idbPutTo(DB_STORE, KEY_ID, record); }
+    function idbGetFallbackJwk() { return idbGetFrom(FALLBACK_DB_STORE, KEY_ID); }
+    function idbPutFallbackJwk(jwk) { return idbPutTo(FALLBACK_DB_STORE, KEY_ID, jwk); }
+
+    function isPrivateJwk(jwk) {
+      return !!(jwk && jwk.kty === 'EC' && jwk.d);
+    }
+
+    // Fallback ladder from section 5.1. The extractable JWK is isolated in the
+    // dedicated IndexedDB store whenever IndexedDB exists (only CryptoKey
+    // persistence is unsupported there); chrome.storage.local is the last
+    // resort when IndexedDB is absent entirely. getKeyStorageKind() reports
+    // which destination the current key came from.
+    //
+    // A read failure is never "no fallback": regenerating over a stored JWK
+    // would orphan the server-bound identity, so it throws when neither
+    // destination yields a copy.
+    async function readFallbackJwk() {
+      let idbError = null;
+      if (idbFactory) {
+        try {
+          const jwk = await idbGetFallbackJwk();
+          if (isPrivateJwk(jwk)) return { jwk: jwk, kind: 'indexeddb-fallback' };
+        } catch (err) {
+          idbError = err;
+        }
+      }
       const items = await storageGet(FALLBACK_JWK_KEY);
       const jwk = items[FALLBACK_JWK_KEY];
-      if (jwk && jwk.kty === 'EC' && jwk.d) {
-        // Non-extractable in memory: signing needs no export, and the stored
-        // JWK is already the weakest link (migration to IndexedDB is the fix).
-        const privateKey = await cryptoApi.subtle.importKey(
-          'jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']
-        );
-        keyStorageKind = 'storage-fallback';
-        cached = {
-          privateKey: privateKey,
-          publicJwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
-          fallback: true,
-        };
-        return cached;
+      if (isPrivateJwk(jwk)) return { jwk: jwk, kind: 'storage-fallback' };
+      if (idbError) {
+        throw new Error('identity_fallback_read_failed: ' + String(idbError && idbError.message || idbError));
       }
+      return null;
+    }
+
+    async function adoptFallback(stored) {
+      // Non-extractable in memory: signing needs no export, the persisted JWK
+      // stays the weakest link. The stored JWK IS the bound identity (its
+      // public half is already on the server): adopt it, never regenerate.
+      const privateKey = await cryptoApi.subtle.importKey(
+        'jwk', stored.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']
+      );
+      let kind = stored.kind;
+      if (kind === 'storage-fallback' && idbFactory) {
+        // A loose copy from before the isolation: move it into the dedicated
+        // store now that IndexedDB is usable. The JWK is unchanged, so the
+        // identity survives the move; a failed move keeps the loose copy.
+        try {
+          await idbPutFallbackJwk(stored.jwk);
+          kind = 'indexeddb-fallback';
+          try { await storageRemove(FALLBACK_JWK_KEY); } catch (_) { /* keep both, dedicated wins */ }
+        } catch (_) { /* keep the loose copy */ }
+      }
+      keyStorageKind = kind;
+      cached = {
+        privateKey: privateKey,
+        publicJwk: { kty: 'EC', crv: 'P-256', x: stored.jwk.x, y: stored.jwk.y },
+        fallback: true,
+      };
+      return cached;
+    }
+
+    async function persistFallbackJwk(jwk) {
+      if (idbFactory) {
+        try {
+          await idbPutFallbackJwk(jwk);
+          return 'indexeddb-fallback';
+        } catch (_) { /* dedicated store unusable: ordinary storage is the last resort */ }
+      }
+      await storageSet({ [FALLBACK_JWK_KEY]: jwk });
+      return 'storage-fallback';
+    }
+
+    async function loadFallback() {
+      const stored = await readFallbackJwk();
+      if (stored) return adoptFallback(stored);
       const pair = await generateKeypair(cryptoApi, true);
       const privateJwk = await cryptoApi.subtle.exportKey('jwk', pair.privateKey);
       const publicJwk = await cryptoApi.subtle.exportKey('jwk', pair.publicKey);
-      await storageSet({ [FALLBACK_JWK_KEY]: privateJwk });
-      keyStorageKind = 'storage-fallback';
+      keyStorageKind = await persistFallbackJwk(privateJwk);
       cached = { privateKey: pair.privateKey, publicJwk: publicJwk, fallback: true };
       return cached;
     }
@@ -302,11 +375,8 @@
       // public half - e.g. an earlier transient IDB write failure landed us
       // there). Consult it BEFORE generating a fresh key: the fresh key would
       // orphan the bound server identity on the next successful IDB write.
-      const fallbackItems = await storageGet(FALLBACK_JWK_KEY);
-      const storedJwk = fallbackItems[FALLBACK_JWK_KEY];
-      if (storedJwk && storedJwk.kty === 'EC' && storedJwk.d) {
-        return loadFallback();
-      }
+      const storedFallback = await readFallbackJwk();
+      if (storedFallback) return adoptFallback(storedFallback);
       let pair = null;
       try {
         // extractable=false: the private key can never be exported. The public

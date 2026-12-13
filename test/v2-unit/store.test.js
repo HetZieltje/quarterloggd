@@ -78,6 +78,20 @@ test('persisted apply marker suppresses an echo after a worker restart', async f
   assert.equal(await store2.isEcho('acct', 'bgd_qs_stars_acct_111', 3), false);
 });
 
+test('startup cleanup removes a lingering 2.1-2.2 bio marker and nothing else', async function () {
+  const rig = createRig();
+  await rig.seed({
+    [QS2Store.LEGACY_BIO_MARKER_KEY]: 'pending',
+    'bgd_qs_stars_acct_111': 4,
+  });
+  await rig.store.removeLegacyBioMarker();
+  const dump = await rig.store.get(null);
+  assert.equal(dump[QS2Store.LEGACY_BIO_MARKER_KEY], undefined);
+  assert.equal(dump['bgd_qs_stars_acct_111'], 4);
+  // Idempotent: a second startup with no marker is a no-op, not an error.
+  await rig.store.removeLegacyBioMarker();
+});
+
 test('stale apply markers do not suppress a later real edit', async function () {
   const rig = createRig();
   await rig.store.apply('acct', '111', 4.25, { updatedAt: 10, deviceId: 'd1', syncedAt: 10 });

@@ -334,6 +334,80 @@ test('revoked device clears the binding and degrades instead of retrying', async
   assert.equal(Object.keys(await rig.store.getQueue('acct')).length, 1, 'queue entries survive');
 });
 
+test('mode refresh owns the engine lifecycle: sync arms, local disables', async function () {
+  const rig = createRig();
+  await rig.bind('acct', { deviceId: 'd1' });
+  // The storage write lands first (as chrome.storage would), then the event.
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.engine.handleStorageChanged({
+    [rig.QS2Store.SETTINGS_KEY]: { oldValue: { storageMode: 'local' }, newValue: { storageMode: 'sync' } },
+  });
+  assert.equal(rig.engine.getState(), 'idle');
+  assert.ok(rig.chrome._alarmCalls.active[QS2Sync.PULL_ALARM], 'sync mode re-arms the pull alarm');
+  await rig.store.updateSettings({ storageMode: 'local' });
+  await rig.engine.handleStorageChanged({
+    [rig.QS2Store.SETTINGS_KEY]: { oldValue: { storageMode: 'sync' }, newValue: { storageMode: 'local' } },
+  });
+  assert.equal(rig.engine.getState(), 'disabled');
+  assert.equal(rig.chrome._alarmCalls.active[QS2Sync.PULL_ALARM], undefined);
+});
+
+test('operation completion re-derives state without re-arming the mode', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  assert.equal(rig.engine.getState(), 'idle');
+  // A revocation clears the binding; the mode alarm is not the operation's job.
+  rig.chrome.alarms.clear(QS2Sync.PULL_ALARM);
+  await rig.store.clearDevice('acct');
+  await rig.engine.refreshState();
+  assert.equal(rig.engine.getState(), 'unbound', 're-derived from storage, not left idle/pushing');
+  assert.equal(rig.chrome._alarmCalls.active[QS2Sync.PULL_ALARM], undefined,
+    'the completion path does not recreate the mode alarm');
+});
+
+test('a revoked device during pull clears the binding and leaves the engine unbound', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'GET' && call.url.indexOf('/v1/ratings') >= 0) {
+        return { status: 401, body: { error: 'revoked_device' } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  const res = await rig.engine.pull();
+  assert.equal(res.ok, true, 'degraded, not failed');
+  assert.equal(await rig.store.getDevice('acct'), null);
+  assert.equal(await rig.store.getActiveAccount(), null);
+  assert.equal(rig.engine.getState(), 'unbound');
+  assert.equal((await rig.store.getSettings()).lastError, 'device_revoked');
+});
+
+test('revoking one of two devices re-derives idle from the remaining binding', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'GET' && call.headers['X-QS-Device'] === 'd1') {
+        return { status: 401, body: { error: 'revoked_device' } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.setDevice('other', {
+    userId: 2, username: 'other', deviceId: 'd2', serverUrl: 'http://localhost:8787', boundAt: rig.clock.now,
+  });
+  await rig.engine.refreshMode();
+  await rig.engine.pull();
+  assert.equal(await rig.store.getDevice('acct'), null);
+  assert.ok(await rig.store.getDevice('other'));
+  assert.equal(rig.engine.getState(), 'idle');
+});
+
 test('pull records lastError when the 100k page guard truncates', async function () {
   const rig = createRig({
     fetch: async function (call) {

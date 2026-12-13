@@ -308,7 +308,7 @@
       const active = await store.getActiveAccount();
       if (active === dev.account) await store.setActiveAccount(null);
       await store.setLastError('device_revoked');
-      await refreshMode();
+      await refreshState();
     }
 
     /* ---------------- mode ---------------- */
@@ -325,12 +325,30 @@
       clearRetryAlarm();
     }
 
+    // The state the stored devices + session imply right now. Both refresh
+    // paths share this one derivation so they can never disagree.
+    async function deriveState() {
+      return syncStateFor(await store.listDevices(), await store.getSession());
+    }
+
+    // MODE refresh: settings/storageMode (or a session report re-arming the
+    // engine) may have changed. Only this path owns the engine lifecycle:
+    // local mode disables it, sync mode re-arms the pull alarm.
     async function refreshMode() {
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') { disableSync(); return; }
       ensureAlarm();
-      const devices = await store.listDevices();
-      setState(syncStateFor(devices, await store.getSession()));
+      setState(await deriveState());
+    }
+
+    // OPERATION COMPLETION: a push/pull (or the revocation inside one) just
+    // finished. The operation loops already re-checked the mode, so this path
+    // does not reread settings or touch the alarm - but it DOES re-derive from
+    // storage: a revoked device's binding is gone by now, and that
+    // re-derivation is what turns a stale idle/pushing into unbound (or
+    // signed_out) instead of leaving the pre-revocation state behind.
+    async function refreshState() {
+      setState(await deriveState());
     }
 
     async function enableSync() {
@@ -660,7 +678,7 @@
           await store.setLastError(null);
           attempts.pull = 0;
         }
-        if (revokedAny) await refreshMode();
+        if (revokedAny) await refreshState();
         else setState('idle');
         return { ok: true };
       } catch (err) {
@@ -913,10 +931,10 @@
           ensureRetryAlarm(nextRetryAt).catch(function () {});
         }
         if (revokedAccounts.size) {
-          // handleRevokedDevice + refreshMode left the engine unbound; do
+          // handleRevokedDevice + refreshState left the engine unbound; do
           // not overwrite that with idle. The drain itself succeeded in the
           // degraded sense: nothing more can be pushed for those accounts.
-          await refreshMode();
+          await refreshState();
         } else if (await store.getSession()) {
           // Mirror the session at completion: the in-loop checks only run
           // between iterations, so a flip during the FINAL push (sign-out or
@@ -1048,6 +1066,7 @@
       // storage); expose it so the popup can rehydrate the wizard instead of
       // silently invalidating the token the user already pasted.
       const storedPending = await store.getPending();
+      const keyStorage = identity.getKeyStorageKind ? identity.getKeyStorageKind() : null;
       return {
         state: state,
         mode: settings.storageMode,
@@ -1084,7 +1103,10 @@
           username: storedPending.username,
           expiresAt: storedPending.expiresAt,
         } : null,
-        keyStorage: identity.getKeyStorageKind ? identity.getKeyStorageKind() : null,
+        keyStorage: keyStorage,
+        // The extractable-JWK fallback (either destination): the options page
+        // surfaces this as a reduced-assurance warning, not a hard error.
+        keyStorageFallback: keyStorage === 'storage-fallback' || keyStorage === 'indexeddb-fallback',
       };
     }
 
@@ -1093,6 +1115,7 @@
       enableSync: enableSync,
       disableSync: disableSync,
       refreshMode: refreshMode,
+      refreshState: refreshState,
       handleStorageChanged: handleStorageChanged,
       handleAlarm: handleAlarm,
       onSessionChanged: onSessionChanged,
