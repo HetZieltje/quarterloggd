@@ -31,6 +31,13 @@ See [PRIVACY.md](PRIVACY.md). In Cloud mode the sync server stores your quarter 
 
 Release builds are produced by `dev/package-release.js` into `release/v<version>/`, with the version read from `manifest.json`.
 
+## Documentation
+
+- `README.md` - this file: what the extension is, features, install, privacy, layout, development.
+- `INSTALL.md` - loading the unpacked extension, first steps, Cloud connection, troubleshooting.
+- `PRIVACY.md` - what sync stores and what never leaves the browser.
+- `CHANGELOG.md` - the user-visible change log.
+
 ## Development
 
 V2 unit suite (plain Node, no dependencies):
