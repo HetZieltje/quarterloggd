@@ -81,6 +81,14 @@
     status: null
   };
 
+  // In-flight guards: a local verify owns the challenge box until its answer,
+  // and load/import generations keep an older slower response from
+  // overwriting newer UI state.
+  var verifyInFlight = false;
+  var settingsGen = 0;
+  var statusGen = 0;
+  var importGen = 0;
+
   /* ---------------------------------------------------------------- messaging */
 
   function send(message) {
@@ -210,7 +218,9 @@
   }
 
   function loadSettings() {
+    var gen = ++settingsGen;
     return send({ type: 'qs2_getSettings' }).then(function (response) {
+      if (gen !== settingsGen) return; // a newer load/save owns the controls
       if (!response.ok) {
         showResult(els.settingsResult, false, response.error || 'Could not load settings.');
         return;
@@ -225,6 +235,8 @@
         showResult(els.settingsResult, false, response.error || 'Could not save settings.');
         return loadSettings();
       }
+      // The save answer is newer than any load started before it.
+      settingsGen++;
       if (response.settings) {
         applySettings(response.settings);
       } else {
@@ -285,7 +297,9 @@
       : '';
     els.statusUser.textContent = identity !== null ? identity : (user || 'Not connected');
     els.statusPull.textContent = formatTime(status.lastPullAt);
-    var lastError = status.lastError ? String(status.lastError) : 'None';
+    var lastError = status.lastError
+      ? (friendly(status.lastError) || String(status.lastError))
+      : 'None';
     els.statusError.textContent = lastError;
     els.statusError.classList.toggle('error-text', Boolean(status.lastError));
     var depth = status.queueDepth;
@@ -355,6 +369,9 @@
       revoke.type = 'button';
       revoke.className = 'danger small';
       revoke.textContent = 'Revoke';
+      // Every row's button reads "Revoke": name the device for screen readers.
+      revoke.setAttribute('aria-label',
+        'Revoke ' + (device.name || 'device') + ' (' + shortId(device.deviceId) + ')');
       revoke.addEventListener('click', function () {
         revokeDevice(device, isCurrent);
       });
@@ -364,7 +381,9 @@
   }
 
   function loadStatus() {
+    var gen = ++statusGen;
     return send({ type: 'qs2_getStatus' }).then(function (response) {
+      if (gen !== statusGen) return; // a newer refresh owns the page
       if (!response.ok) {
         state.status = null;
         els.statusUser.textContent = 'Not connected';
@@ -374,6 +393,11 @@
         els.statusQueue.textContent = '-';
         els.disconnect.classList.add('hidden');
         els.connectBox.classList.remove('hidden');
+        // Derived connect text and the challenge box describe the status we
+        // just lost - reset them instead of showing a stale account.
+        els.connectHeading.textContent = 'Connect this browser';
+        els.connectExtra.textContent = '';
+        retractPendingChallenge();
         renderDevices([]);
         return;
       }
@@ -381,8 +405,23 @@
       state.status = status;
       renderStatus(status);
       renderDevices(Array.isArray(status.devices) ? status.devices : []);
-      adoptPendingChallenge(status);
+      if (status.pending && status.pending.token) adoptPendingChallenge(status);
+      else retractPendingChallenge();
     });
+  }
+
+  // Drop a dead challenge from the page: no stored pending challenge (verified
+  // elsewhere, expired or disconnected) and no local verify running means the
+  // displayed token can never succeed. A token the user edited by hand is
+  // theirs and is left alone.
+  function retractPendingChallenge() {
+    if (verifyInFlight) return;
+    var typed = els.challengeToken.value.trim();
+    if (typed && typed !== els.challengeTokenDisplay.textContent) return;
+    els.challengeBox.classList.add('hidden');
+    els.challengeToken.value = '';
+    els.challengeTokenDisplay.textContent = '';
+    els.challengeExpiry.textContent = '';
   }
 
   // A challenge started in the popup survives it (it lives in the service
@@ -392,10 +431,21 @@
   function adoptPendingChallenge(status) {
     var pending = status && status.pending;
     if (!pending || !pending.token) return;
-    // Already bound: a lingering pending challenge is stale (its token was
-    // consumed by the binding). The connect block is hidden, so adopting
-    // would orphan the challenge box under the device list.
-    if (boundUsername()) return;
+    // The connect block is the challenge's home; when it is hidden the box
+    // would orphan under the device list.
+    if (els.connectBox.classList.contains('hidden')) {
+      retractPendingChallenge();
+      return;
+    }
+    // A pending challenge for the account already bound is stale (its token
+    // was consumed by that binding). One for a DIFFERENT account is
+    // legitimate: the second-account flow deliberately connects X while Y
+    // stays bound.
+    var user = boundUsername();
+    if (user && pending.username === user) {
+      retractPendingChallenge();
+      return;
+    }
     var boxVisible = !els.challengeBox.classList.contains('hidden');
     if (boxVisible && els.challengeToken.value.trim()) return;
     els.challengeBox.classList.remove('hidden');
@@ -443,13 +493,17 @@
   }
 
   function handleVerifyResponse(response) {
+    verifyInFlight = false;
     els.verifyChallenge.disabled = false;
     if (!response.ok) {
       var code = response.error || 'verify_failed';
       var text = friendly(code, response.retryAfterSeconds, { carrier: 'bio', hasToken: true })
         || 'Verification failed (' + code + '). Is the token still on your public profile?';
       showResult(els.connectResult, false, text);
-      return;
+      // The server may have bound the account even though this answer was
+      // lost (or another surface finished it): re-read instead of trusting
+      // the failure text until a manual Refresh.
+      return loadStatus();
     }
     var username = response.username || els.username.value.trim();
     showResult(els.connectResult, true,
@@ -467,6 +521,7 @@
       showResult(els.connectResult, false, 'Enter the token first.');
       return;
     }
+    verifyInFlight = true;
     els.verifyChallenge.disabled = true;
     // 2.3.0 primary carrier is the list title (Read A); the bio paste stays a
     // documented fallback. A not-visible answer may just mean the user used
@@ -491,6 +546,7 @@
         return;
       }
       showResult(els.connectResult, true, 'Disconnected.');
+      retractPendingChallenge();
       return Promise.all([loadSettings(), loadStatus()]);
     });
   }
@@ -551,15 +607,27 @@
       anchor.click();
       anchor.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-      showResult(els.exportResult, true, 'Exported to ' + filename + '.');
+      var skipped = typeof response.skippedNoTimestamp === 'number' ? response.skippedNoTimestamp : 0;
+      if (skipped > 0) {
+        // A backup that silently leaves ratings out is worse than a loud one.
+        showResult(els.exportResult, false,
+          'Exported to ' + filename + ', but ' + skipped + ' rating' + (skipped === 1 ? '' : 's') +
+          ' without a timestamp were left out. Open Backloggd once so they get stamped, then export again.');
+      } else {
+        showResult(els.exportResult, true, 'Exported to ' + filename + '.');
+      }
     });
   }
 
   function importRatings() {
     var file = els.importInput.files && els.importInput.files[0];
     if (!file) return;
+    // Generation guard: choosing file B while A is still importing must not
+    // let A's late answer clear B's selection or overwrite B's result.
+    var gen = ++importGen;
     hide(els.importResult);
     file.text().then(function (text) {
+      if (gen !== importGen) return;
       var parsed = ExportCore.parse(text);
       if (!parsed.ok) {
         showResult(els.importResult, false, 'Invalid export file: ' + parsed.error);
@@ -567,20 +635,30 @@
         return;
       }
       return send({ type: 'qs2_import', text: text }).then(function (response) {
+        if (gen !== importGen) return;
         els.importInput.value = '';
         if (!response.ok) {
           showResult(els.importResult, false, response.error || 'Import failed.');
           return;
         }
         var count = parsed.value.ratings.length;
-        var message = 'Imported ' + count + ' rating' + (count === 1 ? '' : 's') +
-          ' from ' + file.name + '.';
-        if (typeof response.imported === 'number') message += ' ' + response.imported + ' applied.';
-        if (typeof response.skipped === 'number') message += ' ' + response.skipped + ' skipped (older).';
+        var message;
+        if (typeof response.imported === 'number') {
+          // Lead with what the worker actually applied: every record in the
+          // file may have been skipped as older or invalid.
+          message = 'Import finished: ' + response.imported + ' applied';
+          if (typeof response.skipped === 'number' && response.skipped > 0) {
+            message += ', ' + response.skipped + ' skipped (older or invalid)';
+          }
+          message += '. ' + count + ' record' + (count === 1 ? '' : 's') + ' in ' + file.name + '.';
+        } else {
+          message = 'Imported ' + count + ' rating' + (count === 1 ? '' : 's') + ' from ' + file.name + '.';
+        }
         showResult(els.importResult, true, message);
         return loadStatus();
       });
     }).catch(function (error) {
+      if (gen !== importGen) return;
       els.importInput.value = '';
       showResult(els.importResult, false, 'Could not read the file: ' + (error.message || error));
     });

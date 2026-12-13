@@ -87,19 +87,27 @@
 
   // Request canonical (section 5.2):
   //   METHOD \n pathAndQuery \n bodyHash \n timestamp \n nonce \n deviceId
-  // bodyHash = sha256hex(rawBody); sha256hex("") for bodyless requests.
+  //   [\n serverOrigin]
+  // serverOrigin is appended when supplied (every production request does):
+  // without it a signature is portable between servers, so an origin allowed
+  // as serverUrl could replay it against production. The verifying server
+  // must build the same string from its own normalized origin.
   async function canonicalRequest(cryptoApi, parts) {
     const p = parts || {};
     const body = p.body === undefined || p.body === null ? '' : String(p.body);
     const bodyHash = await sha256hex(cryptoApi, body);
-    return [
+    const lines = [
       String(p.method || 'GET').toUpperCase(),
       String(p.pathAndQuery || '/'),
       bodyHash,
       String(p.timestamp),
       String(p.nonce),
       String(p.deviceId),
-    ].join('\n');
+    ];
+    if (p.serverOrigin !== undefined && p.serverOrigin !== null && String(p.serverOrigin) !== '') {
+      lines.push(normalizeOrigin(p.serverOrigin));
+    }
+    return lines.join('\n');
   }
 
   // Verify canonical (section 5.1 step 4):
@@ -230,8 +238,10 @@
       const items = await storageGet(FALLBACK_JWK_KEY);
       const jwk = items[FALLBACK_JWK_KEY];
       if (jwk && jwk.kty === 'EC' && jwk.d) {
+        // Non-extractable in memory: signing needs no export, and the stored
+        // JWK is already the weakest link (migration to IndexedDB is the fix).
         const privateKey = await cryptoApi.subtle.importKey(
-          'jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']
+          'jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']
         );
         keyStorageKind = 'storage-fallback';
         cached = {
@@ -250,7 +260,7 @@
       return cached;
     }
 
-    async function getKeypair() {
+    async function loadKeypair() {
       if (cached) return cached;
       let record = null;
       try {
@@ -307,6 +317,25 @@
       }
       cached = { privateKey: pair.privateKey, publicJwk: publicJwk, fallback: false };
       return cached;
+    }
+
+    // Single-flight: two concurrent first calls (double-click Connect, a
+    // challenge racing a signed request on a fresh install) must await ONE
+    // generation. Without this each generates a keypair and the loser is
+    // orphaned while the server binds the winner - breaking the binding.
+    let keypairPromise = null;
+    function getKeypair() {
+      if (cached) return Promise.resolve(cached);
+      if (!keypairPromise) {
+        keypairPromise = loadKeypair().then(function (kp) {
+          keypairPromise = null;
+          return kp;
+        }, function (err) {
+          keypairPromise = null;
+          throw err;
+        });
+      }
+      return keypairPromise;
     }
 
     async function exportJwk() {

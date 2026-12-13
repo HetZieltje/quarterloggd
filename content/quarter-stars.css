@@ -112,13 +112,9 @@
  * quarter) inside the EXISTING anchor. These rules only lay them out;
  * the bars themselves keep the site's own .bar-h styling (no new look).
  *
- * v2: one native column is ONE half-star slot, so each quarter bar owns
- * half a column. Give every quarter bar 70% of its half-slot and center it
- * there: 15% of the column stays as a seam between the two quarters and
- * another 15% between neighbouring columns, instead of 20 butt-joined bars.
- * The percentages keep each pair centered on the native half-star position
- * (so the 0.5 and 5 axis labels stay truthful); max() keeps a sliver visible
- * when the graph is very narrow. */
+ * Width/left are written INLINE by the content script (it splits the column
+ * and halves it per quarter). The old 35%/7.5% seam rules here never applied -
+ * inline styles always win - so they were dropped: one source of truth. */
 .top-tooltip a[data-qs-quarters] {
   position: relative;
 }
@@ -126,15 +122,6 @@
 .top-tooltip a[data-qs-quarters] > .bar-h {
   position: absolute;
   bottom: 0;
-  width: max(2px, 35%); /* 70% of the half-column slot; never thinner than 2px on very narrow graphs */
-}
-
-.top-tooltip a[data-qs-quarters] > .bar-h:first-child {
-  left: 7.5%;
-}
-
-.top-tooltip a[data-qs-quarters] > .bar-h:nth-child(2) {
-  right: 7.5%;
 }
 
 /* v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25 slot is

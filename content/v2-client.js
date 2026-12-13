@@ -34,6 +34,9 @@
   // pageUser() (v2.5.1; that script loads first and profileUsername delegates
   // to it). Same shape the read tier validates for game ids (section 7).
   const GAME_ID_RE = /^\d{1,12}$/;
+  // Same rater charset the SW validates a username against before any request:
+  // an entry whose extracted rater fails this is skipped, never fetched wrong.
+  const USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
   // The shared geometry path (content/v2-geometry.js, first file of the
   // isolated-world array). A missing object means nothing to paint with:
@@ -56,6 +59,16 @@
   let feedFetched = null;
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
+  // v2.5.12: raters already requested for the current document (reset with
+  // feedFetched). A rater that appears AFTER the first read (infinite scroll, a
+  // lazy feed entry) is fetched by the debounced top-up below instead of
+  // staying at the site's floored value until the next navigation.
+  let requestedRaters = new Set();
+  let raterTopUpTimer = null;
+  // Cap concurrent SW profile reads: a busy homepage names dozens of raters at
+  // once and an unbounded Promise.all stampedes the server's rate limit - every
+  // over-limit entry then silently stays unenhanced (the SW does not retry).
+  const RATER_CONCURRENCY = 4;
 
   // v2.5.0: the fetched map is also the exact-value source for quarter-stars.js's
   // quarter-aware sort on foreign collection views (/u/<name>/games/.../by/
@@ -79,20 +92,45 @@
   }
   function clearProfileRatings() {
     window.__bgdQS2Profile = null;
-    // No refine call here. The navigation clears are followed by quarter-stars.js's
-    // turbo:load re-scan; the failed-read path leaves the last applied order
-    // standing until the next scan, which clears it (the retired map no longer
-    // matches the page, and the foreign sort branch never re-ranks without one).
+    // Announce the retirement so quarter-stars.js re-runs its sort/filter
+    // refinement NOW instead of keeping the retired map's order and hidden
+    // rows until the next scan. The consumer treats a null map as "no exact
+    // values" and leaves the site's order standing, so this is always safe.
+    window.dispatchEvent(new CustomEvent('bgd-qs2-profile'));
   }
 
   // V1's own-surface gate (quarter-stars.js exposes it for live probing). The
   // own profile is painted from local storage by V1; painting server values
   // over it could fight the storage path, so the client stays out. When the
   // gate cannot be evaluated the conservative answer is "own" (never paint).
+  //
+  // isOwnProfileSurface() is false both for a genuinely foreign page AND while
+  // the signed-in identity has not hydrated (selfUsername() null) - treating
+  // that second case as "foreign" painted server values over the own profile's
+  // V1 rows and published a map that flipped the foreign sort on for our own
+  // games page. So a non-true answer from it is not enough: paint only on a
+  // POSITIVE foreign signal - a known page user that differs from a known self,
+  // or a signed-out page (no self to be). Otherwise stay out like the own case.
   function ownSurface() {
     const dbg = window.__bgdQSDebug;
     if (!dbg || typeof dbg.isOwnProfileSurface !== 'function') return true;
-    try { return !!dbg.isOwnProfileSurface(); } catch (_) { return true; }
+    try {
+      if (dbg.isOwnProfileSurface()) return true;
+      const self = typeof dbg.selfUsername === 'function' ? dbg.selfUsername() : null;
+      const pageUser = typeof dbg.pageUser === 'function' ? dbg.pageUser() : null;
+      if (pageUser && self && pageUser !== self) return false;
+      if (pageUser && !self && document.body &&
+          document.body.dataset.authenticated === 'false') return false;
+      return true;
+    } catch (_) { return true; }
+  }
+
+  // Positively the own profile (never "unknown"): only used to skip the fetch
+  // entirely - the conservative ownSurface() still guards every paint.
+  function confirmedOwnSurface() {
+    const dbg = window.__bgdQSDebug;
+    if (!dbg || typeof dbg.isOwnProfileSurface !== 'function') return false;
+    try { return !!dbg.isOwnProfileSurface(); } catch (_) { return false; }
   }
 
   // The /u/<username> segment of the current page, charset-validated; null on
@@ -109,14 +147,19 @@
 
   // Defense in depth: clamp a fetched value to a valid quarter before it ever
   // reaches the renderer. Any positive finite number snaps onto the 0.25 grid
-  // and into [0.25, 5]; anything else cannot represent a rating (null).
+  // and into [0.5, 5]; anything else cannot represent a rating (null).
   // Strict type gate first — same contract as V1's validStoredStars: Number()
   // coercion would admit true, '4.25', ['4.25'] and render them as ratings.
+  // The floor is 0.5, not 0.25: the product never stores a 0.25 rating (V1's
+  // validStoredStars rejects it, the histogram treats the 0.25 slot as dead),
+  // so admitting one here paints a quarter the rest of the page cannot agree
+  // with. One shared validity rule at the boundary.
   function clampQuarter(value) {
     const n = typeof value === 'number' ? value : NaN;
     if (!Number.isFinite(n) || n <= 0) return null;
     const q = Math.round(n * 4) / 4;
-    return Math.min(5, Math.max(0.25, q));
+    if (q < 0.5) return null;
+    return Math.min(5, q);
   }
 
   // One SW round trip. Every failure mode (no worker, lastError, malformed
@@ -225,6 +268,9 @@
     renderFeed();
     renderFriendPlays();
     renderGraph(); // v2.5.6: the histogram pass shares every render path
+    // Entries added after the first read (infinite scroll) name raters we have
+    // not requested yet: top them up, debounced so a scroll burst is one pass.
+    scheduleRaterTopUp();
   }
 
   function renderProfileRows() {
@@ -235,12 +281,20 @@
     if (ownSurface()) return; // V1 storage path owns the own profile
     if (geom) {
       document.querySelectorAll('.star-ratings-static').forEach(row => {
+        // Multi-rater widgets (the friends feed / friend-plays strip) show
+        // OTHER users' ratings: the page user's map must never paint into
+        // them or it would put the profile owner's quarter on a stranger's
+        // entry. Those rows belong to the rater-keyed feed path.
+        if (row.closest('#friends-activity, #friend_plays')) return;
         const gameId = geom.rowGameId(row);
         if (gameId == null) return;
         const stars = fetched.get(gameId);
         if (stars != null) {
           preserveServerRating(row);
           geom.fixStaticRow(row, stars);
+          // Ownership mark for undoPaint: V1 paints its own rows through the
+          // SAME geometry helper, so an unscoped undo would strip V1's styles.
+          row.__qsV2Painted = true;
         }
       });
     }
@@ -263,7 +317,8 @@
       const row = entry.querySelector('.star-ratings-static');
       if (!userLink || !card || !row) return;
       const m = /^\/u\/([^/]+)\/?$/.exec(userLink.getAttribute('href') || '');
-      const rater = m && m[1] ? decodeURIComponent(m[1]) : null;
+      let rater = m && m[1] ? decodeURIComponent(m[1]) : null;
+      if (rater && !USERNAME_RE.test(rater)) rater = null;
       const gameId = card.getAttribute('game_id');
       if (!rater || !GAME_ID_RE.test(gameId || '')) return;
       out.push({ rater: rater, gameId: gameId, row: row });
@@ -280,6 +335,7 @@
       if (stars == null) return; // rater shares nothing for this game
       preserveServerRating(en.row);
       geom.fixStaticRow(en.row, stars);
+      en.row.__qsV2Painted = true;
       painted++;
     });
     return painted;
@@ -295,9 +351,21 @@
   // only). The game page has no page username, so load() reaches this
   // surface through the same per-rater branch as the feed.
   function pageGameId() {
-    const el = document.querySelector('[game_id]');
-    const gid = el ? el.getAttribute('game_id') : null;
-    return gid != null && GAME_ID_RE.test(gid) ? gid : null;
+    // Prefer the page's own header/rating widget over the first [game_id] in
+    // document order: a recommendation rail, activity card or ad slot above the
+    // header would otherwise make the strip request/paint another game's map.
+    const candidates = [
+      document.querySelector('#game_rating_widget [game_id]'),
+      document.querySelector('input[name="rating"][game_id]'),
+      document.querySelector('#game_header [game_id]'),
+      document.querySelector('[game_id]'),
+    ];
+    for (const el of candidates) {
+      if (!el) continue;
+      const gid = el.getAttribute('game_id');
+      if (gid != null && GAME_ID_RE.test(gid)) return gid;
+    }
+    return null;
   }
 
   function friendPlaysEntries() {
@@ -312,8 +380,11 @@
       const link = col.querySelector('a.top-tooltip[data-tippy-content]') || col.querySelector('a[href^="/u/"]');
       let rater = null;
       if (link) {
-        const tip = link.getAttribute('data-tippy-content');
-        if (tip) rater = tip;
+        const tip = (link.getAttribute('data-tippy-content') || '').trim();
+        // The tooltip is a rater only when it is the bare username - a richer
+        // tooltip ("Rated 4.5 - name") makes the SW reject the read. Fall back
+        // to the /u/ href, which is the structural identifier.
+        if (USERNAME_RE.test(tip)) rater = tip;
         else {
           const m = /^\/u\/([^/]+)\//.exec(link.getAttribute('href') || '');
           if (m && m[1]) {
@@ -321,6 +392,7 @@
           }
         }
       }
+      if (rater && !USERNAME_RE.test(rater)) rater = null;
       const p = col.querySelector('p.subtitle-text');
       if (!rater || !p) return;
       out.push({ rater: rater, gameId: gameId, text: p });
@@ -445,14 +517,20 @@
     // one count to their nearest quarter (the V2 source - V1 reads local
     // storage for the same moves).
     const qc = new Array(21).fill(0);
+    let parsed = 0; // columns whose count we could actually read
     cols.forEach(col => {
       const a = col.querySelector('a[href]');
       const m = /rating:(\d+)/.exec((a && a.getAttribute('href')) || '');
       const n = m ? parseInt(m[1], 10) : 0;
       const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
       const c = cm ? parseInt(cm[1], 10) : 0;
+      if (cm) parsed++;
       if (n >= 1 && n <= 10) qc[2 * n] += c;
     });
+    // A localized/restructured tooltip yields no counts at all: painting then
+    // would flatten the site's own chart to 1% bars under an "empty" class.
+    // Leave the native widget untouched instead of destroying it silently.
+    if (!parsed) return 0;
     fetched.forEach(stars => {
       const sq = 2 * Math.floor(stars * 2); // where the server counted it
       const tq = Math.round(stars * 4); // nearest quarter
@@ -491,6 +569,14 @@
         b2.className = 'bar-h empty';
         a.appendChild(b2);
         bars = [...a.querySelectorAll('.bar-h')];
+      }
+      if (!bars[0] || !bars[1]) {
+        // Malformed column (no native bars to treat): leave it untouched
+        // instead of throwing out of the whole render pass.
+        a.removeAttribute('data-qs-quarters');
+        delete a.__qsQc;
+        delete a.__qsGraphSeed;
+        return;
       }
       // The lowest column holds only ONE real quarter (0.5): its lower slot
       // (0.25) is never a rating. Put the 0.5 bar on the LEFT half so it sits
@@ -543,7 +629,7 @@
         // attributes but not listeners, so an attribute guard would leave
         // restored anchors permanently unwired (V1 v1.9.3 rule).
         a.__qsTipWired = true;
-        a.addEventListener('mousemove', ev => {
+        const onMove = ev => {
           const rect = a.getBoundingClientRect();
           if (rect.width <= 0) return;
           const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
@@ -588,13 +674,13 @@
           const stars = qi / 4;
           const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
           content.textContent = cnt + ' | ' + shown + ' \u2605 Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
-        });
+        };
         // A click on a quarter bar is the quarter-capable filter request: the
         // anchor still navigates to the native rating view; the intended exact
         // value is recorded synchronously in the URL (the clicked quarter's
         // own server bin + ?qs=), so the view survives reload/share (the V1
         // v1.13.0 rule).
-        a.addEventListener('click', ev => {
+        const onClick = ev => {
           // Keyboard activation (detail 0, clientX 0) has no pointer position
           // - never guess a quarter from it. Only a plain primary click
           // navigates this tab; modified clicks must not poison it.
@@ -620,13 +706,21 @@
               if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
             }, 0);
           }
-        });
+        };
         // Clear the hover colour when the pointer leaves the column so a bar never
         // stays lit after the mouse moves off it.
-        a.addEventListener('mouseleave', () => {
+        const onLeave = () => {
           bars[0].classList.remove('qs-hover');
           bars[1].classList.remove('qs-hover');
-        });
+        };
+        // Keep the handler references on the anchor: undoGraph removes exactly
+        // these listeners, so a show-others off/on cycle cannot stack a fresh
+        // handler set per histogram column (the old ones closed over the bars
+        // undoGraph already removed).
+        a.addEventListener('mousemove', onMove);
+        a.addEventListener('click', onClick);
+        a.addEventListener('mouseleave', onLeave);
+        a.__qsTipHandlers = { move: onMove, click: onClick, leave: onLeave };
       }
     });
     // The axis legend must start at the real minimum (0.5-star), not 1-star
@@ -661,6 +755,16 @@
       // v2.5.11: the half-width lowest column goes back to a full column.
       const col = a.closest('.top-tooltip');
       if (col) col.classList.remove('qs-half-col');
+      // Drop the listeners with the guard: re-wiring on the next treatment pass
+      // must not leave the previous closures attached (each closed over bars
+      // this undo just removed).
+      const handlers = a.__qsTipHandlers;
+      if (handlers) {
+        a.removeEventListener('mousemove', handlers.move);
+        a.removeEventListener('click', handlers.click);
+        a.removeEventListener('mouseleave', handlers.leave);
+      }
+      delete a.__qsTipHandlers;
       a.removeAttribute('data-qs-quarters');
       delete a.__qsQc;
       delete a.__qsTipWired;
@@ -680,23 +784,43 @@
     // profile page must still be dropped.
     const req = ++reqSeq;
     const username = profileUsername();
+    // A navigation to a DIFFERENT page user retires the previous user's settle
+    // marker, so the foreign filter refine cannot read server-rendered values
+    // as settled before this page's read answers.
+    if (window.__bgdQS2ProfileSettled && window.__bgdQS2ProfileSettled !== (username || '')) {
+      window.__bgdQS2ProfileSettled = '';
+    }
     if (!username) { loadRaterSurfaces(req); return; } // feed / friend-plays surfaces: per-rater reads
+    // A confirmed own profile is painted from local storage by V1: no server
+    // read and no published map (renderProfileRows/renderGraph refuse it too).
+    if (confirmedOwnSurface()) return;
     const resp = await requestRatings(username);
     if (req !== reqSeq) return; // a newer navigation owns the page now
+    // The read has SETTLED for this page user - the answer is in hand and the
+    // branches below either publish a map or retire it. quarter-stars.js's
+    // foreign filter refine uses this marker to tell "the map has not landed
+    // yet" (leave every row visible) from "the map will never come" (fall back
+    // to the server-rendered value at half-star bin level).
+    window.__bgdQS2ProfileSettled = username;
     // Failure (unregistered, sharing off, show-others off, server down) or a
     // malformed response: the page keeps the V1 render untouched, and the sort
     // falls back to server values (the published map, if any, is retired).
+    // Drop the in-memory map too so __bgdQS2Client.fetched() never keeps
+    // reporting a previous user's values after a failed read.
+    const dropFetched = () => { fetched = null; fetchedFor = ''; };
     if (!resp || resp.ok !== true) {
       console.warn(LOG, 'v2-client: profile read failed for /u/' + username + '/', resp && resp.error);
+      dropFetched();
       clearProfileRatings();
       return;
     }
     if (resp.disabled) {
       console.info(LOG, 'v2-client: show-others is off');
+      dropFetched();
       clearProfileRatings();
       return;
     }
-    if (!Array.isArray(resp.ratings)) { clearProfileRatings(); return; }
+    if (!Array.isArray(resp.ratings)) { dropFetched(); clearProfileRatings(); return; }
     const map = new Map();
     resp.ratings.forEach(rec => {
       if (!rec || typeof rec !== 'object') return;
@@ -708,7 +832,9 @@
     fetched = map;
     fetchedFor = username;
     renderRows();
-    publishProfileRatings(username, map);
+    // Publish only once the page is positively foreign: the sort/filter consumer
+    // must never be handed a map for our own profile.
+    if (!ownSurface()) publishProfileRatings(username, map);
     if (map.size) console.log(LOG, 'v2-client: rendered', map.size, 'fetched rating(s) for /u/' + username + '/');
     else console.info(LOG, 'v2-client: no shared ratings for /u/' + username + '/');
     // v2.5.6: the histogram pass ran inside renderRows(); report its outcome -
@@ -728,28 +854,80 @@
   // path. reqSeq invalidates a response that lands after a navigation or a
   // toggle-off, exactly like load(). Returns the rater-keyed map, or null
   // when a newer navigation or toggle owns the page now.
+  // Sanitize one SW profile response into a gameId -> quarter map (defense in
+  // depth: the SW already validates, the client never trusts the wire).
+  function raterInnerMap(resp) {
+    const inner = new Map();
+    if (resp && resp.ok === true && !resp.disabled && Array.isArray(resp.ratings)) {
+      resp.ratings.forEach(rec => {
+        if (!rec || typeof rec !== 'object') return;
+        const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
+        if (!GAME_ID_RE.test(gameId)) return;
+        const stars = clampQuarter(rec.stars);
+        if (stars != null) inner.set(gameId, stars);
+      });
+    }
+    return inner;
+  }
+
+  // Run requestRatings over a list with bounded concurrency, preserving order.
+  function fetchRatersLimited(raters) {
+    const out = new Array(raters.length);
+    let next = 0;
+    function worker() {
+      if (next >= raters.length) return Promise.resolve();
+      const i = next++;
+      return requestRatings(raters[i]).then(resp => { out[i] = resp; return worker(); });
+    }
+    const workers = [];
+    for (let w = 0; w < Math.min(RATER_CONCURRENCY, raters.length); w++) workers.push(worker());
+    return Promise.all(workers).then(() => out);
+  }
+
   async function loadRaterMaps(entries, req) {
     const raters = [];
     entries.forEach(en => { if (raters.indexOf(en.rater) === -1) raters.push(en.rater); });
-    const respList = await Promise.all(raters.map(r => requestRatings(r)));
+    raters.forEach(r => requestedRaters.add(r));
+    const respList = await fetchRatersLimited(raters);
     if (req !== reqSeq) return null; // a newer navigation or toggle owns the page now
     const map = new Map();
+    // Keep raters a concurrent top-up already fetched for this document: they
+    // are in requestedRaters, so a blind replace would lose their entries.
+    if (feedFetched) feedFetched.forEach((inner, r) => map.set(r, inner));
     raters.forEach((r, i) => {
-      const resp = respList[i];
-      const inner = new Map();
-      if (resp && resp.ok === true && !resp.disabled && Array.isArray(resp.ratings)) {
-        resp.ratings.forEach(rec => {
-          if (!rec || typeof rec !== 'object') return;
-          const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
-          if (!GAME_ID_RE.test(gameId)) return;
-          const stars = clampQuarter(rec.stars);
-          if (stars != null) inner.set(gameId, stars);
-        });
-      }
+      const inner = raterInnerMap(respList[i]);
       if (inner.size) map.set(r, inner);
     });
     feedFetched = map;
     return map;
+  }
+
+  // Debounced top-up for raters that appeared after the first read. One pass
+  // per scroll burst; a rater is requested at most once per document (a failed
+  // read is not retried forever - the SW's cache makes a later navigation cheap).
+  function scheduleRaterTopUp() {
+    if (raterTopUpTimer) return;
+    raterTopUpTimer = setTimeout(() => { raterTopUpTimer = null; topUpRaters(); }, 300);
+  }
+
+  async function topUpRaters() {
+    const entries = feedEntries().concat(friendPlaysEntries());
+    const missing = [];
+    entries.forEach(en => {
+      if (!requestedRaters.has(en.rater) && missing.indexOf(en.rater) === -1) missing.push(en.rater);
+    });
+    if (!missing.length) return;
+    missing.forEach(r => requestedRaters.add(r));
+    const req = reqSeq; // incremental fill: never bumps the navigation generation
+    const respList = await fetchRatersLimited(missing);
+    if (req !== reqSeq) return;
+    if (!feedFetched) feedFetched = new Map();
+    missing.forEach((r, i) => {
+      const inner = raterInnerMap(respList[i]);
+      if (inner.size) feedFetched.set(r, inner);
+    });
+    renderFeed();
+    renderFriendPlays();
   }
 
   // v2.5.5: the multi-rater branch of load() - the surfaces without a page
@@ -778,7 +956,12 @@
   // Turbo navigations swap the document under us: the fetched values belong to
   // the OLD profile, so drop them (and the sort's published map) and re-request
   // for the new pathname.
-  document.addEventListener('turbo:load', () => { fetched = null; fetchedFor = ''; feedFetched = null; clearProfileRatings(); load(); });
+  document.addEventListener('turbo:load', () => {
+    fetched = null; fetchedFor = ''; feedFetched = null;
+    requestedRaters = new Set();
+    if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
+    clearProfileRatings(); load();
+  });
   // Security review NIT: the show-others toggle must take effect on an open
   // foreign page immediately, not at the next navigation. The SW owns the
   // settings store; watch it and undo the paint when the toggle flips off (the
@@ -790,11 +973,21 @@
     // server percentage returns the page to the V1 look exactly. Patched
     // cards restore their data-rating the same way (and drop the local-write
     // mark, so the next patch pass re-preserves rather than re-reading ours).
-    document.querySelectorAll('.star-ratings-static[data-qs-server-rating]').forEach(row => {
-      const val = parseFloat(row.getAttribute('data-qs-server-rating'));
+    document.querySelectorAll('.star-ratings-static').forEach(row => {
+      if (!row.__qsV2Painted) return; // V1's own rows share the geometry helper
+      delete row.__qsV2Painted;
+      const raw = row.getAttribute('data-qs-server-rating');
+      const val = parseFloat(raw);
       const top = row.querySelector('.stars-top');
-      if (!top || !Number.isFinite(val)) return;
-      top.style.width = (val * 10) + '%';
+      if (top && raw != null && Number.isFinite(val)) top.style.width = (val * 10) + '%';
+      // Put back the inline span styles the geometry helper pinned (widths in
+      // px, box-sizing, flex-shrink) so the row is exactly V1's again and can
+      // reflow responsively. Runs for every row (a no-op without saved styles)
+      // so a paint whose server value was unreadable is undone too. The
+      // preserved server mark is dropped LAST - a later site re-render must
+      // not keep preferring a stale preserved value.
+      if (geom && typeof geom.restoreStaticRow === 'function') geom.restoreStaticRow(row);
+      row.removeAttribute('data-qs-server-rating');
     });
     // Security review MINOR: restore only when we still own the current value
     // (the mark equals the live data-rating) and the preserved value is a valid
@@ -852,6 +1045,8 @@
       fetched = null;
       fetchedFor = '';
       feedFetched = null;
+      requestedRaters = new Set();
+      if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
       clearProfileRatings();
       undoPaint();
       // The sort loses its exact-value authority: re-run it so the site's
@@ -925,8 +1120,12 @@
     if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
     for (const rec of records) {
       const t = rec.target;
-      if (rec.attributeName === 'style' && t && t.nodeType === 1 &&
-          t.classList && t.classList.contains('stars-top') &&
+      if (rec.attributeName !== 'style' || !t || t.nodeType !== 1) continue;
+      // A tippy popper clone carries a percentage .stars-top too: hovering any
+      // star card would otherwise trigger a full-document render pass. Only
+      // real rows are ours to re-paint.
+      if (t.closest && t.closest('.tippy-box, [data-tippy-root], #tippy-ratings-display')) continue;
+      if (t.classList && t.classList.contains('stars-top') &&
           !/px\s*$/.test(t.style.width || '')) {
         renderRows();
         return;

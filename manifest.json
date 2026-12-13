@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Quarterloggd",
-  "version": "2.5.11",
+  "version": "2.5.12",
+  "minimum_chrome_version": "111",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": [
     "storage",
@@ -20,7 +21,8 @@
   "content_scripts": [
     {
       "matches": [
-        "https://backloggd.com/*"
+        "https://backloggd.com/*",
+        "https://www.backloggd.com/*"
       ],
       "js": [
         "content/bridge-main.js"
@@ -30,13 +32,13 @@
     },
     {
       "matches": [
-        "https://backloggd.com/*"
+        "https://backloggd.com/*",
+        "https://www.backloggd.com/*"
       ],
       "js": [
         "content/v2-geometry.js",
         "content/quarter-stars.js",
-        "content/v2-client.js",
-        "content/v2-autobind.js"
+        "content/v2-client.js"
       ],
       "css": [
         "content/quarter-stars.css"
@@ -52,9 +54,9 @@
     "open_in_tab": true
   },
   "host_permissions": [
-    "http://localhost:8787/*",
     "https://qs-sync.qs-sync.workers.dev/*",
-    "https://backloggd.com/*"
+    "https://backloggd.com/*",
+    "https://www.backloggd.com/*"
   ],
-  "//_host_permissions": "http://localhost:8787 is the local dev API origin; https://qs-sync.qs-sync.workers.dev is the production sync server; https://backloggd.com allows chrome.scripting to refresh the autobind content script in tabs opened before an extension reload."
+  "//_host_permissions": "https://qs-sync.qs-sync.workers.dev is the production sync server; backloggd.com + www.backloggd.com allow chrome.scripting to refresh the autobind content script in tabs opened before an extension reload. The local dev API origin (http://localhost:8787) is added to the test mirror only, by test/bgd-make-test-ext.js."
 }

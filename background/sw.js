@@ -62,9 +62,24 @@
       profileCache.delete(oldest);
     }
   }
-  // username (lowercased) -> resolved user id, so a later lookup can use the
-  // id-keyed cache entry before the request is made.
+  // username (lowercased) -> { id, at } so a later lookup can use the
+  // id-keyed cache entry before the request is made. Capped and short-lived:
+  // a renamed user frees the name for a new owner, so the mapping is only
+  // trusted briefly before it is revalidated by a real request.
+  const PROFILE_IDS_MAX = PROFILE_CACHE_MAX;
+  const PROFILE_ID_TTL_MS = 60 * 1000;
   const profileIds = new Map();
+  function rememberProfileId(key, id) {
+    profileIds.set(key, { id: id, at: now() });
+    if (profileIds.size > PROFILE_IDS_MAX) {
+      profileIds.delete(profileIds.keys().next().value);
+    }
+  }
+  function trustedProfileId(key) {
+    const entry = profileIds.get(key);
+    if (!entry || now() - entry.at >= PROFILE_ID_TTL_MS) return null;
+    return entry.id;
+  }
 
   function http(serverUrl, path, opts) {
     return fetchJson(serverUrl, path, Object.assign({ fetchImpl: fetchImpl }, opts || {}));
@@ -144,13 +159,17 @@
     const token = res.json && res.json.token;
     if (typeof token !== 'string' || !token) return { ok: false, error: 'invalid_challenge_response' };
     const expiresAt = Number(res.json && res.json.expiresAt) || 0;
-    await store.setPending({
-      token: token,
-      username: username,
-      deviceId: deviceId,
-      serverUrl: serverUrl,
-      expiresAt: expiresAt,
-      createdAt: now(),
+    // Under the pending lock: a concurrent bind/unbind must not interleave
+    // with storing the new challenge (an old verify could clear it otherwise).
+    await store.withPendingLock(function () {
+      return store.setPending({
+        token: token,
+        username: username,
+        deviceId: deviceId,
+        serverUrl: serverUrl,
+        expiresAt: expiresAt,
+        createdAt: now(),
+      });
     });
     return { ok: true, token: token, expiresAt: expiresAt, fallbackKey: !!kp.fallback };
   }
@@ -190,15 +209,28 @@
     const username = verified.username;
     const userId = verified.userId;
     const account = encodeURIComponent(username);
-    await store.setDevice(account, {
-      userId: userId,
-      username: username,
-      deviceId: pending.deviceId,
-      serverUrl: pending.serverUrl,
-      boundAt: now(),
+    // The verify round-trip is long: a newer challenge or a disconnect may
+    // have replaced/cleared the pending record meanwhile. Claim the binding
+    // under the pending lock, re-checking that THIS challenge is still the
+    // stored one, so an old verify can neither consume a newer challenge nor
+    // resurrect a disconnected device.
+    const claimed = await store.withPendingLock(async function () {
+      const current = await store.getPending();
+      if (!current || current.token !== pending.token || current.deviceId !== pending.deviceId) {
+        return false;
+      }
+      await store.setDevice(account, {
+        userId: userId,
+        username: username,
+        deviceId: pending.deviceId,
+        serverUrl: pending.serverUrl,
+        boundAt: now(),
+      });
+      await store.setActiveAccount(account);
+      await store.clearPending();
+      return true;
     });
-    await store.setActiveAccount(account);
-    await store.clearPending();
+    if (!claimed) return { ok: false, error: 'challenge_superseded' };
     // Apply this install's sharing preference at bind time: the server
     // defaults to shared, and a user who turned sharing off before
     // connecting must not be shared until they say so. Best-effort - a
@@ -242,6 +274,12 @@
 
   // Relayed Read B, step 1 (release 2.3.0): fetch the pinned target page,
   // receive the worker-issued Anubis challenge for the extension to solve.
+  // The issued challenge is remembered so a solve cannot be driven with
+  // arbitrary caller-chosen work, and only one solve runs at a time.
+  let issuedPow = null;
+  let powSolving = false;
+  const POW_BINDING_TTL_MS = 5 * 60 * 1000;
+
   async function verifyPowBegin(msg) {
     const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
     const gated = await loadPendingForVerify(token);
@@ -258,12 +296,22 @@
     if (!challenge || typeof challenge.id !== 'string' || typeof challenge.randomData !== 'string') {
       return { ok: false, error: 'invalid_pow_challenge' };
     }
+    const difficulty = Number(challenge.difficulty) || 0;
+    issuedPow = {
+      id: challenge.id,
+      randomData: challenge.randomData,
+      difficulty: difficulty,
+      token: token,
+      at: now(),
+      solvedAt: 0,
+      elapsedMs: 0,
+    };
     return {
       ok: true,
       challenge: {
         id: challenge.id,
         randomData: challenge.randomData,
-        difficulty: Number(challenge.difficulty) || 0,
+        difficulty: difficulty,
       },
       anubisVersion: res.json.anubisVersion || null,
     };
@@ -273,17 +321,35 @@
   // sha256 yields between batches, so the worker keeps serving messages.
   async function verifyPowSolve(msg) {
     if (!powApi) return { ok: false, error: 'pow_unavailable' };
+    if (powSolving) return { ok: false, error: 'pow_busy' };
     const randomData = msg && typeof msg.randomData === 'string' ? msg.randomData : '';
     const difficulty = msg && Number(msg.difficulty);
     if (!randomData || randomData.length > 4096) return { ok: false, error: 'invalid_pow_challenge' };
     if (!Number.isFinite(difficulty) || difficulty < 1 || difficulty > 32) {
       return { ok: false, error: 'invalid_pow_challenge' };
     }
+    // When a challenge was issued by verifyPowBegin, solve exactly that one:
+    // the caller cannot pick an easier/harder input or burn CPU on arbitrary
+    // data. A stale issue expires like the server-side challenge does.
+    if (issuedPow) {
+      if (now() - issuedPow.at > POW_BINDING_TTL_MS) {
+        issuedPow = null;
+      } else if (issuedPow.randomData !== randomData || issuedPow.difficulty !== difficulty) {
+        return { ok: false, error: 'invalid_pow_challenge' };
+      }
+    }
+    powSolving = true;
     try {
       const solved = await powApi.solve(randomData, difficulty);
+      if (issuedPow && issuedPow.randomData === randomData) {
+        issuedPow.solvedAt = now();
+        issuedPow.elapsedMs = Math.max(1, issuedPow.solvedAt - issuedPow.at);
+      }
       return { ok: true, nonce: solved.nonce, response: solved.response, hashes: solved.hashes };
     } catch (err) {
       return { ok: false, error: String(err && err.message || err) === 'pow_timeout' ? 'pow_timeout' : 'pow_failed' };
+    } finally {
+      powSolving = false;
     }
   }
 
@@ -296,6 +362,18 @@
     if (!pow || typeof pow.id !== 'string' || typeof pow.nonce !== 'string' || typeof pow.response !== 'string') {
       return { ok: false, error: 'invalid_pow' };
     }
+    // Unbounded caller fields would let the worker build a huge signed body.
+    if (pow.id.length > 128 || pow.nonce.length > 64 || pow.response.length > 128) {
+      return { ok: false, error: 'invalid_pow' };
+    }
+    // When this SW issued the challenge, only a solved one may be redeemed and
+    // the elapsed time is the SW's measurement, not the caller's claim.
+    let elapsedTimeMs = Number(pow.elapsedTimeMs) > 0 ? Math.floor(Number(pow.elapsedTimeMs)) : 1;
+    if (issuedPow) {
+      if (pow.id !== issuedPow.id) return { ok: false, error: 'invalid_pow' };
+      if (!issuedPow.solvedAt) return { ok: false, error: 'invalid_pow' };
+      elapsedTimeMs = Math.max(1, issuedPow.elapsedMs);
+    }
     const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : 'bio';
     const signed = await signVerifyBody(token, gated.pending);
     const res = await http(signed.serverUrl, '/v1/verify-pow/complete', {
@@ -307,13 +385,14 @@
           id: pow.id,
           nonce: pow.nonce,
           response: pow.response,
-          elapsedTimeMs: Number(pow.elapsedTimeMs) > 0 ? Math.floor(Number(pow.elapsedTimeMs)) : 1,
+          elapsedTimeMs: elapsedTimeMs,
         },
       })),
     });
     if (!res.ok) return { ok: false, error: apiError(res, 'pow_complete_failed'), retryAfterMs: res.retryAfterMs || 0 };
     const username = res.json && res.json.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
+    if (issuedPow && issuedPow.id === pow.id) issuedPow = null;
     return adoptBinding(res.json, gated.pending, signed.settings);
   }
 
@@ -359,16 +438,32 @@
       if (match) account = match.account;
     }
     const device = account ? await store.getDevice(account) : null;
+    let revokeFailed = false;
     if (device) {
       // Best effort: revoke this device server-side too, but a local
       // disconnect must still succeed when the server is unreachable.
       try {
-        await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(device.deviceId));
-      } catch (_) { /* ignore: local disconnect proceeds */ }
+        const res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(device.deviceId));
+        // A 401 revoked/unknown means the credential is already dead.
+        const alreadyDead = res && res.status === 401 && res.json &&
+          (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
+        revokeFailed = !(res && res.ok) && !alreadyDead;
+      } catch (_) {
+        revokeFailed = true;
+      }
     }
-    if (account) await store.clearDevice(account);
-    if (active === account) await store.setActiveAccount(null);
-    await store.clearPending();
+    // Under the pending lock so an in-flight verify cannot adopt this binding
+    // (or clear a newer challenge) after the disconnect clears it.
+    await store.withPendingLock(async function () {
+      if (account) await store.clearDevice(account);
+      if (active === account) await store.setActiveAccount(null);
+      await store.clearPending();
+    });
+    if (revokeFailed) {
+      // The local disconnect still happened, but the server-side credential is
+      // live: surface that instead of silently claiming a full disconnect.
+      await store.setLastError('disconnect_revoke_failed');
+    }
     await engine.refreshMode();
     return { ok: true };
   }
@@ -378,22 +473,18 @@
     if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId)) {
       return { ok: false, error: 'invalid_device_id' };
     }
-    let account = await store.getActiveAccount();
-    // v2.4.0: the options list revokes a SPECIFIC remembered binding, so it
-    // sends that device's account scope. Sign with, and clear, that device
-    // instead of whichever account happens to be active. Unknown/absent scope
-    // falls back to the legacy active account.
-    const requested = msg && typeof msg.account === 'string' ? msg.account : '';
-    if (requested && await store.getDevice(requested)) account = requested;
-    const device = account ? await store.getDevice(account) : null;
+    // Resolve the signing device from the DEVICE ID being revoked, never from
+    // a caller-supplied account: otherwise a compromised caller could ask
+    // device A to revoke device B (and the local cleanup would target A).
+    const devices = await store.listDevices();
+    const device = devices.find(function (d) { return d.deviceId === deviceId; }) || null;
     if (!device) return { ok: false, error: 'not_bound' };
+    const account = device.account;
     const res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId));
     if (!res.ok) return { ok: false, error: apiError(res, 'revoke_failed') };
-    if (deviceId === device.deviceId) {
-      await store.clearDevice(account);
-      if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
-      await engine.refreshMode();
-    }
+    await store.clearDevice(account);
+    if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
+    await engine.refreshMode();
     return { ok: true };
   }
 
@@ -530,7 +621,9 @@
     const usernameKey = username.toLowerCase();
     // Fast path: once a lookup resolved a user id, key the cache on it so a
     // renamed/reused username cannot inherit somebody else's cached ratings.
-    const knownId = profileIds.get(usernameKey);
+    // The id mapping is only trusted briefly (PROFILE_ID_TTL_MS) because a
+    // rename can hand the name to a new owner.
+    const knownId = trustedProfileId(usernameKey);
     const lookupKey = knownId ? 'user:' + knownId : 'username:' + usernameKey;
     const cached = profileCache.get(lookupKey);
     if (cached && now() - cached.at < cached.ttl) {
@@ -577,7 +670,7 @@
     if (!res.ok) return { ok: false, error: apiError(res, 'profile_lookup_failed') };
     const userId = res.json && res.json.userId;
     const hasUserId = userId !== undefined && userId !== null && String(userId) !== '';
-    if (hasUserId) profileIds.set(usernameKey, String(userId));
+    if (hasUserId) rememberProfileId(usernameKey, String(userId));
     // Key on the resolved user id when the read-tier response provides one;
     // otherwise fall back to the lowercased username.
     const cacheKey = hasUserId ? 'user:' + String(userId) : 'username:' + usernameKey;
@@ -641,8 +734,32 @@
     return { ok: true };
   }
 
+  // Message types a content script may send. Everything else is an
+  // extension-page operation (popup/options) and must not be reachable from a
+  // compromised page through the isolated world's runtime bridge.
+  const CONTENT_SCRIPT_TYPES = {
+    bgd_qs2_session: true,
+    qs2_getProfileRatings: true,
+    qs2_getStatus: true,
+  };
+
+  // Missing sender = an internal call (onInstalled) or a unit test; real
+  // content scripts always carry sender.url (the page) and sender.tab.
+  function isExtensionSender(sender) {
+    if (!sender) return true;
+    const runtimeId = chromeApi && chromeApi.runtime && chromeApi.runtime.id;
+    if (runtimeId && sender.id && sender.id !== runtimeId) return false;
+    const url = typeof sender.url === 'string' ? sender.url : '';
+    if (url) return /^chrome-extension:\/\//.test(url);
+    // No URL: an extension page has no tab, a content script always does.
+    return !sender.tab;
+  }
+
   async function handle(msg, sender) {
     const type = msg && msg.type;
+    if (!isExtensionSender(sender) && !CONTENT_SCRIPT_TYPES[type]) {
+      return { ok: false, error: 'invalid_sender' };
+    }
     try {
       switch (type) {
         case 'qs2_getSettings': return await getSettings();

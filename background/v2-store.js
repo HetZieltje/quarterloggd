@@ -42,6 +42,24 @@
     serverUrl: DEFAULT_SERVER_URL,
   });
 
+  // The API origin is deploy-time configuration. Only TLS origins are
+  // accepted; plaintext HTTP survives solely for loopback development (the
+  // manifest's localhost dev permission). Signed headers and rating bodies
+  // must never travel cleartext to an arbitrary host, and an attacker-chosen
+  // origin is what makes a signed request replayable elsewhere.
+  function isAllowedServerUrl(value) {
+    if (typeof value !== 'string' || !value) return false;
+    let parsed = null;
+    try { parsed = new URL(value); } catch (_) { return false; }
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  }
+  function normalizeServerUrl(value) {
+    return String(value).replace(/\/+$/, '');
+  }
+
   function normalizeSettings(raw) {
     const s = Object.assign({}, DEFAULT_SETTINGS);
     if (!raw || typeof raw !== 'object') return s;
@@ -50,8 +68,8 @@
     if (typeof raw.shareEnabled === 'boolean') s.shareEnabled = raw.shareEnabled;
     if (Number.isFinite(raw.lastPullAt) && raw.lastPullAt > 0) s.lastPullAt = raw.lastPullAt;
     if (raw.lastError === null || typeof raw.lastError === 'string') s.lastError = raw.lastError;
-    if (typeof raw.serverUrl === 'string' && /^https?:\/\//.test(raw.serverUrl)) {
-      s.serverUrl = raw.serverUrl.replace(/\/+$/, '');
+    if (isAllowedServerUrl(raw.serverUrl)) {
+      s.serverUrl = normalizeServerUrl(raw.serverUrl);
     }
     return s;
   }
@@ -139,6 +157,12 @@
     function withAccountLock(account, fn) {
       return withLock('account:' + account, fn);
     }
+    // Serializes pending-challenge writes against bind/unbind: a verify that
+    // spent network time must not clear a newer challenge or resurrect a
+    // binding after a disconnect.
+    function withPendingLock(fn) {
+      return withLock('pending', fn);
+    }
 
     /* ---------------- settings ---------------- */
 
@@ -164,8 +188,8 @@
       if (p.storageMode === 'local' || p.storageMode === 'sync') clean.storageMode = p.storageMode;
       if (typeof p.showOthers === 'boolean') clean.showOthers = p.showOthers;
       if (typeof p.shareEnabled === 'boolean') clean.shareEnabled = p.shareEnabled;
-      if (typeof p.serverUrl === 'string' && /^https?:\/\//.test(p.serverUrl)) {
-        clean.serverUrl = p.serverUrl.replace(/\/+$/, '');
+      if (typeof p.serverUrl === 'string' && isAllowedServerUrl(p.serverUrl)) {
+        clean.serverUrl = normalizeServerUrl(p.serverUrl);
       }
       return patchSettings(clean);
     }
@@ -193,9 +217,12 @@
       return { serverAt: 0, wallAt: Number.isFinite(n) && n > 0 ? n : 0 };
     }
     function setLastPullMeta(account, serverAt, wallAt) {
-      if (!account || !Number.isFinite(serverAt) || serverAt <= 0 ||
-          !Number.isFinite(wallAt) || wallAt <= 0) return Promise.resolve();
-      return set({ [lastPullKey(account)]: { serverAt: serverAt, wallAt: wallAt } });
+      // serverAt 0 is a valid "no server anchor" state (client knows only the
+      // wall clock): the next pull then runs without since= instead of
+      // trusting a client timestamp in the server frame.
+      if (!account || !Number.isFinite(wallAt) || wallAt <= 0) return Promise.resolve();
+      const safeServerAt = Number.isFinite(serverAt) && serverAt > 0 ? serverAt : 0;
+      return set({ [lastPullKey(account)]: { serverAt: safeServerAt, wallAt: wallAt } });
     }
     async function getLastPullAt(account) {
       const meta = await getLastPullMeta(account);
@@ -315,7 +342,11 @@
       const out = {};
       Object.keys(all).forEach(function (k) {
         if (k.indexOf(prefix) !== 0) return;
-        out[k.slice(prefix.length)] = all[k];
+        // Accounts may share a prefix ("a" vs "a_b") and usernames may contain
+        // '_': only a numeric remainder is this account's game id.
+        const gameId = k.slice(prefix.length);
+        if (!/^\d+$/.test(gameId)) return;
+        out[gameId] = all[k];
       });
       return out;
     }
@@ -328,15 +359,30 @@
       const q = items[k];
       return q && typeof q === 'object' ? q : {};
     }
+    function isDeadEntry(entry) {
+      return !!(entry && entry.dead === true);
+    }
     function upsertQueue(account, gameId, entry, cap) {
       return withLock('queue:' + account, async function () {
         const q = await getQueue(account);
         const exists = Object.prototype.hasOwnProperty.call(q, gameId);
-        const size = Object.keys(q).length;
-        if (!exists && size >= cap) return { ok: false, reason: 'queue_full', size: size };
+        const ids = Object.keys(q);
+        if (!exists) {
+          // Dead entries can never be pushed again (bounded attempts), so they
+          // must not count against the cap or wedge it forever. Evict them
+          // first when room is needed: their reason already lives in
+          // lastError, and block-never-drop still protects every live entry.
+          const live = ids.filter(function (id) { return !isDeadEntry(q[id]); }).length;
+          if (live >= cap) return { ok: false, reason: 'queue_full', size: ids.length };
+          let need = ids.length - cap + 1;
+          for (const id of ids) {
+            if (need <= 0) break;
+            if (isDeadEntry(q[id])) { delete q[id]; need--; }
+          }
+        }
         q[gameId] = entry;
         await set({ [queueKey(account)]: q });
-        return { ok: true, size: exists ? size : size + 1 };
+        return { ok: true, size: Object.keys(q).length };
       });
     }
     // Removes only entries that are still exactly the pushed snapshot (a newer
@@ -378,7 +424,10 @@
       });
     }
     async function queueSize(account) {
-      return Object.keys(await getQueue(account)).length;
+      // Dead entries are not pending work: counting them made the options
+      // tile show a queue that can never drain.
+      const q = await getQueue(account);
+      return Object.keys(q).filter(function (id) { return !isDeadEntry(q[id]); }).length;
     }
 
     /* ---------------- migration flag ---------------- */
@@ -393,28 +442,56 @@
 
     /* ---------------- apply + echo markers ---------------- */
 
-    // In-memory mirror of recent applies: chrome.storage.onChanged may be
-    // delivered after a newer apply has replaced the persisted marker, so the
-    // event handler consults this ring first and the persisted marker second
-    // (the latter covers service-worker restarts).
+    // Per-key FIFO of recent applies: chrome.storage.onChanged may deliver a
+    // change event after a newer apply for the same key has replaced the
+    // marker. With one slot per key the older event looks like a user edit,
+    // gets stamped with now() and clobbers the newer value on every device.
     const recentApplies = new Map();
+
+    function pruneApplies(list) {
+      const cutoff = now() - ECHO_TTL_MS;
+      while (list.length && list[0].at < cutoff) list.shift();
+      return list;
+    }
+    function rememberApply(key, marker) {
+      let list = recentApplies.get(key);
+      if (!list) { list = []; recentApplies.set(key, list); }
+      list.push(marker);
+      pruneApplies(list);
+      if (!list.length) recentApplies.delete(key);
+    }
+    function forgetApply(key, marker) {
+      const list = recentApplies.get(key);
+      if (!list) return;
+      const idx = list.indexOf(marker);
+      if (idx >= 0) list.splice(idx, 1);
+      if (!list.length) recentApplies.delete(key);
+    }
 
     function apply(account, gameId, stars, meta) {
       const sk = starsKey(account, gameId);
       const marker = { key: sk, stars: stars, at: now() };
-      recentApplies.set(sk, marker);
       return withLock('apply:' + account, async function () {
-        if (stars === 0) {
-          // Tombstone: marker first so the removal event can never arrive
-          // before its marker; V1 treats an absent key as "no rating".
-          await set({ [metaKey(account, gameId)]: meta, [applyKey(account)]: marker });
-          await remove(sk);
-        } else {
-          await set({
-            [sk]: stars,
-            [metaKey(account, gameId)]: meta,
-            [applyKey(account)]: marker,
-          });
+        // Remember before the write: the change event can be delivered before
+        // the write callback resolves. A failed write forgets it again so it
+        // cannot suppress a later real edit.
+        rememberApply(sk, marker);
+        try {
+          if (stars === 0) {
+            // Tombstone: marker first so the removal event can never arrive
+            // before its marker; V1 treats an absent key as "no rating".
+            await set({ [metaKey(account, gameId)]: meta, [applyKey(account)]: marker });
+            await remove(sk);
+          } else {
+            await set({
+              [sk]: stars,
+              [metaKey(account, gameId)]: meta,
+              [applyKey(account)]: marker,
+            });
+          }
+        } catch (err) {
+          forgetApply(sk, marker);
+          throw err;
         }
       });
     }
@@ -428,16 +505,30 @@
     async function isEcho(account, key, newValue) {
       const value = normalizeStars(newValue);
       if (!Number.isFinite(value)) return false;
-      const mem = recentApplies.get(key);
-      if (mem && now() - mem.at <= ECHO_TTL_MS && mem.stars === value) {
-        recentApplies.delete(key);
-        return true;
+      const list = recentApplies.get(key);
+      if (list) {
+        pruneApplies(list);
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].stars === value) {
+            list.splice(i, 1);
+            if (!list.length) recentApplies.delete(key);
+            return true;
+          }
+        }
       }
       const k = applyKey(account);
       const items = await get(k);
       const marker = items[k];
       if (marker && marker.key === key && marker.stars === value &&
           now() - marker.at <= ECHO_TTL_MS) {
+        // Consume the persisted marker: a later event with the same value is a
+        // real edit, not a replay of this apply.
+        await withLock('apply:' + account, async function () {
+          const cur = (await get(k))[k];
+          if (cur && cur.key === marker.key && cur.stars === marker.stars && cur.at === marker.at) {
+            await remove(k);
+          }
+        });
         return true;
       }
       return false;
@@ -506,6 +597,7 @@
       getStars: getStars,
       listStars: listStars,
       withAccountLock: withAccountLock,
+      withPendingLock: withPendingLock,
     };
   }
 
@@ -519,6 +611,8 @@
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
     ECHO_TTL_MS: ECHO_TTL_MS,
     normalizeSettings: normalizeSettings,
+    isAllowedServerUrl: isAllowedServerUrl,
+    normalizeServerUrl: normalizeServerUrl,
     starsKey: starsKey,
     logKey: logKey,
     metaKey: metaKey,

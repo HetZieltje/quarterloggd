@@ -1,15 +1,20 @@
-// V2 automatic Cloud connect: proves profile ownership from the page itself.
-//
-// Runs on backloggd.com in the isolated world (manifest content_scripts). The
-// popup asks it to write the one-time challenge token into the signed-in
-// user's bio, and later to put the original bio back:
+// V2 profile-ownership proof from the page itself: writes a one-time challenge
+// token into the signed-in user's bio and later puts the original bio back.
+// On-demand capability of the content script:
 //   bgd_qs_autobind_write   {token, username?} -> {ok:true} | {ok:false, reason}
 //   bgd_qs_autobind_restore {token, username?} -> {ok:true} | {ok:false, reason}
+//
+// Since 2.3.0 the popup connects through the list-title carrier and never
+// writes the bio (privacy property), so no production code sends these
+// messages and the shipped manifest does not load this file. The self-heal
+// below still runs wherever the script is injected (the SW refreshes it on
+// install/update) to strip a marker left by an abandoned 2.1-2.2 flow.
 //
 // The bio text never leaves this script: the original is kept in module memory
 // and is only ever posted back to Backloggd. Failures are reported as a
 // reason string (no_form, no_token_field, post_failed, not_visible,
-// bio_too_long, already_written, busy, bad_token), never as an exception.
+// bio_too_long, already_written, bad_token), never as an exception; a
+// successful write/restore that could not be read back carries unverified:true.
 'use strict';
 
 (function () {
@@ -26,6 +31,26 @@
   var TOKEN_RE = /^BQDQS-[0-9A-HJKMNP-TV-Z]{8}$/;
   var USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
   var BIO_MAX = 1024; // the site's textarea maxlength
+  // Every request to Backloggd gets a deadline: one hung response must not
+  // leave the module busy (and every later write/restore answering busy) for
+  // the life of the tab.
+  var FETCH_TIMEOUT_MS = 20000;
+  function fetchWithDeadline(url, opts) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = null;
+    var o = opts || {};
+    if (ctrl) {
+      o.signal = ctrl.signal;
+      timer = setTimeout(function () { try { ctrl.abort(); } catch (_) { /* already gone */ } }, FETCH_TIMEOUT_MS);
+    }
+    return fetch(url, o).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res;
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
+  }
   // A whole line that is only a challenge marker. These lines are always
   // ours (the BQDQS format is ours), so re-writing the bio drops any stale
   // ones instead of stacking a second marker under a first.
@@ -39,10 +64,9 @@
   // second write cannot stack markers without a restore in between.
   var savedBio = null;
   var savedToken = null;
-  var busy = false;
 
   function fetchText(path) {
-    return fetch(path, {
+    return fetchWithDeadline(path, {
       credentials: 'include',
       cache: 'no-store',
       headers: { 'Accept': 'text/html' },
@@ -133,7 +157,7 @@
     var patchPath = patchEndpoint(doc);
     var csrf = csrfToken(doc, form);
     var attempt = patchPath && csrf
-      ? fetch(patchPath, {
+      ? fetchWithDeadline(patchPath, {
           method: 'PATCH',
           body: makeBody(),
           credentials: 'include',
@@ -153,7 +177,7 @@
     return attempt.then(function (patched) {
       if (patched) return patched;
       var method = (form.getAttribute('method') || 'post').toUpperCase();
-      return fetch(formAction(form), {
+      return fetchWithDeadline(formAction(form), {
         method: method,
         body: makeBody(),
         credentials: 'include',
@@ -171,33 +195,51 @@
     return '/u/' + encodeURIComponent(username) + '/';
   }
 
+  // The profile page's public bio element. The token also appears in public
+  // list titles (the primary carrier) and elsewhere on the profile, so a
+  // whole-page substring search proves nothing - only the bio element's text
+  // does. Null when no bio element parses (shape drift), never a guess.
+  function bioTextFrom(html) {
+    var doc = parseDocument(html);
+    var el = doc.querySelector('#user_bio, .user-bio, [class*="user-bio"]');
+    return el ? (el.textContent || '') : null;
+  }
+
+  // Tri-state: true/false from the bio, null when the page could not be read.
+  // A network failure is "unknown", never "not visible"/"gone".
   function tokenVisible(username, token) {
     return fetchText(profilePath(username)).then(function (html) {
-      return html.indexOf(token) !== -1;
+      var bio = bioTextFrom(html);
+      if (bio == null) return null;
+      return bio.indexOf(token) !== -1;
     }, function () {
-      return false;
+      return null;
     });
   }
 
   function tokenGone(username, token) {
     return fetchText(profilePath(username)).then(function (html) {
-      return html.indexOf(token) === -1;
+      var bio = bioTextFrom(html);
+      if (bio == null) return null;
+      return bio.indexOf(token) === -1;
     }, function () {
-      return false;
+      return null;
     });
   }
 
-  // One guarded task at a time: two writes (or write+restore) never race.
+  // One task at a time, QUEUED instead of rejected: at page load self-heal's
+  // restore can be in flight exactly when the popup sends its first write, and
+  // a busy rejection there surfaced as a generic failure. The chain never
+  // rejects (a task error becomes post_failed) and always advances.
+  var queue = Promise.resolve();
   function guarded(task) {
-    if (busy) return Promise.resolve({ ok: false, reason: 'busy' });
-    busy = true;
-    return Promise.resolve()
-      .then(task)
-      .catch(function () { return { ok: false, reason: 'post_failed' }; })
-      .then(function (result) {
-        busy = false;
-        return result;
+    var run = queue.then(function () {
+      return Promise.resolve().then(task).catch(function () {
+        return { ok: false, reason: 'post_failed' };
       });
+    });
+    queue = run.then(function () {}, function () {});
+    return run;
   }
 
   function usernameFrom(msg) {
@@ -208,7 +250,18 @@
       try {
         var decoded = decodeURIComponent(m[1]);
         if (USERNAME_RE.test(decoded)) return decoded;
-      } catch (_) { /* keep null */ }
+      } catch (_) { /* keep looking */ }
+    }
+    // /settings has no /u/ URL, but its nav links to the signed-in profile.
+    var links = document.querySelectorAll('a[href^="/u/"]');
+    for (var i = 0; i < links.length; i++) {
+      if (!/^\s*My Profile\s*$/i.test(links[i].textContent || '')) continue;
+      var nm = /^\/u\/([^/?#]+)/.exec(links[i].getAttribute('href') || '');
+      if (!nm) continue;
+      try {
+        var name = decodeURIComponent(nm[1]);
+        if (USERNAME_RE.test(name)) return name;
+      } catch (_) { /* keep looking */ }
     }
     return null;
   }
@@ -227,11 +280,6 @@
     if (!TOKEN_RE.test(token)) return Promise.resolve({ ok: false, reason: 'bad_token' });
     var username = usernameFrom(msg);
     return guarded(function () {
-      // Idempotent retry: the same token is already in the bio.
-      if (savedToken === token) return { ok: true, already: true };
-      // Never stack markers: a different token is still in the bio and the
-      // popup has to restore it first.
-      if (savedToken) return { ok: false, reason: 'already_written' };
       return fetchText('/settings').then(function (html) {
         var doc = parseDocument(html);
         var found = findBioForm(doc);
@@ -239,7 +287,17 @@
         if (!csrfToken(doc, found.form)) return { ok: false, reason: 'no_token_field' };
         var original = found.field.value || '';
         var suffix = '\n' + token;
-        if (original.slice(-suffix.length) === suffix || original.trim() === token) {
+        var markerPresent = original.slice(-suffix.length) === suffix || original.trim() === token;
+        // In-memory ownership is only trusted while the marker is actually in
+        // the bio: after a hand-removal the next write must not be refused,
+        // and a stale token must not block a different one forever.
+        if (!markerPresent) { savedBio = null; savedToken = null; }
+        // Idempotent retry: the same token is already in the bio.
+        if (savedToken === token) return { ok: true, already: true };
+        // Never stack markers: a different token is still in the bio and the
+        // popup has to restore it first.
+        if (savedToken) return { ok: false, reason: 'already_written' };
+        if (markerPresent) {
           // The marker is already there (popup reopened mid-flow): adopt it
           // instead of stacking a second copy. What we remember as "the
           // original" is the bio without any marker lines of ours.
@@ -255,9 +313,10 @@
           if (!posted.ok) return { ok: false, reason: 'post_failed; HTTP ' + (posted.status || 'unknown') };
           savedBio = base;
           savedToken = token;
-          if (!username) return { ok: true };
-          // Self-check: the token must be publicly readable on the profile.
+          if (!username) return { ok: true, unverified: true };
+          // Self-check: the token must be publicly readable in the profile bio.
           return tokenVisible(username, token).then(function (visible) {
+            if (visible === null) return { ok: true, unverified: true }; // could not read back
             return visible ? { ok: true } : { ok: false, reason: 'not_visible' };
           });
         });
@@ -287,7 +346,10 @@
         } else if (current.trim() === token) {
           next = '';
         } else {
-          // The bio changed in the meantime: never clobber it.
+          // The bio changed in the meantime: never clobber it, and forget our
+          // ownership - the marker is no longer ours to restore.
+          savedBio = null;
+          savedToken = null;
           return { ok: true, restored: false };
         }
         if (next === current) {
@@ -299,8 +361,11 @@
           if (!posted.ok) return { ok: false, reason: 'post_failed; HTTP ' + (posted.status || 'unknown') };
           savedBio = null;
           savedToken = null;
-          if (!username) return { ok: true, restored: true };
+          if (!username) return { ok: true, restored: true, unverified: true };
           return tokenGone(username, token).then(function (gone) {
+            // The PATCH already succeeded; an unreadable profile is "unknown",
+            // not "still visible" - never tell the user the restore failed.
+            if (gone === null) return { ok: true, restored: true, unverified: true };
             return gone ? { ok: true, restored: true } : { ok: false, reason: 'still_visible' };
           });
         });

@@ -50,6 +50,7 @@
     msg: $('pp-msg'),
     main: $('pp-main'),
     status: $('pp-status'),
+    lastError: $('pp-last-error'),
     session: $('pp-session'),
     sessionRemembered: $('pp-session-remembered'),
     cleanup: $('pp-cleanup'),
@@ -85,6 +86,9 @@
     status: null,
     pendingUsername: null,
     pendingToken: null,
+    // Expiry of the popup's own pending copy: startChallenge knows it before
+    // any status refresh has reported the stored challenge.
+    pendingExpiresAt: 0,
     // True while the user is in the connect wizard in this popup lifetime
     // (an explicit Cloud click). A stored pending challenge does NOT reopen
     // the wizard: the popup opens on the selected mode, and clicking Cloud
@@ -106,27 +110,43 @@
 
   /* ---------------------------------------------------------------- messaging */
 
+  // A service worker that stays alive but never answers must not leave the
+  // popup's buttons disabled forever: every request settles within this
+  // window (a late real answer is ignored), so callers always recover.
+  var SEND_TIMEOUT_MS = 30000;
+
   function send(message) {
     return new Promise(function (resolve) {
+      var settled = false;
+      var timer = null;
+      function finish(response) {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(response);
+      }
+      timer = setTimeout(function () {
+        finish({ ok: false, error: 'The extension did not answer in time - reload it and try again.' });
+      }, SEND_TIMEOUT_MS);
       if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
-        resolve({ ok: false, error: 'Extension runtime unavailable.' });
+        finish({ ok: false, error: 'Extension runtime unavailable.' });
         return;
       }
       try {
         chrome.runtime.sendMessage(message, function (response) {
           var lastError = chrome.runtime.lastError;
           if (lastError) {
-            resolve({ ok: false, error: lastError.message || String(lastError) });
+            finish({ ok: false, error: lastError.message || String(lastError) });
             return;
           }
           if (!response || typeof response !== 'object') {
-            resolve({ ok: false, error: 'No response from the extension service worker.' });
+            finish({ ok: false, error: 'No response from the extension service worker.' });
             return;
           }
-          resolve(response);
+          finish(response);
         });
       } catch (error) {
-        resolve({ ok: false, error: error.message || String(error) });
+        finish({ ok: false, error: error.message || String(error) });
       }
     });
   }
@@ -173,6 +193,8 @@
     var status = state.status || {};
     if (status.device && status.device.username) return status.device.username;
     if (status.devices && status.devices.length && status.devices[0].name) return status.devices[0].name;
+    // Legacy/hybrid worker that only reports the documented boundUser field.
+    if (typeof status.boundUser === 'string' && status.boundUser) return status.boundUser;
     return null;
   }
 
@@ -290,6 +312,10 @@
       return;
     }
     var line = sessionLine(state.status);
+    // The main status line already carries the same sentence in the common
+    // connected case; only add information the user cannot see above.
+    var mainText = els.status.textContent || '';
+    if (line && mainText.indexOf(line) === 0) line = null;
     els.session.textContent = line || '';
     els.session.classList.toggle('hidden', !line);
     var signedOut = !!(line && state.status && state.status.session &&
@@ -304,6 +330,16 @@
 
   function currentMode() {
     return state.settings && state.settings.storageMode === 'sync' ? 'cloud' : 'local';
+  }
+
+  // The open wizard IS the Cloud flow (storageMode stays local until verify
+  // succeeds), so it highlights Cloud even when another account is bound.
+  function renderModeControl() {
+    var visualMode = state.wizardOpen ? 'cloud' : currentMode();
+    els.modeLocal.classList.toggle('on', visualMode === 'local');
+    els.modeCloud.classList.toggle('on', visualMode === 'cloud');
+    els.modeLocal.setAttribute('aria-pressed', visualMode === 'local' ? 'true' : 'false');
+    els.modeCloud.setAttribute('aria-pressed', visualMode === 'cloud' ? 'true' : 'false');
   }
 
   function setStep(name) {
@@ -351,11 +387,14 @@
     els.wizard.classList.remove('hidden');
     els.disconnect.classList.add('hidden');
     var pending = (state.status && state.status.pending) || null;
-    if (state.pendingToken && pending && pending.token === state.pendingToken &&
-        pending.expiresAt && Date.now() > pending.expiresAt) {
+    var mine = pending && pending.token === state.pendingToken ? pending : null;
+    var expiresAt = (mine && mine.expiresAt) || state.pendingExpiresAt;
+    if (state.pendingToken && expiresAt && Date.now() > expiresAt) {
       // Expired: neither carrier can use it; a fresh Start replaces it.
       state.pendingToken = null;
       state.pendingUsername = null;
+      state.pendingExpiresAt = 0;
+      showMsg(false, 'The connect token expired - start a new challenge.');
     }
     if (state.pendingToken) {
       showTokenStep(pending);
@@ -374,10 +413,13 @@
     var mine = pending && pending.token === token ? pending : null;
     els.token.textContent = token;
     els.instructToken.textContent = token;
-    els.newlistLink.href = listsPageUrl(mine && mine.username);
+    // The popup's own copy of the username/expiry is authoritative right
+    // after Start, before any status refresh has reported the challenge.
+    els.newlistLink.href = listsPageUrl(state.pendingUsername || (mine && mine.username));
     els.profileLink.href = SETTINGS_URL;
-    els.expiry.textContent = mine && mine.expiresAt
-      ? 'Token expires ' + formatTime(mine.expiresAt) + ' and is single use.'
+    var expiresAt = (mine && mine.expiresAt) || state.pendingExpiresAt;
+    els.expiry.textContent = expiresAt
+      ? 'Token expires ' + formatTime(expiresAt) + ' and is single use.'
       : 'The token is single use and expires after 15 minutes.';
     els.copy.disabled = !token;
     setStep('token');
@@ -432,8 +474,11 @@
       else onRunFailure(res, kind);
     }).catch(function () {
       // The controller never rejects; belt and braces so a stray throw can
-      // never kill the wizard as an unhandled rejection.
-      if (run.phase === 'running') onRunFailure({ error: 'verify_failed' }, kind);
+      // never kill the wizard as an unhandled rejection. Same superseded
+      // guard as the success path: a late rejection from an old run is not
+      // this run's failure.
+      if (myGen !== run.gen || run.token !== token || run.phase !== 'running') return;
+      onRunFailure({ error: 'verify_failed' }, kind);
     });
   }
 
@@ -481,6 +526,7 @@
     var username = (res && res.username) || state.pendingUsername || '';
     state.pendingToken = null;
     state.pendingUsername = null;
+    state.pendingExpiresAt = 0;
     state.wizardOpen = false;
     setLiveStatus('', false);
     showMsg(true, 'Syncing as ' + username + '.');
@@ -523,14 +569,20 @@
   // field stays editable because detection is best effort and silent when the
   // active tab is not backloggd.com.
   function prefillUsername() {
-    if (els.username.value) return Promise.resolve(els.username.value);
+    if (els.username.value) return Promise.resolve(null);
     return new Promise(function (resolve) {
       var done = false;
+      // Resolves with the detected name only when it actually filled the
+      // field: a late answer must not move focus while the user is typing.
       var finish = function (username) {
         if (done) return;
         done = true;
-        if (username && !els.username.value) els.username.value = username;
-        resolve(username || null);
+        if (username && !els.username.value) {
+          els.username.value = username;
+          resolve(username);
+          return;
+        }
+        resolve(null);
       };
       try {
         chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
@@ -552,14 +604,7 @@
   function render() {
     var mode = currentMode();
     var user = boundUser();
-    // While the connect wizard is the active surface, the wizard IS the
-    // Cloud flow: highlight Cloud even though storageMode stays local until
-    // verify succeeds.
-    var visualMode = state.wizardOpen && !user ? 'cloud' : mode;
-    els.modeLocal.classList.toggle('on', visualMode === 'local');
-    els.modeCloud.classList.toggle('on', visualMode === 'cloud');
-    els.modeLocal.setAttribute('aria-pressed', visualMode === 'local' ? 'true' : 'false');
-    els.modeCloud.setAttribute('aria-pressed', visualMode === 'cloud' ? 'true' : 'false');
+    renderModeControl();
 
     els.share.checked = state.settings.shareEnabled !== false;
     els.showOthers.checked = state.settings.showOthers !== false;
@@ -606,7 +651,8 @@
       els.status.textContent = user
         ? 'Connected as ' + user + ' - switch to Cloud to sync.'
         : 'Ratings stay in this browser.';
-      els.disconnect.classList.add('hidden');
+      // A remembered binding is still disconnectable in Local mode.
+      els.disconnect.classList.toggle('hidden', !user);
     } else {
       // Cloud mode without a connected session account: the wizard drives.
       // For a signed-in account with no binding it opens automatically (and
@@ -614,12 +660,27 @@
       // legacy Cloud-click behavior.
       showWizard();
     }
+    // Compact last-sync-error line: the options tile shows the raw code, the
+    // popup otherwise never mentions a failing sync at all.
+    var lastError = state.status && state.status.lastError;
+    els.lastError.textContent = lastError
+      ? 'Last sync error: ' + (friendly(lastError) || String(lastError))
+      : '';
+    els.lastError.classList.toggle('hidden', !lastError || mode !== 'cloud');
     renderSessionLine();
   }
 
+  // Loading generation: overlapping refreshes (initial load, share save, run
+  // failure, disconnect) can answer out of order. Only the newest one may
+  // apply - an older status response would revert a just-saved toggle or
+  // re-adopt a superseded pending token.
+  var loadGen = 0;
+
   function loadAll() {
+    var gen = ++loadGen;
     return Promise.all([send({ type: 'qs2_getSettings' }), send({ type: 'qs2_getStatus' })])
       .then(function (results) {
+        if (gen !== loadGen) return; // a newer refresh owns the state
         if (results[0].ok) state.settings = results[0].settings || results[0];
         if (results[1].ok) {
           state.status = results[1].status || results[1];
@@ -643,18 +704,26 @@
   function adoptPending() {
     var pending = (state.status && state.status.pending) || null;
     if (run.controller && run.controller.isActive()) return;
-    if (pending && pending.token && !isDiscarded(pending.token)) {
+    var expired = !!(pending && pending.token && pending.expiresAt &&
+      Date.now() > pending.expiresAt);
+    if (pending && pending.token && !isDiscarded(pending.token) && !expired) {
       if (state.pendingToken !== pending.token) {
         state.pendingToken = pending.token;
+        state.pendingExpiresAt = 0; // never carry the old token's expiry over
         run.phase = 'idle';
         run.token = null;
       }
       if (!state.pendingUsername) state.pendingUsername = pending.username || null;
-    } else if (!pending || isDiscarded(pending.token)) {
-      if (state.pendingToken) {
-        state.pendingToken = null;
-        state.pendingUsername = null;
-      }
+      if (pending.expiresAt) state.pendingExpiresAt = pending.expiresAt;
+      return;
+    }
+    if (expired && state.pendingToken === pending.token) {
+      showMsg(false, 'The connect token expired - start a new challenge.');
+    }
+    if (state.pendingToken) {
+      state.pendingToken = null;
+      state.pendingUsername = null;
+      state.pendingExpiresAt = 0;
     }
   }
 
@@ -675,6 +744,7 @@
         !(signedOutNow() && anyBinding())) {
       clearMsg();
       state.wizardOpen = true;
+      renderModeControl();
       if (run.controller && run.controller.isActive()) {
         showWizard();
         return;
@@ -693,8 +763,17 @@
       return;
     }
     if (mode === 'local') {
+      // An explicit Local click abandons the connect attempt: discard the
+      // token so a later Cloud click (or status refresh) cannot resume it,
+      // and paint the Local surface before the settings round-trip.
       state.wizardOpen = false;
+      if (state.pendingToken) state.discarded[state.pendingToken] = true;
+      state.pendingToken = null;
+      state.pendingUsername = null;
+      state.pendingExpiresAt = 0;
       cancelRun();
+      state.settings.storageMode = 'local';
+      render();
     }
     guard(send({ type: 'qs2_setSettings', patch: { storageMode: mode } }).then(function (response) {
       if (!response.ok) {
@@ -730,6 +809,7 @@
       var challenge = response.challenge || response;
       state.pendingUsername = username;
       state.pendingToken = challenge.token || '';
+      state.pendingExpiresAt = Number(challenge.expiresAt) || 0;
       delete state.discarded[state.pendingToken];
       run.phase = 'idle';
       run.token = null;
@@ -747,6 +827,7 @@
     if (state.pendingToken) state.discarded[state.pendingToken] = true;
     state.pendingToken = null;
     state.pendingUsername = null;
+    state.pendingExpiresAt = 0;
     clearMsg();
     showWizard();
   }
@@ -768,7 +849,7 @@
         selection.addRange(range);
         var copied = false;
         try { copied = !!document.execCommand('copy'); } catch (_) { copied = false; }
-        showMsg(true, copied
+        showMsg(copied, copied
           ? 'Token copied (via selection fallback).'
           : 'Copy manually: the token is selected - press Ctrl+C.');
       } catch (_) {
@@ -808,6 +889,9 @@
       state.status = null;
       state.wizardOpen = false;
       state.discarded = {};
+      state.pendingToken = null;
+      state.pendingUsername = null;
+      state.pendingExpiresAt = 0;
       cancelRun();
       els.cleanup.classList.add('hidden');
       showMsg(true, 'Disconnected.');
@@ -817,11 +901,15 @@
 
   /* ---------------------------------------------------------------- settings */
 
-  function saveSetting(patch, successText) {
+  function saveSetting(patch, successText, opts) {
     return guard(send({ type: 'qs2_setSettings', patch: patch }).then(function (response) {
       if (!response.ok) {
         var text = friendly(response.error) || response.error || 'Could not save.';
-        showMsg(false, text);
+        // A sharing push can fail after the local value was stored: say so
+        // instead of implying the preference was lost.
+        showMsg(false, opts && opts.keptLocally
+          ? 'Saved on this device - the server has not accepted it yet (' + text + '); it will retry.'
+          : text);
         return loadAll();
       }
       if (response.settings) state.settings = response.settings;
@@ -884,7 +972,8 @@
     els.disconnect.addEventListener('click', disconnect);
     els.share.addEventListener('change', function () {
       saveSetting({ shareEnabled: els.share.checked },
-        els.share.checked ? 'Sharing on: others can see your ratings.' : 'Sharing off.');
+        els.share.checked ? 'Sharing on: others can see your ratings.' : 'Sharing off.',
+        { keptLocally: true });
     });
     els.showOthers.addEventListener('change', function () {
       saveSetting({ showOthers: els.showOthers.checked },

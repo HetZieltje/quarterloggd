@@ -22,6 +22,12 @@
  *  - at most 50000 ratings, no duplicate gameIds in one file;
  *  - merge() is last-write-wins per gameId by updatedAt and only ever handles
  *    rating records - log ids are never read, copied or written.
+ *
+ * validate()/parse() are the options page's PRE-CHECK, intentionally stricter
+ * than the worker's importer (background/sw.js importRatings): the worker
+ * accepts a looser envelope and stars 0 (a tombstone clears a rating), while
+ * this module checks the backup file the extension itself writes. A file
+ * rejected here may still import server-side; the worker is the authority.
  */
 (function (root, factory) {
   'use strict';
@@ -202,8 +208,10 @@
    *           can never resurrect a cleared rating.
    * Returns:  sorted array of merged records. On an updatedAt tie the
    *           existing record wins (an import can never clobber an equal-age
-   *           local value). Invalid input records are skipped; log ids are
-   *           never part of any record and are never touched. */
+   *           local value); the worker's real merge breaks ties by deviceId
+   *           instead, and merge() has no production caller - it exists for
+   *           offline previews and tests. Invalid input records are skipped;
+   *           log ids are never part of any record and are never touched. */
   function merge(records, existing) {
     var merged = Object.create(null);
     function addAll(source, allowTombstone) {

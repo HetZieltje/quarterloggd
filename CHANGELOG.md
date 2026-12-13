@@ -68,6 +68,91 @@
 
 ### Fixed
 
+- (2.5.12) The rating filter on another user's page now narrows on half-star
+  BINS when the published show-others map cannot supply an exact quarter, instead
+  of hiding everything or nothing. The 2.5.11 foreign filter read exact quarters
+  from the V2 client's published map and fell back to the server-rendered value
+  for rows the map lacked - but the server floor is a half-star BIN, so comparing
+  it at quarter precision hid genuinely matching games (a 3.75 intent against a
+  3.5 floor), and a share-off target, whose read answers with an EMPTY map, hid
+  the whole grid. The filter now waits for the client's read to SETTLE before it
+  falls back: while the map has not landed every row stays visible, and once the
+  read answers with no map at all (share-off target, show-others retired, or a
+  failed read) or with an empty one, each row falls back to the server-rendered
+  value and compares at bin level - the whole viewed bin stays visible and the
+  rest hides, exactly like the native rating page's own bin filtering. A published
+  map that is present and non-empty but lacks a given game still leaves that game
+  visible, so a missing exact value can never hide a genuinely matching game.
+
+- (2.5.12) Turning cloud sync on now actually backs up the ratings you made in
+  local mode. The migration that queues existing local ratings for the first push
+  skipped any game the queue already held, so a rating made before sync was
+  enabled never reached the server and stayed invisible on every other device.
+  The migration now queues every server-absent game with its ORIGINAL
+  meta.updatedAt and device id, queue-before-meta preserved so a failed push
+  cannot lose the stamp. The same pass fixed the pull watermark: it no longer
+  anchors on the last page of a multi-page read, and a missing serverNow keeps
+  the previous server anchor instead of forcing a full re-pull.
+
+- (2.5.12) The connect flow no longer loses a pending challenge token. Starting a
+  challenge, opening the wizard and switching between Local and Cloud used to
+  drop or re-adopt the token out from under the user: the lists link fell back to
+  the site home after Start, the Local/Cloud control ignored an open wizard, an
+  async username detection could steal the caret mid-typing, overlapping loads
+  applied out of order and reverted a saved toggle, the challenge box never
+  retracted when the server reported nothing pending, and a second account's
+  pending challenge was silently swallowed. Each now behaves: the pending
+  username and its exact expiry survive every refresh, the mode control reflects
+  the open wizard, the caret only moves when detection actually wrote the field,
+  loads are generation-sequenced so stale responses are dropped instead of
+  reverting a toggle, the challenge box retracts whenever the server has nothing
+  pending (and never touches a hand-edited token), a pending challenge for a
+  DIFFERENT account is surfaced rather than adopted, and cancel stops the
+  in-flight relay instead of letting it finish behind the user.
+
+- (2.5.12) A partial export now says so. Ratings without a timestamp were
+  silently omitted from the exported file while the page reported plain success;
+  the export now leads with applied and skipped counts and raises a loud
+  partial-export warning whenever timestamp-less ratings were dropped, and the
+  import result distinguishes "older or invalid" from a plain skip.
+
+- (2.5.12) The page can no longer reach the extension's storage through the
+  content-script bridge. bridge-main.js exposed storageGet/storageSet/Remove and
+  the whole capture surface to any script on the page, which could read the
+  device-keypair fallback, the device records, the session, the settings and the
+  pending challenge token, and write arbitrary keys. Storage ops are now
+  harness-only on BOTH halves - the real backloggd.com site gets a read-only
+  surface, and handleBridgeRequest refuses them anyway, so a page writing the raw
+  data-qs-req-* channel cannot reach them either - and the writable keys are
+  whitelisted to the bgd_qs_stars_ / bgd_qs_log_ capture keys, scoped to the
+  current account once known. The bridge protocol is versioned (proto 2): a
+  mismatch or a legacy peer fails with an explicit error instead of answering
+  blind, responses are validated on both request id and operation, and
+  storageSet/storageRemove now resolve a real boolean from
+  chrome.storage.lastError instead of undefined.
+
+- (2.5.12) The background router now gates privileged message types on the
+  sender: every privileged type requires an extension-page sender, and content
+  scripts are allowlisted to the three they actually use (session, profile read,
+  status), so a page-driven message can no longer reach device binding, settings
+  writes or the sync engine. The signed-request canonical also no longer depends
+  on the caller supplying the origin - canonicalRequest appends the effective
+  server origin itself, so an origin-less caller signs the same bytes the server
+  verifies - and getKeypair is single-flight (concurrent callers share one
+  in-flight generation instead of racing two keypairs) with its adopted fallback
+  JWK imported non-extractable.
+
+- (2.5.12) The V2 client now stays out of the signed-in user's own profile for
+  the right reason. Previously any page whose identity had not hydrated yet was
+  treated as foreign and painted server values over the own profile's V1 rows,
+  flipping the foreign sort on for our own games. ownSurface now requires a
+  POSITIVE foreign signal - a known page user that differs from a known self, or
+  a signed-out page - and a separate confirmedOwnSurface skips the server read
+  entirely, so the own profile is never fetched, never published and never
+  double-painted. clampQuarter also rejects anything snapping below 0.5 instead
+  of rendering a quarter the site cannot show, and the style observer ignores
+  tooltips so a hover can no longer trigger a repaint loop.
+
 - (2.5.11) The rating filter now hides games on OTHER people's pages too. The
   quarter filter page (/u/<user>/games/<tab>/by/<sort>/rating:N/) hid
   non-matching cards at quarter precision on the signed-in user's own page but
@@ -303,6 +388,20 @@
   `challenges_outstanding` / `challenge_expired` explain themselves.
 
 ### Changed
+
+- (2.5.12) v2-autobind.js is no longer injected by the manifest. The module had
+  no production caller - commit d954c01 (2.3.0) deliberately removed the popup's
+  bio write so the bio is never written by the popup - yet it still ran on every
+  page. It is gated out of the static content-script array; the service worker
+  still injects it programmatically for the legacy 2.1-2.2 marker self-heal, and
+  the scripting permission stays for that. Its internals are fixed while it is
+  kept: stale ownership on a bio-changed restore clears the saved bio and token,
+  a memory-only refusal validates ownership against the bio, every Backloggd
+  request goes through a 20s AbortController so "busy" cannot stick, the
+  whole-HTML token self-check parses only the bio text and reports a tri-state
+  result, writes and restores are serialized on a promise queue instead of
+  rejecting, and an unknown username yields unverified rather than a bare
+  success.
 
 - (2.5.9) The options and popup identity screens now speak one vocabulary:
   the server identity is the "sync account", the site login is the

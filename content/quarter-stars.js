@@ -40,10 +40,11 @@
   // zero live state on a transient error (the v1.3.9 over-wipe class of bug).
   // v1.3.17 (race N4): `present` separates an ABSENT key from a key-present null
   // on successful reads (proof-of-absence callers must use it, not value==null).
-  // KNOWN LIMITATION (Race#14, deferred): storageSet/storageRemove still resolve
-  // regardless of lastError and writes are not serialized per game — we rely on
-  // Chrome's per-extension FIFO completion ordering for set/remove issued in JS
-  // order. F1's opSeq gates WHICH writes are issued, not their persistence order.
+  // storageSet/storageRemove resolve TRUE/FALSE from lastError so callers that
+  // need the outcome (the bridge) can report it; writes are not serialized per
+  // game — we rely on Chrome's per-extension FIFO completion ordering for
+  // set/remove issued in JS order. F1's opSeq gates WHICH writes are issued, not
+  // their persistence order.
   const storageGet = key => new Promise(res => {
     try {
       chrome.storage.local.get([key], items => {
@@ -65,18 +66,26 @@
   const storageSet = (key, val) => new Promise(res => {
     try {
       chrome.storage.local.set({ [key]: val }, () => {
-        if (chrome.runtime && chrome.runtime.lastError) console.warn(LOG, 'storageSet failed:', chrome.runtime.lastError.message);
-        res();
+        if (chrome.runtime && chrome.runtime.lastError) {
+          console.warn(LOG, 'storageSet failed:', chrome.runtime.lastError.message);
+          res(false);
+          return;
+        }
+        res(true);
       });
-    } catch (err) { console.warn(LOG, 'storageSet sync failed:', err); res(); }
+    } catch (err) { console.warn(LOG, 'storageSet sync failed:', err); res(false); }
   });
   const storageRemove = key => new Promise(res => {
     try {
       chrome.storage.local.remove([key], () => {
-        if (chrome.runtime && chrome.runtime.lastError) console.warn(LOG, 'storageRemove failed:', chrome.runtime.lastError.message);
-        res();
+        if (chrome.runtime && chrome.runtime.lastError) {
+          console.warn(LOG, 'storageRemove failed:', chrome.runtime.lastError.message);
+          res(false);
+          return;
+        }
+        res(true);
       });
-    } catch (err) { console.warn(LOG, 'storageRemove sync failed:', err); res(); }
+    } catch (err) { console.warn(LOG, 'storageRemove sync failed:', err); res(false); }
   });
   // v1.7.3: account-scoped storage. chrome.storage.local is per BROWSER profile,
   // not per Backloggd account, so unscoped keys would leak exact values and log
@@ -85,6 +94,7 @@
   // the original unscoped keys).
   let accountScope = ''; // cached once the signed-in username is known
   let scopeAtLastScan = ''; // v1.11.1: detect the empty -> known transition
+  let lastResolvedScope = ''; // survives Turbo: detects an ACCOUNT change across it
   let migrationAttemptedWithAccount = false;
   function accountKey() {
     // v1.7.6: encodeURIComponent is injective over distinct usernames
@@ -530,13 +540,26 @@
     if (isPreview) widget.dataset.qsPreview = String(stars);
     else widget.removeAttribute('data-qs-preview');
     const labels = widget.querySelectorAll('.qs-star');
+    // Two passes: measure every star first, then write. Interleaving
+    // getBoundingClientRect with style writes forced a synchronous layout per
+    // star (the read after a write reflows again).
+    const measured = [];
     labels.forEach((label, i) => {
-      const pos = i + 1;
       const base = label.querySelector('.qs-base');
       const fill = label.querySelector('.qs-fill');
       if (!base || !fill) return;
-      const br = base.getBoundingClientRect();
-      const lr = label.getBoundingClientRect();
+      measured.push({
+        fill: fill,
+        pos: i + 1,
+        br: base.getBoundingClientRect(),
+        lr: label.getBoundingClientRect(),
+      });
+    });
+    measured.forEach(m => {
+      const br = m.br;
+      const lr = m.lr;
+      const fill = m.fill;
+      const pos = m.pos;
       if (br.width <= 0) { fill.style.width = '0px'; fill.style.visibility = 'hidden'; return; }
       // align the fill layer exactly over the base glyph box
       fill.style.left = (br.left - lr.left) + 'px';
@@ -1168,6 +1191,13 @@
   function syncMirrorRadio(gameId, stars) {
     const field = document.getElementById('modal-rating');
     if (!field) return;
+    // A zero/absent rating must leave the group UNCHECKED: checking a
+    // zero-valued carrier makes the site's save collector submit rating=0
+    // (which can clear the rating we still hold in storage).
+    if (!(stars > 0)) {
+      field.querySelectorAll('input[name="rating_modal"]').forEach(r => { r.checked = false; });
+      return;
+    }
     const mirror = mirrorCarrier(field);
     if (!mirror) return; // no native radio to carry the value: add nothing
     mirror.value = String(stars * 2);
@@ -1367,6 +1397,14 @@
       if (!opts.__retried) setTimeout(() => initGame(gameId, nativeStars, Object.assign({}, opts, { __retried: true })), 0);
       return;
     }
+    // A submit/clear in flight or an unconfirmed modal click owns this game's
+    // state right now: reconciling from storage/native would overwrite the
+    // click's value and can remove the exact stored quarter it is about to keep.
+    const pendingMo = modalOptimistic.get(gameId);
+    if (s.busy || (pendingMo && pendingMo.confirmed == null)) {
+      renderAll(gameId);
+      return;
+    }
     // only numeric log ids are usable for the DELETE path; garbage (e.g. a stray
     // "undefined") must never reach /delete-rating/<x>. Race#15: also REPAIR an
     // invalid in-memory id from a valid stored one — the old `!s.logId` gate let
@@ -1407,7 +1445,7 @@
       // in-memory leftovers (Turbo-cached page, earlier route) must not
       // resurrect a rating that no longer exists anywhere. noZero callers
       // (modal upgrades) can't see the real rating state and never zero.
-      if (nativeStars === 0 && !opts.noZero) s.stars = 0;
+      if (nativeStars === 0 && !opts.noZero && !s.busy) s.stars = 0;
       else if (nativeStars > 0 && !opts.noZero && !s.busy) {
         // v1.11.0: with nothing stored, the server value is the only truth -
         // cached in-memory state (possibly from another page/account) must not
@@ -1455,6 +1493,10 @@
           staticRowStars.set(gameId, nativeStars);
           if (!opts.noZero) storageSet(starsKey(gameId), nativeStars); // v1.11.1: noZero contract
         }
+      } else if (nativeStars === 0 && opts.noZero && !s.busy) {
+        // noZero callers (modal) cannot verify absence - never zero, and surface
+        // the exact stored quarter instead of leaving the carrier at 0.
+        s.stars = Math.max(s.stars, stored);
       }
     }
     // F2 follow-through: a HIGHER native reading means the server genuinely holds
@@ -1596,7 +1638,7 @@
     if (!isOwnProfileSurface()) return;
     document.querySelectorAll('.star-ratings-static').forEach(r => {
       if (rowGameId(r) !== gameId) return;
-      if (bgdFixStaticRow(r, stars)) recentlyFixedRows.add(r);
+      if (bgdFixStaticRow(r, stars)) recentlyFixedRows.set(r, Date.now());
     });
     patchProfileCardsFor(gameId, stars);
   }
@@ -1825,12 +1867,30 @@
     if (stars == null) return false; // unrated card: keep stock rendering
     return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
   }
+  // One shared observer for every popper (a fresh MutationObserver per box kept
+  // hundreds alive on listing pages). A WeakSet marks watched boxes without an
+  // attribute: Turbo restores attributes but not the observation, and the set is
+  // reset on navigation so the previous document's boxes can be collected.
+  const tipBoxOpts = { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] };
+  let watchedTipBoxes = new WeakSet();
+  let tipBoxMo = null;
   function watchTipBox(box) {
-    if (box.dataset.qsWatched) return;
-    box.dataset.qsWatched = '1';
-    new MutationObserver(() => fixTipPopper(box)).observe(box, {
-      childList: true, subtree: true, attributes: true, attributeFilter: ['style'],
-    });
+    if (watchedTipBoxes.has(box)) return;
+    watchedTipBoxes.add(box);
+    if (!tipBoxMo) {
+      tipBoxMo = new MutationObserver(records => {
+        records.forEach(rec => {
+          const box = rec.target && rec.target.nodeType === 1 && rec.target.closest
+            ? rec.target.closest('.tippy-box') : null;
+          if (box) fixTipPopper(box);
+        });
+      });
+    }
+    tipBoxMo.observe(box, tipBoxOpts);
+  }
+  function resetTipBoxWatch() {
+    if (tipBoxMo) { tipBoxMo.disconnect(); tipBoxMo = null; }
+    watchedTipBoxes = new WeakSet();
   }
   // Race review NIT: an open popper is cloned from the hidden template at show
   // time and its own observer only sees mutations INSIDE the popper, so a
@@ -1868,7 +1928,10 @@
   tipMo.observe(document.documentElement, { childList: true, subtree: true });
 
   const staticRowStars = new Map(); // gameId -> stars|null, resolved once per page
-  const recentlyFixedRows = new Set(); // rows painted in the last few seconds (self-heal)
+  const RECENT_ROW_MS = 3000;
+  // row -> painted-at. Bounded by AGE (the old Set kept every row ever painted
+  // alive for the document's lifetime and re-measured it on every scan).
+  const recentlyFixedRows = new Map();
 
   // Whose profile are we on? The nav's "My Profile" link (present on every page
   // when logged in, absent otherwise) identifies the signed-in user; compare it
@@ -1981,7 +2044,10 @@
     // gate — compare against the raw segment instead.
     let name;
     try { name = decodeURIComponent(m[1]); } catch (_) { name = m[1]; }
-    return name === self;
+    // Usernames are case-insensitive on the site: a URL segment differing only in
+    // case (or Unicode normalization) is still the signed-in user's own page.
+    const norm = v => { try { return String(v).normalize('NFC').toLowerCase(); } catch (_) { return String(v).toLowerCase(); } };
+    return norm(name) === norm(self);
   }
 
   // Which game owns a .star-ratings-static row? v2 wave 2A: the resolver moved
@@ -2004,7 +2070,7 @@
         const v = staticRowStars.get(gameId);
         // null = no stored value: leave the site's own render untouched (server
         // truth). Clearing a rating zeroes rows explicitly in clearRating().
-        if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.add(row);
+        if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.set(row, Date.now());
         else if (v != null && !row.dataset.qsWarned) {
           row.dataset.qsWarned = '1';
           console.warn(LOG, 'static row for game', gameId, 'has a stored value but could not be fixed (markup?)');
@@ -2037,7 +2103,7 @@
           const raw = items ? items[starsKey(gameId)] : null;
           const stars = validStoredStars(raw);
           staticRowStars.set(gameId, stars);
-          if (stars != null && bgdFixStaticRow(row, stars)) recentlyFixedRows.add(row);
+          if (stars != null && bgdFixStaticRow(row, stars)) recentlyFixedRows.set(row, Date.now());
         });
       });
     } catch (_) { /* storage unavailable: leave server truth */ }
@@ -2052,8 +2118,9 @@
     // Race v1.3.15 (Surface NEW-2): same own-surface rule as every other row painter
     // (defense-in-depth; entries only enter the set via gated callers).
     if (!isOwnProfileSurface()) return;
-    for (const row of recentlyFixedRows) {
-      if (!row.isConnected) { recentlyFixedRows.delete(row); continue; }
+    const cutoff = Date.now() - RECENT_ROW_MS;
+    for (const [row, at] of recentlyFixedRows) {
+      if (!row.isConnected || at < cutoff) { recentlyFixedRows.delete(row); continue; }
       const gameId = rowGameId(row);
       const v = gameId != null ? staticRowStars.get(gameId) : null;
       if (v != null) bgdFixStaticRow(row, v);
@@ -2368,6 +2435,9 @@
   let filterIntended = null; // resolved exact request for this page load (one-shot intent)
   let filterClearedKey = ''; // v1.13.6: URL the user explicitly cleared - do not re-default it
   const filterExactStars = new Map();
+  // gids whose filter value is the SERVER-rendered one (no published exact
+  // quarter): apply() compares those at half-star BIN level, not exact quarter.
+  const filterBinFallback = new Set();
 
   function setFilterIntent(v, bin) {
     try {
@@ -2493,8 +2563,32 @@
     // v1.13.31 (user): the site's own count ("Showing N games with") must not
     // keep counting the cards the exact filter hides. Only the existing text is
     // changed; the original is stored and put back when the filter is left.
-    const showingCounts = () => [...document.querySelectorAll('p.subtitle-text')]
-      .filter(el => !el.closest('.modal') && /Showing\s+\d+\s+games?/i.test(el.textContent || ''));
+    // Only the count paragraph that belongs to THIS grid is rewritten: matching
+    // every "Showing N games" subtitle on the page let an unrelated list's count
+    // follow our filter. The first pass tags the candidate closest to #user_games;
+    // later passes reuse the tag (and re-pick only if the site re-rendered it).
+    const showingCounts = () => {
+      const tagged = [...document.querySelectorAll('p.subtitle-text[data-qs-count]')]
+        .filter(el => el.isConnected && !el.closest('.modal'));
+      if (tagged.length) return tagged;
+      const grid = document.getElementById('user_games');
+      if (!grid) return [];
+      const commonDepth = el => {
+        let d = 0;
+        for (let n = el; n; n = n.parentElement, d++) if (n.contains(grid)) return d;
+        return -1;
+      };
+      let best = null, bestDepth = Infinity;
+      [...document.querySelectorAll('p.subtitle-text')]
+        .filter(el => !el.closest('.modal') && /Showing\s+\d+\s+games?/i.test(el.textContent || ''))
+        .forEach(el => {
+          const d = commonDepth(el);
+          if (d >= 0 && d < bestDepth) { bestDepth = d; best = el; }
+        });
+      if (!best) return [];
+      best.dataset.qsCount = '1';
+      return [best];
+    };
     const updateShowingCount = () => {
       const hidden = document.querySelectorAll('#user_games .col-cus-user-games[data-qs-rating-hidden]').length;
       showingCounts().forEach(el => {
@@ -2694,9 +2788,19 @@
       const decisions = cols.map(col => {
         const gid = gidOfCol(col);
         const v = gid != null ? filterExactStars.get(gid) : null;
-        // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
-        // markup, unrated) stays visible, so a markup change cannot blank the page.
-        return { col, hide: v != null && Math.abs(v - intended) > 1e-9 };
+        let hide;
+        if (v == null) {
+          hide = false;
+        } else if (gid != null && filterBinFallback.has(gid)) {
+          // Server-derived value: compare half-star BINS, not exact quarters, so
+          // a floored render never hides a genuinely matching game.
+          hide = Math.floor(v * 2) !== Math.floor(intended * 2);
+        } else {
+          // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
+          // markup, unrated) stays visible, so a markup change cannot blank the page.
+          hide = Math.abs(v - intended) > 1e-9;
+        }
+        return { col, hide };
       });
       // v1.10.3/1.10.4 (user): follow NATIVE behaviour when nothing matches. The
       // site renders an empty state paragraph in #user-games-container instead of
@@ -2738,11 +2842,20 @@
       if (req !== filterReqSeq || !(collectionScope() || foreignFilter)) return;
       filterExactKey = key;
       filterExactStars.clear();
+      filterBinFallback.clear();
       // v2.5.11: foreign pages read the published show-others map for the exact
       // quarters; rows without an exact value fall back to the server-rendered
       // value, exactly like the own path falls back from storage to the server.
       const pub = foreignFilter ? window.__bgdQS2Profile : null;
       const pubOk = !!pub && pub.username === pageUserOf() && pub.ratings instanceof Map;
+      // The client marks its read settled for this page user once the server
+      // answer lands (publish or retire). Before that the map has simply not
+      // arrived and every row must stay visible; after it, a missing exact
+      // quarter means the page genuinely has none for this game.
+      const pubSettled = foreignFilter && window.__bgdQS2ProfileSettled === pageUserOf();
+      // Share-off and retired maps both mean "no exact quarters exist": the
+      // first publishes an EMPTY map, the second publishes none at all.
+      const pubEmpty = pubOk && pub.ratings.size === 0;
       cols.forEach(col => {
         const gid = gidOfCol(col);
         if (gid == null) return;
@@ -2750,7 +2863,28 @@
         let v;
         if (foreignFilter) {
           const exact = pubOk ? pub.ratings.get(gid) : null;
-          v = exact != null ? exact : (sv > 0 ? sv : null);
+          if (exact != null) {
+            v = exact;
+          } else if (pubSettled && (pubEmpty || !pubOk) && sv > 0) {
+            // The read settled with no exact quarter for this game (share-off
+            // target, show-others retired, or the read failed): fall back to
+            // the server-rendered value but compare it at HALF-STAR BIN level.
+            // The server floor is a bin, so exact-quarter comparison would hide
+            // genuinely matching games whose true quarter floors into a
+            // different render (a 3.75 intent against a 3.5 floor). Bin-level
+            // keeps the whole viewed bin visible and hides the rest - the
+            // native rating page's own bin filtering, reproduced for pages that
+            // list every game.
+            v = sv;
+            filterBinFallback.add(gid);
+          } else {
+            // A published map IS present and non-empty but lacks this game's
+            // exact quarter: stay visible (the native page already filtered by
+            // bin, and a missing exact value must not hide a genuinely matching
+            // game). Also the not-yet-settled transient, where the map may
+            // still land and re-run this refine.
+            v = null;
+          }
         } else {
           const lv = validStoredStars(items ? items[starsKey(gid)] : null);
           // v1.9.2: same account-consistency gate as initGame - a stale local
@@ -2856,6 +2990,7 @@
   // Only columns that link to OUR OWN rating views are touched; the global
   // "Game Ratings" aggregate on the homepage is never modified.
   let personalRatingsDone = false;
+  let personalRatingsWarned = false;
 
   // Any of OUR OWN collection rating views (profile uses /played/, the home
   // widget uses /added/); the global aggregate has no such links. Re-queried
@@ -2896,12 +3031,14 @@
       // half-stars, i.e. even quarter positions; exact local values move one
       // count to their nearest quarter.
       const qc = new Array(21).fill(0);
+      let parsedCols = 0;
       own.forEach(col => {
         const a = col.querySelector('a[href]');
         const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
         const n = m ? parseInt(m[1], 10) : 0;
         const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
         const c = cm ? parseInt(cm[1], 10) : 0;
+        if (cm) parsedCols++;
         if (n >= 1 && n <= 10) qc[2 * n] += c;
       });
       exact.forEach(v => {
@@ -2911,6 +3048,16 @@
           qc[sq]--; qc[tq]++;
         }
       });
+      if (!parsedCols) {
+        // Tooltip format changed/unknown: every count is 0, max would become 1
+        // and every native bar would be flattened to 1%. Leave the site's own
+        // histogram untouched instead.
+        if (!personalRatingsWarned) {
+          personalRatingsWarned = true;
+          console.warn(LOG, 'personal ratings histogram: no parseable counts - leaving native bars untouched');
+        }
+        return;
+      }
       // v1.13.37: scale by the largest DISPLAYED quarter count, i.e. after the
       // moves above. The peak quarter bar then fills the widget exactly like
       // the native single-bar histogram; scaling by the pre-split column max
@@ -2926,8 +3073,9 @@
         a.__qsQc = qc; // v1.8.2: current snapshot for the hover handler
         a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
         let bars = [...a.querySelectorAll('.bar-h')];
-        if (bars.length < 2) {
-          // second bar in the SAME native style (same class, same look)
+        // An anchor with ZERO native bars used to end up with exactly one after
+        // this block, and the geometry writes below then threw on bars[1].
+        while (bars.length < 2) {
           const b2 = document.createElement('div');
           b2.className = 'bar-h empty';
           a.appendChild(b2);
@@ -2951,6 +3099,7 @@
         // two bars left at the native shape stack and the column reads as one
         // bar. Split the column in half. Every column - the lowest included -
         // uses this same geometry so all bars are the same width.
+        if (!bars[1]) return; // defensive: the creation above guarantees two
         bars[0].style.display = '';
         bars[0].style.width = '50%';
         bars[0].style.left = '0';
@@ -2985,7 +3134,13 @@
           a.addEventListener('mousemove', ev => {
             const rect = a.getBoundingClientRect();
             if (rect.width <= 0) return;
-            const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
+            // The site can re-render the anchor's bars/href after this wiring ran:
+            // always read the CURRENT column bin and bar nodes, never the closure's.
+            const mNow = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+            const nNow = mNow ? parseInt(mNow[1], 10) : 0;
+            const barsNow = [...a.querySelectorAll('.bar-h')];
+            if (!nNow || !barsNow[0] || !barsNow[1]) return;
+            const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * nNow : 2 * nNow - 1;
             // v1.8.1: 0.25 is no longer a rating - the lowest slot reads 0.5.
             const qi = Math.max(2, qiRaw);
             // v2.5.10: the hover colour follows the pointer's x (which half of the
@@ -2995,9 +3150,9 @@
             // short bar lights up anywhere in its half-column.
             // The lowest column's single 0.5 bar lives on the LEFT half, so any
             // pointer x in that column lights bars[0].
-            const hoverIdx = n === 1 ? 0 : Math.min(1, Math.max(0, qi - (2 * n - 1)));
-            bars[0].classList.toggle('qs-hover', hoverIdx === 0);
-            bars[1].classList.toggle('qs-hover', hoverIdx === 1);
+            const hoverIdx = nNow === 1 ? 0 : Math.min(1, Math.max(0, qi - (2 * nNow - 1)));
+            barsNow[0].classList.toggle('qs-hover', hoverIdx === 0);
+            barsNow[1].classList.toggle('qs-hover', hoverIdx === 1);
             // v1.8.2: read the CURRENT snapshot from the anchor - the closure's qc
             // is stale after an in-page re-rating (storage change re-runs the pass).
             const qcNow = a.__qsQc || qc;
@@ -3040,7 +3195,10 @@
             if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             const rect = a.getBoundingClientRect();
             if (rect.width <= 0) return;
-            const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
+            const mNow = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+            const nNow = mNow ? parseInt(mNow[1], 10) : 0;
+            if (!nNow) return;
+            const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * nNow : 2 * nNow - 1;
             const v = Math.max(2, qiClick) / 4;
             // The left quarter of column n has bin n-1, but the anchor targets
             // rating:n. Point the (existing) link at the clicked quarter's own
@@ -3063,8 +3221,7 @@
           // v2.5.10: clear the hover colour when the pointer leaves the column so
           // a bar never stays lit after the mouse moves off it.
           a.addEventListener('mouseleave', () => {
-            bars[0].classList.remove('qs-hover');
-            bars[1].classList.remove('qs-hover');
+            a.querySelectorAll('.bar-h').forEach(b => b.classList.remove('qs-hover'));
           });
         }
       });
@@ -3107,15 +3264,30 @@
   }
 
   let scanQueued = false;
-  function scan() {
+  let lastScanAt = 0;
+  const SCAN_MIN_GAP_MS = 100;
+  function scan(fromObserver) {
     if (scanQueued) return;
     scanQueued = true;
-    requestAnimationFrame(() => {
+    const run = () => {
       scanQueued = false;
+      lastScanAt = Date.now();
       // v1.11.1: if the account scope only became known AFTER widgets were
       // reconciled, re-run reconciliation against the scoped keys and retry the
       // one-time migration.
       const scopeNow = accountKey();
+      const signedOut = !!(document.body && document.body.dataset.authenticated === 'false');
+      if (lastResolvedScope && (signedOut || (scopeNow && scopeNow !== lastResolvedScope))) {
+        // Account changed in the same document (Turbo login/logout/switch): log
+        // ids and op sequences belong to the previous account - a later clear
+        // could DELETE its log and the 404 path then zeroed the new account's
+        // rating. Stars re-reconcile from the new scope's storage below.
+        state.forEach(s => { s.logId = null; s.opSeq = 0; });
+        initSeq.clear();
+        deadLogIds.clear();
+        if (signedOut) lastResolvedScope = '';
+      }
+      if (scopeNow && !signedOut) lastResolvedScope = scopeNow;
       if (scopeNow && scopeAtLastScan !== scopeNow) {
         scopeAtLastScan = scopeNow;
         // v1.13.35: migrate the unscoped keys BEFORE the re-init. The old order
@@ -3141,12 +3313,24 @@
       document.querySelectorAll('.star-rating-field').forEach(f => {
         if (f.classList.contains('qs-field')) return; // our clone, not a native field
         if (f.dataset.qsUpgraded || f.dataset.qsFilterUpgraded) {
+          const isFilter = !!f.querySelector('input[name="filters[rating]"]');
           const clone = f.nextElementSibling;
-          const dead = clone && clone.classList.contains('qs-field') && !clone.__qsLive;
-          if (!dead) return;
-          // v1.11.0: Turbo restored a snapshot - the markup came back, the
-          // listeners did not. Drop the dead clone and re-upgrade the native.
-          clone.remove();
+          if (clone && clone.classList.contains('qs-field') && clone.__qsLive) return;
+          if (clone && clone.classList.contains('qs-field')) {
+            // Turbo restored the markup without listeners: drop the dead clone.
+            clone.remove();
+          } else {
+            // Displaced clone (a sibling was inserted between native and clone):
+            // move it back instead of rebuilding a duplicate.
+            const stray = isFilter
+              ? [...document.querySelectorAll('.qs-field[data-qs-filter-widget="1"]')].find(w => w.__qsLive)
+              : [...(f.parentNode ? f.parentNode.children : [])].find(w =>
+                  w.classList && w.classList.contains('qs-field') && w.__qsLive &&
+                  w.dataset.gameId === String(gameIdOf(f)));
+            if (stray) { f.parentNode.insertBefore(stray, f.nextSibling); return; }
+          }
+          // No clone at all: clear the marker or the hidden native stays hidden
+          // forever (the marker alone was treated as proof the widget exists).
           delete f.dataset.qsUpgraded;
           delete f.dataset.qsFilterUpgraded;
         }
@@ -3154,20 +3338,21 @@
         upgradeField(f);
       });
       // v1.10.2: a restored Turbo snapshot has the attribute but no live widget
-      // listeners - rebuild in that case.
+      // listeners. Drop every dead filter clone - the upgrade loop above
+      // rebuilds the live one from the picker's marker.
       document.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').forEach(w => {
-        if (w.__qsLive) return;
-        const f = w.previousElementSibling;
-        if (f && f.querySelector && f.querySelector('input[name="filters[rating]"]')) {
-          delete f.dataset.qsFilterUpgraded;
-          w.remove();
-          upgradeFilterField(f);
-        }
+        if (!w.__qsLive) w.remove();
       });
-      // drop filter clones whose native picker is gone (re-rendered/removed)
+      // drop filter clones whose native picker is gone (re-rendered/removed).
+      // Adjacency is not ownership: a sibling inserted between picker and clone
+      // must not orphan a still-needed clone - move it back while a picker exists.
       document.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').forEach(w => {
         const prev = w.previousElementSibling;
-        if (!prev || !prev.querySelector || !prev.querySelector('input[name="filters[rating]"]')) w.remove();
+        if (prev && prev.querySelector && prev.querySelector('input[name="filters[rating]"]')) return;
+        const picker = [...document.querySelectorAll('.star-rating-field')]
+          .find(f => f.querySelector('input[name="filters[rating]"]'));
+        if (!picker) { w.remove(); return; }
+        if (picker.parentNode) picker.parentNode.insertBefore(w, picker.nextSibling);
       });
       // fallback: rating radio groups whose wrapper isn't .star-rating-field
       // (search results, listing cards reuse the same widget partial but the
@@ -3202,7 +3387,12 @@
       // v2.4.0: every scan (init, Turbo re-scan, observer re-runs) re-evaluates
       // the browser session report; dedupe keeps unchanged pairs silent.
       reportSession();
-    });
+    };
+    // Mutation-driven scans coalesce: a mutating page otherwise re-ran the full
+    // sweep every animation frame. Explicit callers keep the immediate path.
+    const wait = fromObserver ? Math.max(0, SCAN_MIN_GAP_MS - (Date.now() - lastScanAt)) : 0;
+    if (wait) setTimeout(run, wait);
+    else requestAnimationFrame(run);
   }
 
   // Group un-upgraded star-radio inputs by their rating_<gameId> name and upgrade
@@ -3338,6 +3528,12 @@
     accountScope = ''; // v1.8.2: a Turbo navigation may land on another account/context
     scopeAtLastScan = ''; // v1.11.1: re-detect the scope on the next scan
     interactionEpoch++;
+    // Caches keyed to the previous document/account generation: a restored
+    // Turbo snapshot brings back markup, not observations.
+    initSeq.clear();
+    deadLogIds.clear();
+    resetTipBoxWatch();
+    lastScanAt = 0;
     // v1.6.2: sort cache/requests must not cross a navigation either.
     exactKey = '';
     exactStars.clear();
@@ -3370,10 +3566,15 @@
   });
   document.addEventListener('turbo:load', () => { resetTurboCaches(); scan(); });
   // v2.5.1 security review: the V2 client signals a published or retired
-  // profile map with this isolated-world event (the page's main world cannot
-  // see or spoof it). The sort refinement re-runs immediately: the paint
-  // writes style attributes only, which the scan observer does not watch.
+  // profile map with this isolated-world event. It is still a DOM event on a
+  // shared window, so page code can dispatch its own copy: only re-run the
+  // refinements when the published map actually changed (identity + version).
+  let lastRefineProfileSig = null;
   window.addEventListener('bgd-qs2-profile', () => {
+    const pub = window.__bgdQS2Profile;
+    const sig = pub ? String(pub.username) + ':' + String(pub.version) : 'none';
+    if (sig === lastRefineProfileSig) return;
+    lastRefineProfileSig = sig;
     try { refineNativeSort(); } catch (err) { console.warn(LOG, 'post-publish refine failed:', err); }
     // v2.5.11: the foreign rating filter reads the published map too, so a map
     // landing after the first refine must re-run the filter refine as well.
@@ -3478,10 +3679,15 @@
       const raw = document.documentElement.getAttribute('data-qs-log-save');
       try { document.documentElement.removeAttribute('data-qs-log-save'); } catch (_) {}
       if (!raw) return;
-      try {
-        const d = JSON.parse(raw);
-        noteLogSave(d.gameId, d.rating, d.phase || 'ok', d.rid != null ? d.rid : null, 'bridge');
-      } catch (_) {}
+      let list;
+      try { list = JSON.parse(raw); } catch (_) { return; }
+      // the bridge stamps a QUEUE (array) so two saves in one observer batch are
+      // not lost; older bridge instances stamped a single record.
+      if (!Array.isArray(list)) list = [list];
+      list.forEach(d => {
+        if (!d) return;
+        try { noteLogSave(d.gameId, d.rating, d.phase || 'ok', d.rid != null ? d.rid : null, 'bridge'); } catch (_) {}
+      });
     });
   });
   logSaveMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-qs-log-save'] });
@@ -3617,17 +3823,34 @@
   // dropped (v1.3.17 N5: forgetting an id reopens the late-restamp window, and
   // monotonic ids make the memory cost trivial).
   const cancelledReqIds = new Map();
+  const BRIDGE_PROTOCOL = 2; // keep in sync with bridge-main.js PROTO_VERSION
 
   function bridgeRespond(reqId, op, result) {
     // Race#10: never stamp a response for a cancelled (timed-out) request — the
     // caller has already removed its per-reqId attribute and stopped polling;
     // re-creating it here would leak data-qs-resp-* attributes on <html>.
     if (cancelledReqIds.has(String(reqId))) return;
-    try { window.postMessage({ __bgdQSResp: true, reqId, op, result }, '*'); } catch (_) {}
-    const payload = JSON.stringify({ reqId, op, result });
+    // proto lets the main-world bridge reject an answer from a mismatched script
+    // version instead of treating an 'unknown op' string as a result.
+    try { window.postMessage({ __bgdQSResp: true, reqId, op, proto: BRIDGE_PROTOCOL, result }, '*'); } catch (_) {}
+    const payload = JSON.stringify({ reqId, op, proto: BRIDGE_PROTOCOL, result });
     // F9 (audit): per-reqId attribute stamp. The legacy single slot was removed in
     // v1.3.15 (Surface NEW-3): nothing read it, and it retained the last payload.
     try { document.documentElement.setAttribute('data-qs-resp-' + reqId, payload); } catch (_) {}
+  }
+
+  // Harness storage tooling may only touch capture keys - never device keys,
+  // session/settings, diagnostics or another account's scope. Scoped keys must
+  // belong to the current account once it is known; the legacy unscoped numeric
+  // form is allowed because the CDP harness seeds fixtures under it.
+  function bridgeStorageKeyAllowed(key) {
+    const m = /^bgd_qs_(?:stars|log)_(.+)$/.exec(String(key));
+    if (!m) return false;
+    const rest = m[1];
+    if (/^\d+$/.test(rest)) return true;
+    const scope = accountKey();
+    if (!scope) return true; // identity not resolved yet: key family is the bound
+    return rest.indexOf(scope + '_') === 0 && /^\d+$/.test(rest.slice(scope.length + 1));
   }
 
   // v1.11.6: the REQUEST travels over the same DOM attribute channel as the
@@ -3656,46 +3879,62 @@
     // window for very late duplicates).
     if (handledBridgeReq.size > 1000) [...handledBridgeReq].slice(0, 500).forEach(x => handledBridgeReq.delete(x));
     const { op, gameId } = d;
+    // Both request channels are page-writable, so mutating/storage ops exist
+    // only in the local harness (non-Backloggd host); the real site gets none.
+    const harness = !/backloggd\.com$/.test(location.hostname);
     if (op === 'submit') {
+      if (!harness) { bridgeRespond(d.reqId, op, 'error: forbidden'); return; }
       bridgeRespond(d.reqId, op, 'accepted');
       Promise.resolve(submitRating(String(gameId), d.stars))
         .catch(err => console.error(LOG, 'bridge submit failed:', err));
     } else if (op === 'clear') {
+      if (!harness) { bridgeRespond(d.reqId, op, 'error: forbidden'); return; }
       bridgeRespond(d.reqId, op, 'accepted');
       Promise.resolve(clearRating(String(gameId)))
         .catch(err => console.error(LOG, 'bridge clear failed:', err));
     } else if (op === 'storageGet' || op === 'storageSet' || op === 'storageRemove') {
       // test/debug hook: chrome.storage lives in THIS world only; the main-world
       // bridge proxies through here so page-context tooling can seed/inspect it.
+      if (!harness || !bridgeStorageKeyAllowed(d.key)) {
+        bridgeRespond(d.reqId, op, 'error: forbidden');
+        return;
+      }
       Promise.resolve((async () => {
         if (op === 'storageGet') return await storageGet(String(d.key));
-        if (op === 'storageSet') { await storageSet(String(d.key), d.value); return 'ok'; }
-        await storageRemove(String(d.key));
-        return 'ok';
+        if (op === 'storageSet') {
+          const ok = await storageSet(String(d.key), d.value);
+          return ok ? 'ok' : 'error: storage write failed';
+        }
+        const ok = await storageRemove(String(d.key));
+        return ok ? 'ok' : 'error: storage remove failed';
       })()).then(r => bridgeRespond(d.reqId, op, r))
         .catch(err => bridgeRespond(d.reqId, op, 'error: ' + (err && err.message)));
     } else {
       let result = null;
       try {
         if (op === 'state') result = state.has(gameId) ? { ...state.get(gameId) } : null;
-        else if (op === 'all') result = [...state.entries()].map(([k, v]) => [k, { ...v }]);
+        else if (op === 'all') result = harness ? [...state.entries()].map(([k, v]) => [k, { ...v }]) : 'error: forbidden';
         else if (op === 'preview') result = previews.has(gameId) ? previews.get(gameId) : null;
         else if (op === 'scan') { scan(); result = 'ok'; }
         // test/debug hook: re-run a game's init decision path (storage restore +
         // stale revalidation) without a page reload — used by the CDP suite to
         // exercise the conservative-wipe guard deterministically. `logId` optionally
         // overrides the in-memory log id (the main-world state proxy is write-only,
-        // so tests cannot reset it directly).
+        // so tests cannot reset it directly). Harness-only: the page must never set
+        // a log id or drive reconciliation on the real site.
         else if (op === 'initGame') {
-          const s = state.get(String(gameId));
-          // v1.11.3: the override is a LOG ID - only null or digits.
-          if (s && d.logId !== undefined && (d.logId === null || /^\d+$/.test(String(d.logId)))) s.logId = d.logId;
-          // v1.3.27 (surface NEW-2): pass the RAW value. Number(...) coercion here
-          // would turn true -> 1 or '4.5' -> 4.5 before initGame's type check ran.
-          // v1.7.6: initGame is async; never leave its rejection unhandled.
-          Promise.resolve(initGame(String(gameId), d.nativeStars))
-            .catch(err => console.error(LOG, 'bridge initGame failed:', err));
-          result = 'ok';
+          if (!harness) result = 'error: forbidden';
+          else {
+            const s = state.get(String(gameId));
+            // v1.11.3: the override is a LOG ID - only null or digits.
+            if (s && d.logId !== undefined && (d.logId === null || /^\d+$/.test(String(d.logId)))) s.logId = d.logId;
+            // v1.3.27 (surface NEW-2): pass the RAW value. Number(...) coercion here
+            // would turn true -> 1 or '4.5' -> 4.5 before initGame's type check ran.
+            // v1.7.6: initGame is async; never leave its rejection unhandled.
+            Promise.resolve(initGame(String(gameId), d.nativeStars))
+              .catch(err => console.error(LOG, 'bridge initGame failed:', err));
+            result = 'ok';
+          }
         }
         else result = 'unknown op: ' + op;
       } catch (err) { result = 'error: ' + (err && err.message); }

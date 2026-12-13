@@ -19,22 +19,20 @@
   if (window.__bgdQSBridgeLoaded && window.__bgdQS) return;
   window.__bgdQSBridgeLoaded = true;
   window.__bgdQS = (function () {
-    // Race v1.3.15 (NEW-6) + v1.3.16 (NEW-F4): the reqId counter lives on window so
-    // a replacement bridge continues the sequence, AND it is re-read on EVERY call.
-    // A cached local n could rewind the shared value when an old bridge instance
-    // (still referenced by a caller) and a new one interleave. JS run-to-completion
-    // makes this read-modify-write atomic.
+    // Protocol version: responses carry it so a tab still running the PREVIOUS
+    // isolated script (extension updated mid-tab) fails loudly instead of an
+    // 'unknown op' string being mistaken for a result.
+    var PROTO_VERSION = 2;
+    // reqIds are a closure counter over a random per-instance base: the page can
+    // no longer rewind a shared counter on window to make two callers poll the
+    // same id, and two bridge instances cannot collide. Still all digits, which
+    // the isolated side validates.
+    var reqBase = Math.floor(Math.random() * 1e6) * 1e6;
+    var reqSeq = 0;
     function nextReqId() {
-      var cur;
-      // v1.3.17 (race N6): Number() itself can throw on hostile values
-      // (Symbol, throwing valueOf), and isFinite alone admits 2^53 where
-      // cur+1 === cur would silently reuse ids. Fail loudly instead.
-      try { cur = Math.floor(Number(window.__bgdQSNextReqId)); } catch (_) { cur = 0; }
-      if (!isFinite(cur) || cur < 0) cur = 0;
-      cur += 1;
-      if (!Number.isSafeInteger(cur)) throw new Error('bridge reqId space exhausted');
-      window.__bgdQSNextReqId = cur;
-      return cur;
+      reqSeq += 1;
+      if (!Number.isSafeInteger(reqBase + reqSeq)) throw new Error('bridge reqId space exhausted');
+      return reqBase + reqSeq;
     }
     function call(op, payload) {
       return new Promise(function (resolve) {
@@ -44,15 +42,17 @@
         var timeout = null;
         var respAttr = "data-qs-resp-" + reqId;
         var reqAttr = "data-qs-req-" + reqId;
-        function finish(value) {
+        function finish(value, cancelled) {
           if (done) return;
           done = true;
           if (poll) clearInterval(poll);
-          // Race#10: retain and clear the timeout handle, and tell the content
-          // script we gave up — a LATE response must not stamp this reqId's
-          // attribute back onto <html> after finish() removed it.
           if (timeout) clearTimeout(timeout);
-          try { window.postMessage({ __bgdQSReq: true, reqId: reqId, op: "cancel" }, "*"); } catch (_) {}
+          // Race#10: only a TIMEOUT needs a cancel notice. A completed call's
+          // response already arrived; cancelling it too armed the late-restamp
+          // suppression for ids that can no longer answer.
+          if (cancelled) {
+            try { window.postMessage({ __bgdQSReq: true, reqId: reqId, op: "cancel" }, "*"); } catch (_) {}
+          }
           // v1.11.6: request channel cleanup (DOM attribute variant).
           try { document.documentElement.removeAttribute(reqAttr); } catch (_) {}
           window.removeEventListener("message", onMsg);
@@ -61,32 +61,48 @@
           try { document.documentElement.removeAttribute(respAttr); } catch (_) {}
           resolve(value);
         }
+        // A response is only ours when BOTH the reqId and the op match, and its
+        // protocol version must match this bridge's.
+        function accept(d) {
+          if (!d || d.reqId !== reqId || d.op !== op) return false;
+          if (d.proto !== PROTO_VERSION) {
+            finish({ ok: false, error: 'bridge protocol mismatch' });
+            return true;
+          }
+          if (typeof d.result === 'string' && d.result.indexOf('unknown op:') === 0) {
+            finish({ ok: false, error: d.result });
+            return true;
+          }
+          finish(d.result);
+          return true;
+        }
         function onMsg(e) {
           var d = e.data;
-          if (!d || d.__bgdQSResp !== true || d.reqId !== reqId) return;
-          finish(d.result);
+          if (!d || d.__bgdQSResp !== true) return;
+          accept(d);
         }
         // Reliable channel: the content script stamps documentElement with
-        // data-qs-resp-<reqId> = {reqId, op, result} after every op. DOM attributes
-        // cross worlds by definition, so this works even where cross-world
-        // MessageEvent delivery does not (observed in headless testing). Per-reqId
-        // keys mean concurrent calls never overwrite each other's response. Poll it
-        // alongside postMessage.
+        // data-qs-resp-<reqId> = {reqId, op, proto, result} after every op. DOM
+        // attributes cross worlds by definition, so this works even where
+        // cross-world MessageEvent delivery does not (observed in headless
+        // testing). Per-reqId keys mean concurrent calls never overwrite each
+        // other's response. Poll it alongside postMessage.
         poll = setInterval(function () {
           var raw;
           try { raw = document.documentElement.getAttribute(respAttr); } catch (_) { return; }
           if (!raw) return;
           try {
             var d = JSON.parse(raw);
-            if (d && d.reqId === reqId) finish(d.result);
+            if (d) accept(d);
           } catch (_) {}
         }, 25);
-        // Never let a caller hang: give up after 8s.
-        timeout = setTimeout(function () { finish("bridge-timeout"); }, 8000);
+        // Never let a caller hang: give up after 8s. The result keeps the object
+        // shape callers check (`r.ok`) instead of a bare string.
+        timeout = setTimeout(function () { finish({ ok: false, error: 'timeout' }, true); }, 8000);
         window.addEventListener("message", onMsg);
         // v1.11.6: DOM request channel (attributes cross worlds even where
         // postMessage does not). The content script removes the attribute.
-        var reqPayload = Object.assign({ __bgdQSReq: true, reqId: reqId, op: op }, payload || {});
+        var reqPayload = Object.assign({ __bgdQSReq: true, proto: PROTO_VERSION, reqId: reqId, op: op }, payload || {});
         try { document.documentElement.setAttribute(reqAttr, JSON.stringify(reqPayload)); } catch (_) {}
         window.postMessage(reqPayload, "*");
       });
@@ -116,21 +132,29 @@
     var p = parseFloat(w.dataset.qsPreview);
     return isNaN(p) ? null : p;
   }
-  return {
+  // Harness-only surface: on the real site any page script could otherwise read
+  // chrome.storage.local (device key, every account's ratings, session) or drive
+  // mutating ops through the bridge. The isolated side enforces the same gate -
+  // this only keeps the production object minimal.
+  var harness = !/backloggd\.com$/.test(location.hostname);
+  var api = {
     bridge: true,
     get version() { return document.documentElement.dataset.bgdQsVersion || null; },
     state: { get: readState, has: function (g) { return !!field(g); } },
     previews: { get: readPreview, has: function (g) { var w = field(g); return !!(w && w.dataset.qsPreview != null); } },
-    all: function () { return call("all", {}); },
-    submit: function (gameId, stars) { return call("submit", { gameId: String(gameId), stars: stars }); },
-    clear: function (gameId) { return call("clear", { gameId: String(gameId) }); },
     scan: function () { return call("scan", {}); },
-    initGame: function (gameId, nativeStars, logId) { return call("initGame", { gameId: String(gameId), nativeStars: nativeStars, logId: logId }); },
-    // storage proxy (chrome.storage exists only in the content-script world)
-    storageGet: function (key) { return call("storageGet", { key: String(key) }); },
-    storageSet: function (key, value) { return call("storageSet", { key: String(key), value: value }); },
-    storageRemove: function (key) { return call("storageRemove", { key: String(key) }); },
   };
+  if (harness) {
+    api.all = function () { return call("all", {}); };
+    api.submit = function (gameId, stars) { return call("submit", { gameId: String(gameId), stars: stars }); };
+    api.clear = function (gameId) { return call("clear", { gameId: String(gameId) }); };
+    api.initGame = function (gameId, nativeStars, logId) { return call("initGame", { gameId: String(gameId), nativeStars: nativeStars, logId: logId }); };
+    // storage proxy (chrome.storage exists only in the content-script world)
+    api.storageGet = function (key) { return call("storageGet", { key: String(key) }); };
+    api.storageSet = function (key, value) { return call("storageSet", { key: String(key), value: value }); };
+    api.storageRemove = function (key) { return call("storageRemove", { key: String(key) }); };
+  }
+  return api;
   })();
   // v1.13.27: observe (never modify) the site's log-save request so the content
   // script can persist the exact quarter the site accepted. Two channels: the
@@ -158,8 +182,15 @@
       try {
         var m = /\/log\/(\d+)(?:[/?#.]|$)/.exec(String(url || ''));
         if (!m) return;
-        document.documentElement.setAttribute('data-qs-log-save',
-          JSON.stringify({ gameId: m[1], rating: ratingOf(body), phase: phase, rid: rid, at: Date.now() }));
+        // One attribute holding a QUEUE: the isolated observer removes the
+        // attribute when it reads, so a single-record slot lost a save whenever
+        // two landed in the same observer batch.
+        var list = [];
+        try { list = JSON.parse(document.documentElement.getAttribute('data-qs-log-save') || '[]'); } catch (_) {}
+        if (!Array.isArray(list)) list = [];
+        list.push({ gameId: m[1], rating: ratingOf(body), phase: phase, rid: rid, at: Date.now() });
+        if (list.length > 20) list = list.slice(-20);
+        document.documentElement.setAttribute('data-qs-log-save', JSON.stringify(list));
       } catch (_) {}
     }
     var seq = 0;

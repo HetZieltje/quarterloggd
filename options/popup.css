@@ -68,6 +68,12 @@ body {
   background: var(--pp-accent-soft);
   color: var(--pp-accent-bright);
 }
+/* .pp-mode clips with overflow:hidden, so the outer focus outline is cut at
+   the control's edges: draw the ring inside the segment instead. */
+.pp-mode .pp-seg:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--pp-accent-bright);
+}
 
 .pp-msg {
   margin: 8px 0 0;

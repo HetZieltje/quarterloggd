@@ -87,8 +87,27 @@
         + (o.hasToken ? ' - your token stays valid until it expires.' : '.');
     }
     if (code === 'pow_unavailable' || code === 'pow_failed' || code === 'pow_timeout'
-        || code === 'invalid_pow_challenge' || code === 'invalid_pow') {
+        || code === 'invalid_pow_challenge' || code === 'invalid_pow'
+        || code === 'pow_begin_failed' || code === 'pow_complete_failed') {
       return 'The proof-of-work step failed - try again in a moment.';
+    }
+    if (code === 'challenge_failed') {
+      return 'The sync server could not create a challenge - try again in a moment.';
+    }
+    if (code === 'invalid_challenge_response' || code === 'invalid_verify_response') {
+      return 'The sync server sent an unexpected answer - reload the extension and try again.';
+    }
+    if (code === 'not_bound') {
+      return 'This browser is not connected to a sync account yet - connect first.';
+    }
+    if (code === 'revoke_failed') {
+      return 'The device could not be revoked - check the connection and try again.';
+    }
+    if (code === 'queue_full') {
+      return 'The sync queue is full - changes stay saved on this device and push once it drains.';
+    }
+    if (code === 'share_push_failed') {
+      return 'Your sharing preference could not reach the server - it will retry.';
     }
     if (code === 'connect_unavailable' || code === 'unknown_type') {
       return 'This extension build is out of sync - reload the extension and try again.';
@@ -162,28 +181,62 @@
     var retryMinMs = d.powRetryMinMs || (connectApi && connectApi.POW_RETRY_MIN_MS) || POW_RETRY_MIN_MS;
 
     // Generation counter: cancel() (or a newer run) invalidates the in-flight
-    // run so its late onStatus callbacks cannot repaint the wizard.
+    // run so its late onStatus callbacks cannot repaint the wizard and it
+    // issues no further messages.
     var seq = 0;
     var active = false;
+    // One run per token: a takeover (list -> bio on the same token) waits for
+    // the superseded run to settle, so the two never race on a one-time
+    // challenge.
+    var tails = Object.create(null);
 
     function alive(my) { return my === seq; }
     function emit(my, stage, info) {
       if (alive(my)) onStatus(stage, info || {});
     }
+    function cancelled() {
+      return { ok: false, error: 'cancelled' };
+    }
+
+    function serialized(token, start) {
+      var key = String(token);
+      var prev = tails[key] || Promise.resolve();
+      var next = prev.then(start, start);
+      var tail = next.then(function () {}, function () {});
+      tails[key] = tail;
+      tail.then(function () { if (tails[key] === tail) delete tails[key]; });
+      return next;
+    }
+
+    // Wrap a runner dependency so a superseded run sends nothing more; the
+    // runner still unwinds on the answer instead of hanging.
+    function guarded(my, fn) {
+      return function () {
+        if (!alive(my)) return Promise.resolve({ ok: false, error: 'cancelled' });
+        return fn.apply(null, arguments);
+      };
+    }
 
     // The relayed read (v2-connect.js Phase 2, carrier-parameterized): begin
     // -> solve -> complete, re-beginning on anubis_blocked (retry-after 5s),
-    // at most attemptMax times.
+    // at most attemptMax times. Every await is followed by an alive() check:
+    // a cancelled run stops before its next message.
     async function relayLoop(my, token, carrier) {
       for (var attempt = 1; attempt <= attemptMax; attempt++) {
+        if (!alive(my)) return cancelled();
         emit(my, 'pow', { attempt: attempt, max: attemptMax });
         var begun = unwrap(await send({ type: 'qs2_verifyPowBegin', token: token, carrier: carrier }));
+        if (!alive(my)) return cancelled();
         if (!begun.ok) {
           var bErr = begun.error || 'pow_begin_failed';
           if (bErr === 'anubis_not_required') {
             // No Anubis in front right now: the plain read is the right one -
-            // take its verdict, whatever it is.
-            var plain = unwrap(await send({ type: 'qs2_verify', token: token }));
+            // take its verdict, whatever it is - keeping the list carrier
+            // (the bio carrier is the message default, so it stays omitted).
+            var plainMsg = { type: 'qs2_verify', token: token };
+            if (carrier === 'list_title') plainMsg.carrier = 'list_title';
+            var plain = unwrap(await send(plainMsg));
+            if (!alive(my)) return cancelled();
             return plain.ok
               ? { ok: true, username: plain.username, via: carrier === 'list_title' ? 'read_a' : 'bio' }
               : { ok: false, error: plain.error || 'verify_failed' };
@@ -198,6 +251,7 @@
           randomData: challenge.randomData,
           difficulty: challenge.difficulty,
         }));
+        if (!alive(my)) return cancelled();
         if (!solved.ok) return { ok: false, error: solved.error || 'pow_failed' };
         var completed = unwrap(await send({
           type: 'qs2_verifyPowComplete',
@@ -211,6 +265,7 @@
             elapsedTimeMs: Math.max(1, now() - solveStartedAt),
           },
         }));
+        if (!alive(my)) return cancelled();
         if (completed.ok) {
           return {
             ok: true,
@@ -233,9 +288,8 @@
     }
 
     /* Primary flow: the list-title carrier (see background/v2-connect.js). */
-    async function runList(token) {
+    async function runListOnce(my, token) {
       if (!send) return { ok: false, error: 'connect_unavailable' };
-      var my = ++seq;
       active = true;
       try {
         if (!connectApi) {
@@ -243,26 +297,33 @@
           // One direct Read A attempt - no polling, no relay.
           emit(my, 'checking', {});
           var res = unwrap(await send({ type: 'qs2_verify', token: token, carrier: 'list_title' }));
+          if (!alive(my)) return cancelled();
           return res.ok
             ? { ok: true, username: res.username, via: 'read_a' }
             : { ok: false, error: res.error || 'verify_failed' };
         }
         var runner = connectApi.createConnect({
-          pollList: function (t) { return send({ type: 'qs2_pollList', token: t }); },
-          verify: function (t, carrier) { return send({ type: 'qs2_verify', token: t, carrier: carrier }); },
-          powBegin: function (t, carrier) { return send({ type: 'qs2_verifyPowBegin', token: t, carrier: carrier }); },
-          powSolve: function (randomData, difficulty) {
+          pollList: guarded(my, function (t) { return send({ type: 'qs2_pollList', token: t }); }),
+          verify: guarded(my, function (t, carrier) { return send({ type: 'qs2_verify', token: t, carrier: carrier }); }),
+          powBegin: guarded(my, function (t, carrier) { return send({ type: 'qs2_verifyPowBegin', token: t, carrier: carrier }); }),
+          powSolve: guarded(my, function (randomData, difficulty) {
             // The machine emits 'solving' through the onProgress callback,
             // which cannot travel through a single message response - the
             // solve actually happens in the service worker - so announce it
             // here, right before the solve request goes out.
             emit(my, 'solving', {});
             return send({ type: 'qs2_verifyPowSolve', randomData: randomData, difficulty: difficulty });
-          },
-          powComplete: function (t, carrier, pow) {
+          }),
+          powComplete: guarded(my, function (t, carrier, pow) {
             return send({ type: 'qs2_verifyPowComplete', token: t, carrier: carrier, pow: pow });
+          }),
+          // A cancelled run must not keep the shared runner sleeping out its
+          // poll/retry window: resolve its waits immediately so it unwinds
+          // (its sends are guarded above) and a takeover can start.
+          setTimeout: function (fn, ms) {
+            if (!alive(my)) { fn(); return 0; }
+            return timers.setTimeout(fn, ms);
           },
-          setTimeout: timers.setTimeout,
           clearTimeout: timers.clearTimeout,
         });
         var out = await runner.runListConnect({
@@ -270,6 +331,7 @@
           carrier: 'list_title',
           onStatus: function (stage, info) { emit(my, stage, info); },
         });
+        if (!alive(my)) return cancelled();
         return out && out.ok ? out : { ok: false, error: (out && out.error) || 'verify_failed' };
       } catch (err) {
         return { ok: false, error: String(err && err.message || err) };
@@ -279,13 +341,13 @@
     }
 
     /* Fallback flow: the bio carrier (plain verify, relayed when blocked). */
-    async function runBio(token) {
+    async function runBioOnce(my, token) {
       if (!send) return { ok: false, error: 'connect_unavailable' };
-      var my = ++seq;
       active = true;
       try {
         emit(my, 'checking', {});
         var res = unwrap(await send({ type: 'qs2_verify', token: token }));
+        if (!alive(my)) return cancelled();
         if (res.ok) return { ok: true, username: res.username, via: 'bio' };
         var code = res.error || 'verify_failed';
         if (isTerminalError(code)) return { ok: false, error: code };
@@ -296,6 +358,25 @@
       } finally {
         if (alive(my)) active = false;
       }
+    }
+
+    // A run captures its generation when requested, not when it finally
+    // starts: a run cancelled while queued behind another must not come back
+    // to life. The queue is per token so a takeover never overlaps.
+    function startRun(token, runner) {
+      var my = ++seq;
+      return serialized(token, function () {
+        if (!alive(my)) return cancelled();
+        return runner(my, token);
+      });
+    }
+
+    function runList(token) {
+      return startRun(token, runListOnce);
+    }
+
+    function runBio(token) {
+      return startRun(token, runBioOnce);
     }
 
     function cancel() {
