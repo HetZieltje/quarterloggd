@@ -412,9 +412,11 @@
 - (2.5.14) The options-page export pre-check now soft-warns where the worker would still
   accept the file. Stars-0 tombstones (aggregated into one line) and missing envelope
   metadata - exportedAt, exportedBy, extensionVersion, which the importer never reads -
-  come back as result.warnings and the import proceeds; hard failures remain only for what
-  the worker's importer also rejects (non-JSON, wrong format or version, malformed
-  records, duplicate gameIds, over the 50000 cap). The export the extension writes stays
+  come back as result.warnings and the import proceeds; hard failures remain for the
+  structural rejects the worker also makes (non-JSON, wrong format or version, a non-array
+  ratings list) plus three backup-hygiene checks the worker does not enforce - malformed
+  records, duplicate gameIds and the 50000 cap, which the importer skips, applies
+  last-write-wins and accepts uncapped respectively. The export the extension writes stays
   strict - createExport still throws on any warning - and the options page appends the
   warnings to the import result.
 

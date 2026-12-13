@@ -23,8 +23,10 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
 
 - The service worker generates an ECDSA P-256 keypair. The private key is a
   non-extractable CryptoKey in the service worker's IndexedDB on the extension origin. On
-  platforms without that storage the documented fallback is an extractable JWK in
-  `chrome.storage.local`, flagged in the options UI.
+  platforms without persistent CryptoKey storage the documented fallback is an extractable
+  JWK kept in a dedicated IndexedDB `fallback-keys` store on the same origin; only when
+  IndexedDB is absent entirely does it fall back to `chrome.storage.local`. Either fallback
+  is flagged in the options UI.
 - `POST /v1/challenge {username, pubkeyJwk}` returns a token `BQDQS-XXXXXXXX`: Crockford
   base32, 40 bits, 15-minute TTL, single use, bound to `(username_key, pubkeyJwk)`.
 - You paste the token on your public profile (the popup can do it automatically through
