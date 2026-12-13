@@ -1,6 +1,7 @@
 // POST /v1/verify.
 //
-//   { token, deviceId, signature, carrier? } -> { userId, username }
+//   { token, deviceId, signature, carrier?, claimNewAccount? }
+//     -> { userId, publicId, username }
 //
 // signature = base64(ECDSA-P256-SHA256(verifyCanonical)) where
 //   verifyCanonical = "QS-VERIFY" \n token \n deviceId \n serverOrigin
@@ -37,7 +38,7 @@ import { json, jsonError, clientIp, MAX_UNAUTH_BODY_BYTES } from '../http.js';
 import { readJsonBody } from '../auth.js';
 import { isValidToken } from '../token.js';
 import { isValidDeviceId } from '../validation.js';
-import { buildVerifyCanonical, verifySignature } from '../canonical.js';
+import { buildVerifyCanonical, bytesToHex, verifySignature } from '../canonical.js';
 import { fetchProfileForToken, fetchTurboListMatches } from '../fetcher.js';
 import {
   checkAndIncrement,
@@ -113,7 +114,7 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
     .bind(deviceId)
     .first();
   const existingUser = await db
-    .prepare('SELECT id, username, username_key FROM users WHERE username_key = ?')
+    .prepare('SELECT id, username, username_key, public_id FROM users WHERE username_key = ?')
     .bind(usernameKey)
     .first();
   let deviceUser = null;
@@ -129,7 +130,7 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
       return { ok: false, response: { code: 'device_key_mismatch', status: 403 } };
     }
     deviceUser = await db
-      .prepare('SELECT id, username, username_key FROM users WHERE id = ?')
+      .prepare('SELECT id, username, username_key, public_id FROM users WHERE id = ?')
       .bind(existingDevice.user_id)
       .first();
     if (existingUser) {
@@ -149,6 +150,52 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
   return { ok: true, existingUser, existingDevice, deviceUser };
 }
 
+/** Fresh opaque public_id: 128-bit random, 32 lowercase hex (matches 0005 backfill). */
+function newPublicId() {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+}
+
+/**
+ * Pubkey continuity for attaching a NEW device to an existing user: does
+ * the challenge key match a device already registered for userId?
+ * Returns { hasDevices, hasActiveDevices, matched, matchedActive }.
+ * Runs only after the token is proven, never in precheckBinding, so it
+ * cannot become a registration oracle.
+ */
+export async function checkUserPubkeyContinuity(db, userId, challengePubkeyJwk) {
+  const rows = await db
+    .prepare('SELECT pubkey_jwk, revoked_at FROM devices WHERE user_id = ?')
+    .bind(userId)
+    .all();
+  const devices = rows && Array.isArray(rows.results) ? rows.results : [];
+  let hasActiveDevices = false;
+  let matched = false;
+  let matchedActive = false;
+  for (const d of devices) {
+    const isActive = d.revoked_at == null;
+    if (isActive) hasActiveDevices = true;
+    if (deviceKeyMatches(d.pubkey_jwk, challengePubkeyJwk)) {
+      matched = true;
+      if (isActive) matchedActive = true;
+    }
+  }
+  return {
+    hasDevices: devices.length > 0,
+    hasActiveDevices,
+    matched,
+    matchedActive,
+  };
+}
+
+/** Policy P3/R1: an active-device match, or a match against a solely
+ *  revoked device set (disconnect-then-reconnect in the same browser). */
+function pubkeyContinuityOk(continuity) {
+  return Boolean(
+    continuity &&
+      (continuity.matchedActive || (!continuity.hasActiveDevices && continuity.matched)),
+  );
+}
+
 /**
  * Verdict tail (shared with verify-pow): takes a POSITIVE verdict
  * (canonicalUsername from the fetched page) and performs the username_changed
@@ -156,8 +203,18 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
  * device upsert - exactly the semantics of the original inline verify tail.
  */
 export async function finalizeBinding(opts) {
-  const { request, env, now, db, token, usernameKey, challenge, deviceId, existingUser, existingDevice, deviceUser } = opts;
+  const { request, env, now, db, token, usernameKey, challenge, deviceId, existingDevice, deviceUser } = opts;
+  let { existingUser } = opts;
   let { canonicalUsername } = opts;
+  const claimNewAccount = opts.claimNewAccount === true;
+  let pubkeyJwk = opts.pubkeyJwk || null;
+  if (!pubkeyJwk && challenge && challenge.pubkey_jwk) {
+    try {
+      pubkeyJwk = JSON.parse(challenge.pubkey_jwk);
+    } catch {
+      pubkeyJwk = null;
+    }
+  }
 
   // Token found. Canonical display case comes from the fetched page.
   canonicalUsername =
@@ -193,6 +250,26 @@ export async function finalizeBinding(opts) {
     });
   }
 
+  // Pubkey continuity (P3): attaching a brand-new deviceId to an active
+  // user requires the challenge key to match a device already registered
+  // for that user (R1 lets a solely-revoked set reconnect). A mismatch
+  // never attaches: 409 pubkey_mismatch by default, or, only with the
+  // explicit claimNewAccount flag, unverify the old row (its devices and
+  // corpus stay) and continue as a genuinely new user below.
+  if (existingUser && !existingDevice) {
+    const continuity = await checkUserPubkeyContinuity(db, existingUser.id, pubkeyJwk);
+    if (!pubkeyContinuityOk(continuity)) {
+      if (!claimNewAccount) {
+        return jsonError('pubkey_mismatch', request, env, 409);
+      }
+      await db
+        .prepare('UPDATE users SET username_key = NULL WHERE id = ? AND username_key = ?')
+        .bind(existingUser.id, usernameKey)
+        .run();
+      existingUser = null;
+    }
+  }
+
   // Rename recovery (section 5.1): the challenge name has no current holder
   // and the presenting device belongs to an unverified user (username_key
   // NULL after rename detection). Re-attach that user to the new name. The
@@ -222,56 +299,101 @@ export async function finalizeBinding(opts) {
   // Upsert user (canonical case from the profile). A recovered user was
   // already re-attached above.
   let userId;
+  let publicId = null;
+  let deviceInserted = false;
   if (existingUser) {
     userId = existingUser.id;
+    publicId = existingUser.public_id || null;
     await db
       .prepare('UPDATE users SET username = ? WHERE id = ?')
       .bind(canonicalUsername, userId)
       .run();
   } else if (recoveredUserId != null) {
     userId = recoveredUserId;
+    publicId = (deviceUser && deviceUser.public_id) || null;
   } else {
+    publicId = newPublicId();
     try {
-      const inserted = await db
-        .prepare(
-          'INSERT INTO users (username, username_key, share_enabled, created_at) VALUES (?, ?, 1, ?)',
-        )
-        .bind(canonicalUsername, usernameKey, now)
-        .run();
-      userId = inserted.meta.last_row_id;
+      if (!existingDevice) {
+        // Batch user + device so a 0-device user row cannot be stranded
+        // by a crash between the two inserts. The device row selects the
+        // just-inserted user by public_id inside the same batch.
+        const results = await db.batch([
+          db
+            .prepare(
+              'INSERT INTO users (username, username_key, public_id, share_enabled, created_at) VALUES (?, ?, ?, 1, ?)',
+            )
+            .bind(canonicalUsername, usernameKey, publicId, now),
+          db
+            .prepare(
+              'INSERT INTO devices (user_id, device_id, pubkey_jwk, name, created_at, last_seen_at, revoked_at) SELECT id, ?, ?, NULL, ?, ?, NULL FROM users WHERE public_id = ?',
+            )
+            .bind(deviceId, challenge.pubkey_jwk, now, now, publicId),
+        ]);
+        const first = results && results[0];
+        userId = first && first.meta ? first.meta.last_row_id : null;
+        if (userId == null) {
+          const row = await db
+            .prepare('SELECT id FROM users WHERE public_id = ?')
+            .bind(publicId)
+            .first();
+          if (row) userId = row.id;
+        }
+        if (userId == null) return jsonError('verify_failed', request, env, 500);
+        deviceInserted = true;
+      } else {
+        const inserted = await db
+          .prepare(
+            'INSERT INTO users (username, username_key, public_id, share_enabled, created_at) VALUES (?, ?, ?, 1, ?)',
+          )
+          .bind(canonicalUsername, usernameKey, publicId, now)
+          .run();
+        userId = inserted.meta.last_row_id;
+      }
     } catch (err) {
       // Two concurrent verifies for the same free username: the loser hits
       // the UNIQUE constraint after its token was consumed. Re-read instead
-      // of 500ing - the winner's user row is the correct target.
+      // of 500ing - the winner's user row is the correct target, but only
+      // when pubkey continuity holds: never attach a loser's device to the
+      // winner without a matching pubkey.
       if (!/UNIQUE/i.test(String(err && err.message))) throw err;
       const winner = await db
-        .prepare('SELECT id FROM users WHERE username_key = ?')
+        .prepare('SELECT id, public_id FROM users WHERE username_key = ?')
         .bind(usernameKey)
         .first();
       if (!winner) return jsonError('verify_failed', request, env, 500);
+      const continuity = await checkUserPubkeyContinuity(db, winner.id, pubkeyJwk);
+      if (!pubkeyContinuityOk(continuity)) {
+        return jsonError('pubkey_mismatch', request, env, 409);
+      }
       userId = winner.id;
+      publicId = winner.public_id || null;
+      deviceInserted = false;
     }
   }
 
-  // Upsert device. Re-binding the same device for the same user refreshes
-  // the key and clears a previous revocation (intentional re-verification).
-  if (existingDevice) {
-    await db
-      .prepare(
-        'UPDATE devices SET pubkey_jwk = ?, last_seen_at = ?, revoked_at = NULL WHERE device_id = ?',
-      )
-      .bind(challenge.pubkey_jwk, now, deviceId)
-      .run();
-  } else {
-    await db
-      .prepare(
-        'INSERT INTO devices (user_id, device_id, pubkey_jwk, name, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, NULL, ?, ?, NULL)',
-      )
-      .bind(userId, deviceId, challenge.pubkey_jwk, now, now)
-      .run();
+  // Upsert device (skipped when the batch above already inserted it).
+  // Re-binding the same device for the same user refreshes the key and
+  // clears a previous revocation (intentional re-verification).
+  if (!deviceInserted) {
+    if (existingDevice) {
+      await db
+        .prepare(
+          'UPDATE devices SET pubkey_jwk = ?, last_seen_at = ?, revoked_at = NULL WHERE device_id = ?',
+        )
+        .bind(challenge.pubkey_jwk, now, deviceId)
+        .run();
+    } else {
+      await db
+        .prepare(
+          'INSERT INTO devices (user_id, device_id, pubkey_jwk, name, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, NULL, ?, ?, NULL)',
+        )
+        .bind(userId, deviceId, challenge.pubkey_jwk, now, now)
+        .run();
+    }
   }
 
-  return json({ userId, username: canonicalUsername }, request, env, 200);
+  return json({ userId, publicId, username: canonicalUsername }, request, env, 200);
 }
 
 /** Shared plumbing for both verify carriers: signature + device checks.
@@ -392,6 +514,9 @@ export async function handleVerify(request, env, now) {
   if (!VERIFY_CARRIERS.includes(carrier)) {
     return jsonError('invalid_carrier', request, env, 400);
   }
+  // Unsigned body field outside the verify canonical; default false. Only
+  // an explicit true may fork a pubkey-mismatch claim (policy P3).
+  const claimNewAccount = body.claimNewAccount === true;
 
   const gated = await gateVerify(request, env, now, body);
   if (gated.error) return gated.error;
@@ -426,6 +551,8 @@ export async function handleVerify(request, env, now) {
       existingUser,
       existingDevice,
       deviceUser,
+      pubkeyJwk,
+      claimNewAccount,
     });
   }
 
@@ -474,6 +601,8 @@ export async function handleVerify(request, env, now) {
     existingUser,
     existingDevice,
     deviceUser,
+    pubkeyJwk,
+    claimNewAccount,
   });
 }
 
@@ -487,7 +616,7 @@ export async function handleVerify(request, env, now) {
  * relayed Read B.
  */
 async function verifyListTitleCarrier(opts) {
-  const { request, env, now, db, token, deviceId, challenge, usernameKey, existingUser, existingDevice, deviceUser } = opts;
+  const { request, env, now, db, token, deviceId, challenge, usernameKey, existingUser, existingDevice, deviceUser, pubkeyJwk, claimNewAccount } = opts;
 
   const read = await fetchTurboListMatches({ env, token });
 
@@ -538,5 +667,7 @@ async function verifyListTitleCarrier(opts) {
     existingUser,
     existingDevice,
     deviceUser,
+    pubkeyJwk,
+    claimNewAccount,
   });
 }

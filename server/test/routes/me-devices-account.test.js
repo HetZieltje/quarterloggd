@@ -46,10 +46,11 @@ describe('GET/PATCH /v1/me', () => {
 
   it('GET lists every device of the user including revoked ones', async () => {
     const bound = await makeUser();
-    // Second device for the SAME user.
+    // Second device for the SAME user (same keypair: pubkey continuity).
     const second = await bindDevice({
       username: (await testEnv.DB.prepare('SELECT username FROM users WHERE id = ?').bind(bound.userId).first()).username,
       deviceId: nextDeviceId('me2'),
+      keyPair: bound.keyPair,
     });
     expect(second.verifyResponse.status).toBe(200);
 
@@ -124,6 +125,7 @@ describe('DELETE /v1/devices/{deviceId}', () => {
     const second = await bindDevice({
       username: (await testEnv.DB.prepare('SELECT username FROM users WHERE id = ?').bind(bound.userId).first()).username,
       deviceId: nextDeviceId('dv2'),
+      keyPair: bound.keyPair, // same keypair: pubkey continuity
     });
 
     const res = await signedFetch({

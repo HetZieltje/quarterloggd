@@ -7,7 +7,7 @@ import { parseJsonBody } from '../auth.js';
 
 export async function handleGetMe(request, env, now, auth) {
   const user = await env.DB
-    .prepare('SELECT id, username, share_enabled FROM users WHERE id = ?')
+    .prepare('SELECT id, public_id, username, share_enabled FROM users WHERE id = ?')
     .bind(auth.device.user_id)
     .first();
   if (!user) {
@@ -26,6 +26,7 @@ export async function handleGetMe(request, env, now, auth) {
   return json(
     {
       userId: user.id,
+      publicId: user.public_id || null,
       username: user.username,
       shareEnabled: user.share_enabled === 1,
       devices: devices.results.map((d) => ({

@@ -203,7 +203,9 @@ describe('clamped LWW', () => {
   it('ties break by lexicographically greater deviceId', async () => {
     const username = nextUsername('tiebreak');
     const alpha = await bindDevice({ username, deviceId: 'dev-alpha-1' });
-    const zulu = await bindDevice({ username, deviceId: 'dev-zulu-1' });
+    // Same keypair (pubkey continuity); distinct deviceIds still exercise
+    // the lexicographic tie-break below.
+    const zulu = await bindDevice({ username, deviceId: 'dev-zulu-1', keyPair: alpha.keyPair });
     expect(alpha.userId).toBe(zulu.userId); // same user
 
     const now = Date.now();

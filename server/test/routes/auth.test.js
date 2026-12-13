@@ -252,7 +252,9 @@ describe('auth middleware', () => {
   it('nonces are scoped per device (same nonce on another device is fine)', async () => {
     const username = nextUsername('noncescope');
     const a = await bindDevice({ username });
-    const b = await bindDevice({ username }); // same user, second device
+    // Same keypair (pubkey continuity, Q-F3-2): a distinct keypair would
+    // now be a squat-shaped 409, not a second device.
+    const b = await bindDevice({ username, keyPair: a.keyPair }); // same user, second device
     const nonce = randomNonce();
 
     const ra = await signedFetch({

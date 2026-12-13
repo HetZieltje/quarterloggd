@@ -163,8 +163,8 @@ export async function signedFetch({
 
 /**
  * Full binding flow: challenge -> put the token on the fake profile ->
- * verify. Returns { deviceId, keyPair, publicJwk, token, userId, username,
- * challengeResponse, verifyResponse }.
+ * verify. Returns { deviceId, keyPair, publicJwk, token, userId, publicId,
+ * username, challengeResponse, verifyResponse }.
  *
  * Options:
  *   username   pinned challenge username (required)
@@ -178,6 +178,7 @@ export async function signedFetch({
  *              challenge row directly (caller must have registered the
  *              token on a fake profile beforehand, or wants it absent)
  *   keyPair    reuse a keypair (e.g. to test wrong-key verification)
+ *   claimNewAccount  send the explicit P3 claim flag on verify
  *   expiresAt  override for seeded challenges (expiry tests)
  *   usedAt     override for seeded challenges (used-token tests)
  */
@@ -190,6 +191,7 @@ export async function bindDevice(opts) {
     tokenOn,
     token,
     keyPair,
+    claimNewAccount,
     expiresAt,
     usedAt,
   } = opts;
@@ -240,6 +242,7 @@ export async function bindDevice(opts) {
     token: challengeToken,
     deviceId,
     signature,
+    ...(claimNewAccount ? { claimNewAccount: true } : {}),
   });
   // Clone before reading so callers can still inspect the original response.
   const verifyData = await verifyRes.clone().json();
@@ -252,6 +255,7 @@ export async function bindDevice(opts) {
     verifyResponse: verifyRes,
     verifyData,
     userId: verifyData.userId,
+    publicId: verifyData.publicId,
     username: verifyData.username,
   };
 }

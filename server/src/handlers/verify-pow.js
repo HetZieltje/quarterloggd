@@ -13,8 +13,9 @@
 //            challenge #1 and stores it on the challenge row. NO cookies in
 //            the response.
 //
-//   complete { token, deviceId, signature, carrier?, pow: { id, nonce,
-//              response, elapsedTimeMs } } -> { userId, username }
+//   complete { token, deviceId, signature, carrier?, claimNewAccount?,
+//              pow: { id, nonce, response, elapsedTimeMs } }
+//            -> { userId, publicId, username }
 //            Garbage is rejected locally BEFORE any Backloggd fetch (the
 //            stored random data must hash with the given nonce to a hex
 //            string with the stored difficulty of leading zeros), the
@@ -361,5 +362,7 @@ export async function handleVerifyPowComplete(request, env, now) {
     existingUser: pre.existingUser,
     existingDevice: pre.existingDevice,
     deviceUser: pre.deviceUser,
+    pubkeyJwk,
+    claimNewAccount: body && body.claimNewAccount === true,
   });
 }

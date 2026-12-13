@@ -463,8 +463,9 @@ describe('POST /v1/verify', () => {
     const first = await bindDevice({ username, deviceId });
     expect(first.verifyResponse.status).toBe(200);
 
-    // Revoke via a second device of the same user.
-    const second = await bindDevice({ username, deviceId: nextDeviceId('rebind2') });
+    // Revoke via a second device of the same user (same keypair: pubkey
+    // continuity - a fresh keypair would now 409 pubkey_mismatch).
+    const second = await bindDevice({ username, deviceId: nextDeviceId('rebind2'), keyPair: first.keyPair });
     const revokeRes = await signedFetch({
       method: 'DELETE',
       pathAndQuery: `/v1/devices/${deviceId}`,
@@ -510,7 +511,7 @@ describe('POST /v1/verify', () => {
     const deviceId2 = nextDeviceId('rebind2');
     const first2 = await bindDevice({ username: username2, deviceId: deviceId2 });
     expect(first2.verifyResponse.status).toBe(200);
-    const second2 = await bindDevice({ username: username2, deviceId: nextDeviceId('rebind2') });
+    const second2 = await bindDevice({ username: username2, deviceId: nextDeviceId('rebind2'), keyPair: first2.keyPair });
     const revoke2 = await signedFetch({
       method: 'DELETE',
       pathAndQuery: `/v1/devices/${deviceId2}`,
@@ -736,6 +737,85 @@ describe('POST /v1/verify', () => {
       .bind(original.userId)
       .first();
     expect(originalRow.username_key).toBeNull();
+  });
+
+  it('undetected rename: a fresh keypair cannot squat an active user (409 pubkey_mismatch), claimNewAccount forks a new user', async () => {
+    const name = nextUsername('squatwin');
+    const victim = await bindDevice({ username: name, canonical: name });
+    expect(victim.verifyResponse.status).toBe(200);
+    expect(victim.publicId).toMatch(/^[0-9a-f]{32}$/);
+
+    const pushed = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: { ratings: [{ gameId: '7901', stars: 4, updatedAt: Date.now() }] },
+      deviceId: victim.deviceId,
+      keyPair: victim.keyPair,
+    });
+    expect(pushed.status).toBe(200);
+
+    // No rename detection has run: the server still believes this row holds
+    // the name (the squat window). A new holder of the name presenting a
+    // fresh keypair and device must not attach to the victim.
+    const squatter = await bindDevice({ username: name, canonical: name });
+    expect(squatter.verifyResponse.status).toBe(409);
+    expect((await squatter.verifyResponse.json()).error).toBe('pubkey_mismatch');
+
+    // Victim untouched: still verified, no squatter device attached, and
+    // /v1/me plus the anonymous read tier carry the same publicId.
+    const victimRow = await testEnv.DB
+      .prepare('SELECT username_key, public_id FROM users WHERE id = ?')
+      .bind(victim.userId)
+      .first();
+    expect(victimRow.username_key).toBe(name.toLowerCase());
+    expect(victimRow.public_id).toBe(victim.publicId);
+    const squatterDevice = await testEnv.DB
+      .prepare('SELECT 1 FROM devices WHERE device_id = ?')
+      .bind(squatter.deviceId)
+      .first();
+    expect(squatterDevice).toBeFalsy();
+
+    const me = await signedFetch({
+      method: 'GET',
+      pathAndQuery: '/v1/me',
+      deviceId: victim.deviceId,
+      keyPair: victim.keyPair,
+    });
+    expect(me.status).toBe(200);
+    expect((await me.json()).publicId).toBe(victim.publicId);
+
+    const anon = await fetchWorker('GET', `/v1/users/${name.toLowerCase()}/ratings`, {
+      headers: { 'cf-connecting-ip': '8.8.4.5' },
+    });
+    expect(anon.status).toBe(200);
+    const anonData = await anon.json();
+    expect(anonData.userId).toBe(victim.userId);
+    expect(anonData.publicId).toBe(victim.publicId);
+    expect(anonData.ratings.map((r) => r.gameId)).toEqual(['7901']);
+
+    // Explicit claim (P3): the old row is unverified and the claimant gets
+    // a genuinely new, empty identity - never the victim's corpus.
+    const claimant = await bindDevice({ username: name, canonical: name, claimNewAccount: true });
+    expect(claimant.verifyResponse.status).toBe(200);
+    expect(claimant.userId).not.toBe(victim.userId);
+    expect(claimant.publicId).toMatch(/^[0-9a-f]{32}$/);
+    expect(claimant.publicId).not.toBe(victim.publicId);
+
+    const oldRow = await testEnv.DB
+      .prepare('SELECT username_key FROM users WHERE id = ?')
+      .bind(victim.userId)
+      .first();
+    expect(oldRow.username_key).toBeNull();
+    const oldRating = await testEnv.DB
+      .prepare('SELECT stars FROM ratings WHERE user_id = ? AND game_id = ?')
+      .bind(victim.userId, '7901')
+      .first();
+    expect(oldRating.stars).toBe(4);
+    const newRatings = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM ratings WHERE user_id = ?')
+      .bind(claimant.userId)
+      .first();
+    expect(newRatings.n).toBe(0);
   });
 
   it('rate-limits /v1/verify per IP in addition to the signature gate', async () => {

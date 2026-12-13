@@ -9,7 +9,7 @@ Per user, in D1:
 
 | Data | Table | Content |
 |---|---|---|
-| Account | `users` | Numeric id, username (display case taken from the public profile), `username_key` (lower case; NULL while unverified after a rename), share flag, creation time. |
+| Account | `users` | Numeric id, opaque random `public_id` (32 hex chars, generated server-side; distinguishes an account even if its numeric rowid is later reused), username (display case taken from the public profile), `username_key` (lower case; NULL while unverified after a rename), share flag, creation time. |
 | Devices | `devices` | `device_id` (random, not secret), public key (EC P-256 JWK), optional name, created/last-seen/revoked times. |
 | Ratings | `ratings` | `user_id`, `game_id`, `stars`, `updated_at` (client time, clamped to server receive time), `received_at`, `device_id`. |
 | Challenges | `verify_challenges` | Token, `username_key`, public key, creating IP, created/expires/used times. Expired and used rows are purged by the daily cron (used rows after 24 h). |
