@@ -1,6 +1,8 @@
 // Runs the V2 unit suite:  node test/v2-unit/run.js
 'use strict';
 
+const path = require('path');
+const { spawnSync } = require('child_process');
 const harness = require('./harness.js');
 
 require('./identity.test.js');
@@ -12,8 +14,11 @@ require('./connect-flow.test.js');
 require('./pow.test.js');
 require('./connect.test.js');
 require('./router-pow.test.js');
-// Popup connect-flow controller (owned by the popup agent; registered here so
-// one `node test/v2-unit/run.js` covers the whole suite).
-require('./connect-flow.test.js');
 
-harness.run();
+harness.run().then(function () {
+  // export-core.test.js is written for node:test, so it runs as its own
+  // process; one documented command still covers the whole suite.
+  const child = spawnSync(process.execPath, ['--test', path.join(__dirname, 'export-core.test.js')],
+    { stdio: 'inherit' });
+  if (child.status !== 0) process.exitCode = 1;
+});

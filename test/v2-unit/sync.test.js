@@ -162,6 +162,39 @@ test('pull clamps future updatedAt to receive time (clamped LWW)', async functio
   assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, rig.clock.now);
 });
 
+test('pull applies a pulled tombstone (stars 0) over an older local rating', async function () {
+  const rig = createRig({
+    fetch: async function () {
+      return { status: 200, body: { ratings: [{ gameId: '111', stars: 0, updatedAt: rig.clock.now, deviceId: 'srv' }] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.apply('acct', '111', 4, { updatedAt: rig.clock.now - 1000, deviceId: 'd1', syncedAt: rig.clock.now - 1000 });
+  const res = await rig.engine.pull();
+  assert.equal(res.ok, true);
+  // A tombstone removes the stars key (absent = no rating) and must not re-queue.
+  assert.equal(await rig.store.getStars('acct', '111'), undefined);
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, rig.clock.now);
+});
+
+test('pull re-queues a newer local rating that is missing from the queue', async function () {
+  const rig = createRig({
+    fetch: async function () {
+      return { status: 200, body: { ratings: [{ gameId: '111', stars: 3, updatedAt: rig.clock.now - 5000, deviceId: 'srv' }] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  // Local row is newer than the server copy but was never queued (lost queue /
+  // already drained): the pull must re-queue it instead of dropping it.
+  await rig.store.apply('acct', '111', 4.5, { updatedAt: rig.clock.now - 1000, deviceId: 'd1', syncedAt: null });
+  await rig.engine.pull();
+  assert.deepEqual((await rig.store.getQueue('acct'))['111'],
+    { stars: 4.5, updatedAt: rig.clock.now - 1000, deviceId: 'd1' });
+});
+
 test('pull uses since=serverAt, and a full pull after the retention gap', async function () {
   const urls = [];
   const rig = createRig({
