@@ -12,6 +12,7 @@ import { env } from 'cloudflare:workers';
 import schemaSql from '../../migrations/0001-schema.sql?raw';
 import rateLimitsSql from '../../migrations/0002-rate-limits.sql?raw';
 import anubisPowSql from '../../migrations/0003-anubis-pow.sql?raw';
+import ratingsFloorSql from '../../migrations/0004-ratings-floor-half.sql?raw';
 
 function splitStatements(sql) {
   return sql
@@ -22,7 +23,7 @@ function splitStatements(sql) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql]) {
+  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql, ratingsFloorSql]) {
     for (const stmt of splitStatements(sql)) {
       await env.DB.prepare(stmt).run();
     }

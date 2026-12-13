@@ -28,14 +28,6 @@ for (const cs of manifest.content_scripts || []) {
   // isolated-world content scripts. file:// is not used by any test, so it is
   // not added - the bridge never lands on file pages.
   cs.matches = [...new Set([...(cs.matches || []), 'http://127.0.0.1/*', 'http://localhost/*'])];
-  // The shipping manifest gates content/v2-autobind.js out of static injection
-  // (the SW injects it programmatically for legacy-marker self-heal). The test
-  // mirror re-adds it to the isolated-world entry so the abandoned-flow /
-  // self-heal CDP section exercises the content script across page reloads
-  // exactly as it did before the gate; the file is copied above and validated below.
-  if (cs.world !== 'MAIN' && Array.isArray(cs.js) && !cs.js.includes('content/v2-autobind.js')) {
-    cs.js.push('content/v2-autobind.js');
-  }
 }
 // The dev API origin ships only in the mirror - never in the real extension.
 manifest.host_permissions = [...new Set([...(manifest.host_permissions || []), 'http://localhost:8787/*'])];

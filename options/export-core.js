@@ -16,7 +16,7 @@
  *
  * Rules enforced here:
  *  - gameId is a string of 1-12 digits (the server's `^[0-9]{1,12}$` shape);
- *  - stars is a quarter step in [0.25, 5]; tombstones (stars 0) are never
+ *  - stars is a quarter step in [0.5, 5]; tombstones (stars 0) are never
  *    exported and are rejected on import;
  *  - updatedAt is a positive safe integer;
  *  - at most 50000 ratings, no duplicate gameIds in one file;
@@ -57,7 +57,7 @@
   function isQuarterStep(stars) {
     return typeof stars === 'number' &&
       Number.isFinite(stars) &&
-      stars >= 0.25 && stars <= 5 &&
+      stars >= 0.5 && stars <= 5 &&
       Number.isInteger(stars * 4);
   }
 
@@ -86,7 +86,7 @@
     var stars = raw.stars;
     var tombstone = allowTombstone && stars === 0;
     if (!tombstone && !isQuarterStep(stars)) {
-      return fail(where + ': stars must be a quarter step between 0.25 and 5');
+      return fail(where + ': stars must be a quarter step between 0.5 and 5');
     }
     if (!isPositiveInteger(raw.updatedAt)) {
       return fail(where + ': updatedAt must be a positive integer');

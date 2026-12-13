@@ -92,12 +92,12 @@
     }
   }
 
-  // Valid rating: 0 (tombstone) or a quarter step in [0.25, 5].
+  // Valid rating: 0 (tombstone) or a quarter step in [0.5, 5].
   function validStars(value) {
     const n = Number(value);
     if (!Number.isFinite(n)) return null;
     if (n === 0) return 0;
-    if (n < 0.25 || n > 5) return null;
+    if (n < 0.5 || n > 5) return null;
     const q = n * 4;
     if (Math.abs(q - Math.round(q)) > 1e-9) return null;
     return n;

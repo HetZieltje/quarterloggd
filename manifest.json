@@ -1,13 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Quarterloggd",
-  "version": "2.5.12",
+  "version": "2.5.13",
   "minimum_chrome_version": "111",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": [
     "storage",
-    "alarms",
-    "scripting"
+    "alarms"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -58,5 +57,5 @@
     "https://backloggd.com/*",
     "https://www.backloggd.com/*"
   ],
-  "//_host_permissions": "https://qs-sync.qs-sync.workers.dev is the production sync server; backloggd.com + www.backloggd.com allow chrome.scripting to refresh the autobind content script in tabs opened before an extension reload. The local dev API origin (http://localhost:8787) is added to the test mirror only, by test/bgd-make-test-ext.js."
+  "//_host_permissions": "https://qs-sync.qs-sync.workers.dev is the production sync server; backloggd.com + www.backloggd.com let the service worker run the Anubis-free Read A pre-poll (the list search) cross-origin. The local dev API origin (http://localhost:8787) is added to the test mirror only, by test/bgd-make-test-ext.js."
 }

@@ -68,6 +68,16 @@
 
 ### Fixed
 
+- (2.5.13) A server URL carrying a path no longer breaks every signed request.
+  The client's canonical origin line is now the bare URL origin (scheme, host
+  and port) instead of the raw string with trailing slashes stripped, matching
+  the origin the verifying server rebuilds from its own request URL
+  (url.origin never carries a path). Previously a configured server URL like
+  https://host/api signed a seventh canonical line the server could never
+  reproduce, so every push, pull and connect failed invalid_signature. A
+  string that is not a parseable absolute URL keeps the old trailing-slash
+  behavior.
+
 - (2.5.12) The rating filter on another user's page now narrows on half-star
   BINS when the published show-others map cannot supply an exact quarter, instead
   of hiding everything or nothing. The 2.5.11 foreign filter read exact quarters
@@ -388,6 +398,28 @@
   `challenges_outstanding` / `challenge_expired` explain themselves.
 
 ### Changed
+
+- (2.5.13) The minimum rating is 0.5 everywhere. 0.25 stopped being a product
+  value in v1.8.0 - the client already floors at 0.5 and never paints it - but
+  the server, the sync push, the import path, the export validator and the D1
+  CHECK constraint still accepted it, so a 0.25 pushed or imported through the
+  API could be stored and never shown. Every floor is now 0.5: background import
+  and sync validation, the worker's isValidStars, the options export pre-check,
+  the V1 tooltip gate, the foreign-collection exact-value sort gate and the
+  companion stub. A new D1 migration (0004) recreates the ratings table with
+  the 0.5 CHECK; SQLite cannot alter a constraint, so it copies every row into
+  the new shape and renames - no stored row was below 0.5, so nothing is lost.
+  The histogram geometry is untouched: the lowest column's dead 0.25 slot stays
+  a zero-width reservation, not a rating.
+
+- (2.5.13) The dead autobind path is gone: content/v2-autobind.js, its
+  programmatic injection (chrome.scripting) in the service worker, the
+  qs2_injectAutobind router case, the onInstalled listener that refreshed every
+  open tab, the scripting permission and the test mirror's re-add of the file.
+  No production code had sent its messages since 2.3.0 - the popup connects
+  through the list-title carrier and never writes the bio. The only behaviour
+  lost: a bio marker abandoned by the 2.1-2.2 flow is no longer auto-stripped
+  on the next page load. The V2 suite's abandoned-flow checks are retired.
 
 - (2.5.12) v2-autobind.js is no longer injected by the manifest. The module had
   no production caller - commit d954c01 (2.3.0) deliberately removed the popup's

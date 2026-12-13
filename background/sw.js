@@ -553,7 +553,7 @@
     const n = Number(value);
     if (!Number.isFinite(n)) return null;
     if (n === 0) return 0;
-    if (n < 0.25 || n > 5) return null;
+    if (n < 0.5 || n > 5) return null;
     const q = n * 4;
     if (Math.abs(q - Math.round(q)) > 1e-9) return null;
     return n;
@@ -684,34 +684,6 @@
     return { ok: true, ratings: ratings, cached: false };
   }
 
-  // (Re)inject the current autobind content script into every open tab.
-  // Tabs opened before an extension reload keep running the content scripts
-  // of the previously loaded version; without this, the automatic connect
-  // cannot reach them. Tabs it cannot script (other origins, extension
-  // pages, discarded tabs) are skipped silently - v2-autobind.js itself is
-  // inert outside backloggd.com and on repeat injections.
-  async function injectAutobind() {
-    if (!chrome.scripting || !chrome.tabs) return { ok: false, error: 'no_scripting' };
-    let tabs = [];
-    try {
-      tabs = await chrome.tabs.query({});
-    } catch (err) {
-      return { ok: false, error: 'tabs_query_failed' };
-    }
-    let injected = 0;
-    for (const tab of tabs) {
-      if (typeof tab.id !== 'number' || tab.id < 0) continue;
-      try {
-        await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ['content/v2-autobind.js'],
-        });
-        injected++;
-      } catch (_) { /* not a scriptable origin */ }
-    }
-    return { ok: true, injected: injected };
-  }
-
   // v2.4.0 session-follow: a content script's report of the Backloggd page's
   // sign-in state. Only content scripts may report (sender.tab required), so
   // a page, popup or options origin cannot forge the browser's session. The
@@ -773,7 +745,6 @@
         case 'qs2_export': return await exportRatings();
         case 'qs2_import': return await importRatings(msg);
         case 'qs2_getProfileRatings': return await getProfileRatings(msg);
-        case 'qs2_injectAutobind': return await injectAutobind();
         case 'qs2_pollList': return await pollList(msg);
         case 'qs2_verifyPowBegin': return await verifyPowBegin(msg);
         case 'qs2_verifyPowSolve': return await verifyPowSolve(msg);
@@ -827,14 +798,6 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
       sendResponse({ ok: false, error: String(err && err.message || err) });
     });
     return true; // async response
-  });
-
-  // After an install, update, or unpacked reload: open Backloggd tabs still
-  // run the previous version's content scripts. Refresh them with the
-  // current autobind script so the automatic connect works without the user
-  // having to reload every tab by hand.
-  chrome.runtime.onInstalled.addListener(function () {
-    router.handle({ type: 'qs2_injectAutobind' }, null).catch(function () {});
   });
 
   engine.start().catch(function () {});

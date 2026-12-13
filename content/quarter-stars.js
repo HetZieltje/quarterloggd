@@ -1860,7 +1860,7 @@
       if (!Number.isFinite(v) || !Number.isFinite(cur) || v !== cur) return false;
       if (!map || map.get(gid) !== v / 2) return false;
       const stars = v / 2;
-      if (!(stars >= 0.25 && stars <= 5)) return false; // clampQuarter contract
+      if (!(stars >= 0.5 && stars <= 5)) return false; // clampQuarter contract
       return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
     }
     const stars = tipStarsOf(ref);
@@ -2388,7 +2388,7 @@
         // value to a valid quarter before publishing, but the sort never
         // trusts foreign data blindly: a non-finite or out-of-range value is
         // treated as "no exact value".
-        const exact = (typeof fv === 'number' && Number.isFinite(fv) && fv >= 0.25 && fv <= 5) ? fv : null;
+        const exact = (typeof fv === 'number' && Number.isFinite(fv) && fv >= 0.5 && fv <= 5) ? fv : null;
         const sv = serverStarsOf(col);
         exactStars.set(gid, exact != null ? exact : (sv > 0 ? sv : null));
       });

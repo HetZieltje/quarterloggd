@@ -48,14 +48,14 @@ test('validate accepts an empty ratings array', () => {
   assert.deepEqual(result.value.ratings, []);
 });
 
-test('validate accepts every quarter step from 0.25 to 5', () => {
+test('validate accepts every quarter step from 0.5 to 5', () => {
   const ratings = [];
-  for (let quarter = 1; quarter <= 20; quarter++) {
+  for (let quarter = 2; quarter <= 20; quarter++) {
     ratings.push(rating({ gameId: String(quarter), stars: quarter / 4 }));
   }
   const result = core.validate(exportObject({ ratings }));
   assert.equal(result.ok, true);
-  assert.equal(result.value.ratings.length, 20);
+  assert.equal(result.value.ratings.length, 19);
 });
 
 test('validate accepts 1- and 12-digit game ids and rejects other shapes', () => {
@@ -70,7 +70,7 @@ test('validate accepts 1- and 12-digit game ids and rejects other shapes', () =>
 });
 
 test('validate rejects non-quarter, out-of-range and non-numeric stars', () => {
-  for (const stars of [0, 0.1, 0.3, 4.2500001, 5.25, -1, NaN, Infinity, '4', null, undefined]) {
+  for (const stars of [0, 0.1, 0.25, 0.3, 4.2500001, 5.25, -1, NaN, Infinity, '4', null, undefined]) {
     const result = core.validate(exportObject({ ratings: [rating({ stars })] }));
     assert.equal(result.ok, false, String(stars));
     assert.match(result.error, /stars/);

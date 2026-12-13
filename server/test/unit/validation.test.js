@@ -69,9 +69,9 @@ test('device_id and nonce formats', () => {
   assert.ok(!isValidNonce('g'.repeat(32)));
 });
 
-test('stars: 0 or 0.25..5 on the quarter grid', () => {
+test('stars: 0 or 0.5..5 on the quarter grid', () => {
   assert.ok(isValidStars(0)); // tombstone
-  assert.ok(isValidStars(0.25));
+  assert.ok(!isValidStars(0.25));
   assert.ok(isValidStars(0.5));
   assert.ok(isValidStars(0.75));
   assert.ok(isValidStars(1));

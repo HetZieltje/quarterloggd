@@ -82,7 +82,19 @@
   }
 
   function normalizeOrigin(origin) {
-    return String(origin || '').replace(/\/+$/, '');
+    const raw = String(origin || '');
+    if (!raw) return '';
+    // The verifying server rebuilds this canonical line from its own request
+    // URL (url.origin: scheme, host and port, never a path), so a serverUrl
+    // carrying a path would sign a seventh line the server can never
+    // reproduce and every signed request would fail invalid_signature.
+    // Reduce to the bare origin; new URL().origin is a no-op for the bare and
+    // trailing-slash forms every existing caller already uses.
+    try {
+      const parsed = new URL(raw);
+      if (parsed.origin && parsed.origin !== 'null') return parsed.origin;
+    } catch (_) { /* not an absolute URL: keep the old strip below */ }
+    return raw.replace(/\/+$/, '');
   }
 
   // Request canonical (section 5.2):

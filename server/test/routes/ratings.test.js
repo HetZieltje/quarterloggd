@@ -58,7 +58,7 @@ describe('ratings push/pull', () => {
     const now = Date.now();
     const res = await pushRatings(bound, [
       { gameId: '101', stars: 4.75, updatedAt: now - 5000 },
-      { gameId: '102', stars: 0.25, updatedAt: now - 4000 },
+      { gameId: '102', stars: 0.5, updatedAt: now - 4000 },
       { gameId: '103', stars: 5, updatedAt: now - 3000 },
     ]);
     expect(res.status).toBe(200);
@@ -131,18 +131,22 @@ describe('ratings push/pull', () => {
     ]);
   });
 
-  it('accepts boundary stars: 0 (tombstone), 0.25 and 5', async () => {
+  it('accepts boundary stars: 0 (tombstone), 0.5 and 5; rejects 0.25', async () => {
     const bound = await makeUser();
     const now = Date.now();
     const res = await pushRatings(bound, [
-      { gameId: '401', stars: 0, updatedAt: now - 3000 },
-      { gameId: '402', stars: 0.25, updatedAt: now - 2000 },
-      { gameId: '403', stars: 5, updatedAt: now - 1000 },
+      { gameId: '401', stars: 0, updatedAt: now - 4000 },
+      { gameId: '402', stars: 0.25, updatedAt: now - 3000 },
+      { gameId: '403', stars: 0.5, updatedAt: now - 2000 },
+      { gameId: '404', stars: 5, updatedAt: now - 1000 },
     ]);
-    expect((await res.json()).accepted).toBe(3);
+    const data = await res.json();
+    expect(data.accepted).toBe(3);
+    expect(data.rejected).toEqual([{ gameId: '402', reason: 'invalid_stars' }]);
     expect((await storedRow(bound.userId, '401')).stars).toBe(0);
-    expect((await storedRow(bound.userId, '402')).stars).toBe(0.25);
-    expect((await storedRow(bound.userId, '403')).stars).toBe(5);
+    expect(await storedRow(bound.userId, '402')).toBeNull();
+    expect((await storedRow(bound.userId, '403')).stars).toBe(0.5);
+    expect((await storedRow(bound.userId, '404')).stars).toBe(5);
   });
 
   it('enforces the batch cap of 500 records', async () => {

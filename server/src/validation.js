@@ -32,13 +32,13 @@ export function isValidNonce(nonce) {
 
 /**
  * Stars validation (section 7): exactly 0 (tombstone) or within
- * 0.25..5. Values must also land on the quarter-star grid the product uses
+ * 0.5..5. Values must also land on the quarter-star grid the product uses
  * (multiples of 0.25); the D1 CHECK constraint enforces the range itself.
  */
 export function isValidStars(stars) {
   if (typeof stars !== 'number' || !Number.isFinite(stars)) return false;
   if (stars === 0) return true;
-  return stars >= 0.25 && stars <= 5 && Number.isInteger(stars * 4);
+  return stars >= 0.5 && stars <= 5 && Number.isInteger(stars * 4);
 }
 
 /** Epoch-ms integer timestamp sanity check. */
