@@ -409,6 +409,13 @@
 
 ### Changed
 
+- (2.5.15) The ratings export no longer narrows to the active account. Previously a bound
+  install exported only the active account's stars and silently skipped every other scope,
+  so a second account's ratings (the real account while a sandbox account is active, say)
+  never made it into the backup file. The export now collects every account scope that has
+  stars on this install - bound devices, lingering scopes and unscoped V1 entries - merged
+  last-write-wins per game, regardless of which account is active.
+
 - (2.5.14) The options-page export pre-check now soft-warns where the worker would still
   accept the file. Stars-0 tombstones (aggregated into one line) and missing envelope
   metadata - exportedAt, exportedBy, extensionVersion, which the importer never reads -

@@ -277,6 +277,25 @@ test('qs2_export merges accounts LWW when no active account is set', async funct
   assert.deepEqual(res.ratings, [{ gameId: '555', stars: 3, updatedAt: 900 }]);
 });
 
+test('qs2_export collects every account scope even when one is active', async function () {
+  const rig = createRig();
+  // acctA is the active (bound) account; acctB is a lingering scope.
+  await rig.bind('acctA', { username: 'A', deviceId: 'dA' });
+  await rig.seed({ 'bgd_qs_stars_acctA_555': 1.5 });
+  await rig.store.setMeta('acctA', '555', { updatedAt: 500, deviceId: 'dA', syncedAt: null });
+  await rig.seed({ 'bgd_qs_stars_acctB_666': 3 });
+  await rig.store.setMeta('acctB', '666', { updatedAt: 900, deviceId: 'dB', syncedAt: null });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_export' });
+  assert.equal(res.ok, true);
+  const byGame = {};
+  res.ratings.forEach(function (r) { byGame[r.gameId] = r; });
+  // Both scopes land, not just the active one.
+  assert.equal(byGame['555'].stars, 1.5);
+  assert.equal(byGame['666'].stars, 3);
+  assert.equal(res.data.exportedBy, 'A');
+});
+
 test('qs2_import works without a bound account and rejects updatedAt 0', async function () {
   const rig = createRig();
   const router = makeRouter(rig);

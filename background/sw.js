@@ -495,23 +495,19 @@
   }
 
   async function exportRatings() {
-    // Export works in every storage mode (architecture section 6.2): the
-    // active account when bound, otherwise every known account (bound
-    // devices plus unscoped V1 entries) merged LWW per game.
+    // Export works in every storage mode (architecture section 6.2): every
+    // known account (bound devices plus unscoped V1 entries) merged LWW
+    // per game, regardless of which account is active. A bound active
+    // account no longer narrows the export to itself - every scope that
+    // has stars on this install is collected.
     const account = await store.getActiveAccount();
     const accounts = [];
-    if (account) {
-      accounts.push(account);
-    } else {
-      // Every account that has stars on this install: bound devices, other
-      // lingering account scopes, and the unscoped V1 entries.
-      const all = await store.get(null);
-      Object.keys(all).forEach(function (k) {
-        const parsed = store.parseStarsKey(k);
-        if (!parsed) return;
-        if (accounts.indexOf(parsed.account) === -1) accounts.push(parsed.account);
-      });
-    }
+    const all = await store.get(null);
+    Object.keys(all).forEach(function (k) {
+      const parsed = store.parseStarsKey(k);
+      if (!parsed) return;
+      if (accounts.indexOf(parsed.account) === -1) accounts.push(parsed.account);
+    });
     const best = new Map();
     let skippedNoTimestamp = 0;
     for (const acct of accounts) {
