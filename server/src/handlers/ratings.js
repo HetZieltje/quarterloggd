@@ -47,7 +47,9 @@ export async function handleGetRatings(request, env, now, auth, query) {
     if (!Number.isInteger(parsed) || parsed <= 0) {
       return jsonError('invalid_since', request, env, 400);
     }
-    since = parsed;
+    // A future since (skewed client clock) would hide every row until real
+    // time catches up: clamp it to now instead.
+    since = parsed > now ? now : parsed;
   }
   if (shouldFullPull(since, now)) since = null;
 
@@ -164,6 +166,7 @@ export async function handlePostRatings(request, env, now, auth) {
 
   const rejected = [];
   let accepted = 0;
+  let stale = 0;
   let newRows = 0;
 
   // Per-user cap accounting: count existing rows once, then track inserts.
@@ -216,11 +219,13 @@ export async function handlePostRatings(request, env, now, auth) {
       deviceId,
       now,
     );
-    void outcome;
+    // accepted stays "valid record processed" (clients rely on it);
+    // stale tells them the server kept an existing newer value instead.
+    if (outcome === 'stale') stale++;
     accepted++;
   }
 
-  return json({ accepted, rejected }, request, env, 200);
+  return json({ accepted, rejected, stale }, request, env, 200);
 }
 
 export async function handleDeleteRating(request, env, now, auth, params) {
@@ -230,6 +235,23 @@ export async function handleDeleteRating(request, env, now, auth, params) {
 
   if (!isValidGameId(gameId)) {
     return jsonError('invalid_game_id', request, env, 400);
+  }
+
+  // A tombstone for a game this user never had still costs a row: enforce the
+  // same per-user cap as pushes so a signed device cannot create unbounded
+  // tombstones past it.
+  const existing = await env.DB
+    .prepare('SELECT 1 FROM ratings WHERE user_id = ? AND game_id = ?')
+    .bind(userId, gameId)
+    .first();
+  if (!existing) {
+    const countRow = await env.DB
+      .prepare('SELECT COUNT(*) AS n FROM ratings WHERE user_id = ?')
+      .bind(userId)
+      .first();
+    if (countRow && countRow.n >= USER_RATINGS_CAP) {
+      return jsonError('user_cap', request, env, 409);
+    }
   }
 
   // Tombstone: stars = 0, never removes the row (peers must see the clear).

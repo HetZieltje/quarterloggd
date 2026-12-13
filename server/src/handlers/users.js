@@ -61,12 +61,31 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
 
   // Target lookup by username_key. Unverified users have username_key NULL
   // and therefore never match here.
-  const target = await env.DB
+  let target = await env.DB
     .prepare('SELECT id, share_enabled FROM users WHERE username_key = ?')
     .bind(usernameKey)
     .first();
 
-  const isOwner = signed && target && auth.device.user_id === target.id;
+  let isOwner = Boolean(signed && target && auth.device.user_id === target.id);
+
+  // A renamed (unverified) owner has username_key NULL, so the lookup above
+  // misses them and even the owner gets the 404 shape. Resolve the signed
+  // device's own row when they address themselves by a name they still carry.
+  if (!target && signed) {
+    const own = await env.DB
+      .prepare('SELECT id, username, username_key, share_enabled FROM users WHERE id = ?')
+      .bind(auth.device.user_id)
+      .first();
+    if (
+      own &&
+      (own.username_key === usernameKey ||
+        String(own.username || '').toLowerCase() === usernameKey)
+    ) {
+      target = own;
+      isOwner = true;
+    }
+  }
+
   if (!target || (!isOwner && target.share_enabled !== 1)) {
     return empty404(request, env);
   }

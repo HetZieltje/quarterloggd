@@ -116,6 +116,7 @@ export async function signRequest({
     timestamp,
     nonce,
     deviceId,
+    origin,
   });
   const signature = await signCanonical(keyPair.privateKey, canonical);
   const headers = {

@@ -67,68 +67,90 @@ export async function handleChallenge(request, env, now) {
       'retry-after': String(perIp.retryAfter),
     });
   }
-  const perUser = await checkAndIncrement(
-    env.DB,
-    `ch-user:${usernameKey}:${hourStart}`,
-    now,
-    CHALLENGE_PER_USERNAME_PER_HOUR,
-  );
-  if (!perUser.allowed) {
-    return jsonError('rate_limited', request, env, 429, { retryAfterSeconds: perUser.retryAfter }, {
-      'retry-after': String(perUser.retryAfter),
-    });
-  }
-
-  // Cap outstanding unused challenges per username by evicting the oldest.
-  // Rejecting at the cap would let anyone lock a victim out of binding for an
-  // hour by filling it with challenges for the victim's name; keeping the
-  // newest rows means the next ask always gets a fresh challenge.
-  const outstanding = await env.DB
-    .prepare(
-      'SELECT COUNT(*) AS n FROM verify_challenges WHERE username_key = ? AND used_at IS NULL AND expires_at > ?',
-    )
-    .bind(usernameKey, now)
+  // The per-username budget is shared by everyone asking for that name, so
+  // charge it at most once per requester IP per hour: a third party can then
+  // consume one unit per IP instead of a victim's whole budget. The marker
+  // lives in rate_reads_seen under a "ch:" ip prefix (purged with the other
+  // rate rows) so it never collides with read-tier membership rows.
+  const seenKey = `ch:${ip}`;
+  const seen = await env.DB
+    .prepare('SELECT 1 FROM rate_reads_seen WHERE ip = ? AND username_key = ? AND hour_start = ?')
+    .bind(seenKey, usernameKey, hourStart)
     .first();
-  if (outstanding && outstanding.n >= CHALLENGE_OUTSTANDING_CAP) {
+  if (!seen) {
+    const perUser = await checkAndIncrement(
+      env.DB,
+      `ch-user:${usernameKey}:${hourStart}`,
+      now,
+      CHALLENGE_PER_USERNAME_PER_HOUR,
+    );
+    if (!perUser.allowed) {
+      return jsonError('rate_limited', request, env, 429, { retryAfterSeconds: perUser.retryAfter }, {
+        'retry-after': String(perUser.retryAfter),
+      });
+    }
     await env.DB
-      .prepare(
-        `DELETE FROM verify_challenges WHERE token IN (
-           SELECT token FROM verify_challenges
-           WHERE username_key = ? AND used_at IS NULL AND expires_at > ?
-           ORDER BY created_at ASC, token ASC
-           LIMIT ?
-         )`,
-      )
-      .bind(usernameKey, now, outstanding.n - CHALLENGE_OUTSTANDING_CAP + 1)
+      .prepare('INSERT OR IGNORE INTO rate_reads_seen (ip, username_key, hour_start) VALUES (?, ?, ?)')
+      .bind(seenKey, usernameKey, hourStart)
       .run();
   }
 
-  // Generate a unique token (collisions are astronomically unlikely; retry anyway).
-  let token = null;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const candidate = generateToken();
-    const existing = await env.DB
-      .prepare('SELECT token FROM verify_challenges WHERE token = ?')
-      .bind(candidate)
-      .first();
-    if (!existing) {
-      token = candidate;
-      break;
+  // Cap outstanding unused challenges per (username, key) by evicting the
+  // oldest of the SAME key. A challenge row carries the requester's public
+  // key, so a third party can never evict the victim's in-flight challenge.
+  // Keeping the newest rows means the next ask always gets a fresh challenge.
+  const outstanding = await env.DB
+    .prepare(
+      'SELECT token, pubkey_jwk FROM verify_challenges WHERE username_key = ? AND used_at IS NULL AND expires_at > ? ORDER BY created_at ASC, token ASC',
+    )
+    .bind(usernameKey, now)
+    .all();
+  const own = outstanding.results.filter((row) => samePublicKey(row.pubkey_jwk, jwk));
+  if (own.length >= CHALLENGE_OUTSTANDING_CAP) {
+    for (const row of own.slice(0, own.length - CHALLENGE_OUTSTANDING_CAP + 1)) {
+      await env.DB
+        .prepare('DELETE FROM verify_challenges WHERE token = ?')
+        .bind(row.token)
+        .run();
     }
   }
-  if (!token) {
-    return jsonError('token_generation_failed', request, env, 500);
-  }
 
+  // Insert a unique token. INSERT ... ON CONFLICT DO NOTHING closes the
+  // check-then-insert race: a concurrent request that takes the candidate
+  // first leaves zero rows changed here, and the loop retries.
   const expiresAt = now + CHALLENGE_TTL_MS;
-  await env.DB
-    .prepare(
-      `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-    )
-    .bind(token, usernameKey, JSON.stringify(jwk), ip, now, expiresAt)
-    .run();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const token = generateToken();
+    const inserted = await env.DB
+      .prepare(
+        `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(token) DO NOTHING`,
+      )
+      .bind(token, usernameKey, JSON.stringify(jwk), ip, now, expiresAt)
+      .run();
+    if (inserted.meta && inserted.meta.changes > 0) {
+      // Uniform shape whether or not the username exists (it was never checked).
+      return json({ token, expiresAt }, request, env, 200);
+    }
+  }
+  return jsonError('token_generation_failed', request, env, 500);
+}
 
-  // Uniform shape whether or not the username exists (it was never checked).
-  return json({ token, expiresAt }, request, env, 200);
+/** Compare a stored public JWK (JSON text) with a normalized JWK by x/y. */
+function samePublicKey(storedJson, jwk) {
+  let stored;
+  try {
+    stored = JSON.parse(storedJson);
+  } catch {
+    return false;
+  }
+  return Boolean(
+    stored &&
+      jwk &&
+      stored.kty === jwk.kty &&
+      stored.crv === jwk.crv &&
+      stored.x === jwk.x &&
+      stored.y === jwk.y,
+  );
 }

@@ -37,11 +37,24 @@ export function bodyToBytes(body) {
   return body;
 }
 
+/** Normalize an origin the same way the client does (strip trailing slashes). */
+export function normalizeOrigin(origin) {
+  return String(origin || '').replace(/\/+$/, '');
+}
+
 /**
  * Build the request-signing canonical string (section 5.2):
  *
  *   canonical = METHOD \n pathAndQuery \n bodyHash \n timestamp \n nonce \n deviceId
+ *             [\n origin]
  *   bodyHash  = sha256hex(rawBody); sha256hex("") for bodyless requests
+ *
+ * The client appends normalizeOrigin(serverUrl) when it signs (every production
+ * request does), so a signature is not portable between servers: an origin
+ * allowed as serverUrl could otherwise replay it against production. The
+ * verifying server rebuilds the same string from its own normalized origin.
+ * Callers that sign against a bare origin omit it, keeping the six-field
+ * canonical those tests assert.
  *
  * @param {object} parts
  * @param {string} parts.method        HTTP method (uppercased here)
@@ -50,18 +63,23 @@ export function bodyToBytes(body) {
  * @param {string|number} parts.timestamp epoch ms, as sent in X-QS-Timestamp
  * @param {string} parts.nonce
  * @param {string} parts.deviceId
+ * @param {string} [parts.origin]  server origin to bind the signature to
  * @returns {Promise<string>}
  */
 export async function buildRequestCanonical(parts) {
   const bodyHash = await sha256Hex(bodyToBytes(parts.body));
-  return [
+  const lines = [
     String(parts.method).toUpperCase(),
     parts.pathAndQuery,
     bodyHash,
     String(parts.timestamp),
     parts.nonce,
     parts.deviceId,
-  ].join('\n');
+  ];
+  if (parts.origin !== undefined && parts.origin !== null && String(parts.origin) !== '') {
+    lines.push(normalizeOrigin(parts.origin));
+  }
+  return lines.join('\n');
 }
 
 /**

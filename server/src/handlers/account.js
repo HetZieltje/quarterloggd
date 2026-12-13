@@ -21,34 +21,34 @@ export async function handleDeleteAccount(request, env, now, auth) {
     .bind(userId)
     .all();
 
-  await db
-    .prepare('DELETE FROM ratings WHERE user_id = ?')
-    .bind(userId)
-    .run();
-  await db
-    .prepare('DELETE FROM devices WHERE user_id = ?')
-    .bind(userId)
-    .run();
-  await db
-    .prepare('DELETE FROM users WHERE id = ?')
-    .bind(userId)
-    .run();
-
+  // One atomic batch: a failure midway can no longer leave a half-deleted
+  // account (ratings without a user, orphaned devices). Order matters while
+  // the child rows still reference the user row.
+  const statements = [
+    db.prepare('DELETE FROM ratings WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM devices WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM users WHERE id = ?').bind(userId),
+  ];
   // Purge this user's challenges (by username_key, when still verified).
   if (user && user.username_key != null) {
-    await db
-      .prepare('DELETE FROM verify_challenges WHERE username_key = ?')
-      .bind(user.username_key)
-      .run();
+    statements.push(
+      db.prepare('DELETE FROM verify_challenges WHERE username_key = ?').bind(user.username_key),
+    );
   }
-
-  // Purge this user's nonces (keyed by device_id).
   for (const row of deviceRows.results) {
-    await db
-      .prepare('DELETE FROM nonces WHERE device_id = ?')
-      .bind(row.device_id)
-      .run();
+    // Purge this device's nonces and device-keyed rate buckets: they would
+    // otherwise survive deletion and be inherited by a reused device id.
+    statements.push(db.prepare('DELETE FROM nonces WHERE device_id = ?').bind(row.device_id));
+    for (const prefix of ['d:', 'r:', 'ru:']) {
+      statements.push(
+        db
+          .prepare('DELETE FROM rate_counters WHERE bucket GLOB ?')
+          .bind(`${prefix}${row.device_id}:*`),
+      );
+    }
+    statements.push(db.prepare('DELETE FROM rate_reads_seen WHERE ip = ?').bind(row.device_id));
   }
+  await db.batch(statements);
 
   return json({ ok: true }, request, env, 200);
 }

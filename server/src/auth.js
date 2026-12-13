@@ -24,9 +24,10 @@ import {
   DEVICE_REQUESTS_PER_HOUR,
   HOUR_MS,
   retryAfterSeconds,
+  SIGNED_PER_IP_PER_HOUR,
   windowStart,
 } from './ratelimit.js';
-import { jsonError, readBodyCapped, MAX_SIGNED_BODY_BYTES } from './http.js';
+import { jsonError, readBodyCapped, MAX_SIGNED_BODY_BYTES, clientIp } from './http.js';
 
 export const DEVICE_HEADERS = {
   device: 'x-qs-device',
@@ -48,6 +49,32 @@ export function hasSigningHeaders(request) {
 /** The path+query exactly as the client must sign it. */
 export function pathAndQueryOf(url) {
   return url.pathname + url.search;
+}
+
+// last_seen_at is bookkeeping, not security: refresh it at most every few
+// minutes instead of writing on every authenticated request.
+const LAST_SEEN_WRITE_MS = 5 * 60 * 1000;
+
+/**
+ * Cheap per-IP counter charged before the device lookup + ECDSA verify.
+ * Returns { ip } or { error } with the ready-to-return 429 response.
+ */
+export async function gateSignedPerIp(request, env, now) {
+  const ip = clientIp(request);
+  const limit = await checkAndIncrement(
+    env.DB,
+    `sip:${ip}:${windowStart(now)}`,
+    now,
+    SIGNED_PER_IP_PER_HOUR,
+  );
+  if (!limit.allowed) {
+    return {
+      error: jsonError('rate_limited', request, env, 429, {}, {
+        'retry-after': String(limit.retryAfter),
+      }),
+    };
+  }
+  return { ip };
 }
 
 /**
@@ -83,7 +110,7 @@ export async function authenticate(request, env, now) {
 
   // 1. Device exists and is not revoked (device_id is globally unique).
   const device = await db
-    .prepare('SELECT id, user_id, device_id, pubkey_jwk, revoked_at FROM devices WHERE device_id = ?')
+    .prepare('SELECT id, user_id, device_id, pubkey_jwk, revoked_at, last_seen_at FROM devices WHERE device_id = ?')
     .bind(deviceId)
     .first();
   if (!device) {
@@ -112,6 +139,7 @@ export async function authenticate(request, env, now) {
     timestamp: timestampRaw,
     nonce,
     deviceId,
+    origin: url.origin,
   });
   let pubkeyJwk;
   try {
@@ -159,6 +187,12 @@ export async function authenticate(request, env, now) {
     DEVICE_REQUESTS_PER_HOUR,
   );
   if (!limit.allowed) {
+    // Release the nonce inserted above: a 429 is not a replay, and the client
+    // must be able to retry the same signed request after the window.
+    await db
+      .prepare('DELETE FROM nonces WHERE device_id = ? AND nonce = ?')
+      .bind(deviceId, nonce)
+      .run();
     return {
       ok: false,
       response: jsonError('device_rate_limited', request, env, 429, {}, {
@@ -167,11 +201,13 @@ export async function authenticate(request, env, now) {
     };
   }
 
-  // Bookkeeping: last_seen_at.
-  await db
-    .prepare('UPDATE devices SET last_seen_at = ? WHERE device_id = ?')
-    .bind(now, deviceId)
-    .run();
+  // Bookkeeping: last_seen_at, debounced (see LAST_SEEN_WRITE_MS).
+  if (device.last_seen_at == null || now - device.last_seen_at >= LAST_SEEN_WRITE_MS) {
+    await db
+      .prepare('UPDATE devices SET last_seen_at = ? WHERE device_id = ?')
+      .bind(now, deviceId)
+      .run();
+  }
 
   return { ok: true, device, rawBody };
 }
@@ -185,7 +221,10 @@ export function parseJsonBody(rawBody, maxBytes = MAX_SIGNED_BODY_BYTES) {
   if (rawBody.length > maxBytes) return { ok: false, tooLarge: true };
   if (rawBody.length === 0) return { ok: true, value: null };
   try {
-    return { ok: true, value: JSON.parse(new TextDecoder().decode(rawBody)) };
+    // fatal: invalid UTF-8 is a malformed request, not silently U+FFFD-mangled
+    // data that no longer matches the bytes the client signed.
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBody);
+    return { ok: true, value: JSON.parse(text) };
   } catch {
     return { ok: false };
   }

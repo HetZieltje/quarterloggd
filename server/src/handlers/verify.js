@@ -167,24 +167,30 @@ export async function finalizeBinding(opts) {
 
   // "Resolves to a different profile": the page's canonical username differs
   // from the pinned username_key -> unverify and ask for re-verification.
-  if (canonicalUsername.toLowerCase() !== usernameKey) {
-    await unverifyUsernameKey(db, usernameKey);
-    return jsonError('username_changed', request, env, 409, {
-      canonicalUsername,
-    });
-  }
+  const nameChanged = canonicalUsername.toLowerCase() !== usernameKey;
 
   // Atomic single-use consumption BEFORE any destructive write: consuming
   // first means a concurrent verify's token_used 409 can never leave the
-  // rename-recovery UPDATE applied without a successful verify. The cost of
-  // losing the recovery race after consumption is a burnt token (409
-  // username_taken) - strictly better than the reverse.
+  // unverify or rename-recovery UPDATE applied without a successful verify.
+  // The cost of losing the race after consumption is a burnt token - strictly
+  // better than mutating an account on an unproven (replayed) token.
   const consumed = await db
     .prepare('UPDATE verify_challenges SET used_at = ? WHERE token = ? AND used_at IS NULL')
     .bind(now, token)
     .run();
   if (!consumed.meta || consumed.meta.changes === 0) {
     return jsonError('token_used', request, env, 409);
+  }
+
+  // Only a token proven on the pinned profile reaches this point, so a
+  // canonical mismatch is the authoritative rename signal (the pinned URL
+  // resolved to a different profile). Heuristic carriers must never pass a
+  // search-hit owner here.
+  if (nameChanged) {
+    await unverifyUsernameKey(db, usernameKey);
+    return jsonError('username_changed', request, env, 409, {
+      canonicalUsername,
+    });
   }
 
   // Rename recovery (section 5.1): the challenge name has no current holder
@@ -475,9 +481,10 @@ export async function handleVerify(request, env, now) {
  * Read A (list_title carrier): the Anubis-free turbo list search. A matching
  * card under the pinned username proves ownership (the slug is derived from
  * the list title, and a list only ever lives under its owner's /u/ space);
- * a card under a DIFFERENT owner means the pinned username now belongs to
- * someone else. An empty Read A is a plain 404 - the extension decides
- * whether to escalate to the relayed Read B.
+ * a card under a DIFFERENT owner is reported as username_changed but never
+ * mutates the pinned user - a search hit is not proof of a rename. An empty
+ * Read A is a plain 404 - the extension decides whether to escalate to the
+ * relayed Read B.
  */
 async function verifyListTitleCarrier(opts) {
   const { request, env, now, db, token, deviceId, challenge, usernameKey, existingUser, existingDevice, deviceUser } = opts;
@@ -509,7 +516,10 @@ async function verifyListTitleCarrier(opts) {
 
   // The href carries the owner's canonical display case.
   if (match.owner.toLowerCase() !== usernameKey) {
-    await unverifyUsernameKey(db, usernameKey);
+    // A search hit is not proof the pinned username owns the list: the card
+    // is just whoever's list matched the title. Report the mismatch so the
+    // client re-verifies, but never mutate the pinned user's row from it -
+    // an attacker's list would otherwise unverify an arbitrary victim.
     return jsonError('username_changed', request, env, 409, {
       canonicalUsername: match.owner,
     });

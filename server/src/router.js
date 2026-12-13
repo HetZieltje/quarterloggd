@@ -21,7 +21,8 @@
 // preflight is answered everywhere.
 
 import { jsonError, preflight } from './http.js';
-import { authenticate, hasSigningHeaders } from './auth.js';
+import { authenticate, gateSignedPerIp, hasSigningHeaders } from './auth.js';
+import { maybePurgeRateLimits } from './ratelimit.js';
 import { handleChallenge } from './handlers/challenge.js';
 import { handleVerify } from './handlers/verify.js';
 import {
@@ -55,6 +56,10 @@ export async function route(request, env, ctx) {
     return preflight(request, env);
   }
 
+  // Opportunistic purge of stale rate rows (the daily cron is the backstop;
+  // this keeps a flood from retaining a day of rows at once).
+  await maybePurgeRateLimits(env.DB, now);
+
   if (segments[0] !== 'v1') {
     return jsonError('not_found', request, env, 404);
   }
@@ -81,6 +86,8 @@ export async function route(request, env, ctx) {
   ) {
     let auth = null;
     if (hasSigningHeaders(request)) {
+      const signedIp = await gateSignedPerIp(request, env, now);
+      if (signedIp.error) return signedIp.error;
       const result = await authenticate(request, env, now);
       if (!result.ok) return result.response;
       auth = result;
@@ -89,13 +96,29 @@ export async function route(request, env, ctx) {
   }
 
   // ---- Everything else requires a signed request ------------------------
+  // Shape check BEFORE auth: an unknown path is a 404 even without signing
+  // headers (auth-first would answer 401), and no D1/ECDSA work is spent on
+  // paths that cannot route.
+  const signedShape =
+    (segments.length === 2 &&
+      (segments[1] === 'me' || segments[1] === 'ratings' || segments[1] === 'account')) ||
+    (segments.length === 3 && (segments[1] === 'ratings' || segments[1] === 'devices'));
+  if (!signedShape) return jsonError('not_found', request, env, 404);
+
+  // Cheap per-IP counter before the device lookup + ECDSA verify.
+  const signedIp = await gateSignedPerIp(request, env, now);
+  if (signedIp.error) return signedIp.error;
+
   const auth = await authenticate(request, env, now);
   if (!auth.ok) return auth.response;
+
+  const methodNotAllowed = (allow) =>
+    jsonError('method_not_allowed', request, env, 405, {}, { allow });
 
   if (segments.length === 2 && segments[1] === 'me') {
     if (method === 'GET') return handleGetMe(request, env, now, auth);
     if (method === 'PATCH') return handlePatchMe(request, env, now, auth);
-    return jsonError('method_not_allowed', request, env, 405);
+    return methodNotAllowed('GET, PATCH');
   }
 
   if (segments.length === 2 && segments[1] === 'ratings') {
@@ -103,19 +126,26 @@ export async function route(request, env, ctx) {
       return handleGetRatings(request, env, now, auth, url.searchParams);
     }
     if (method === 'POST') return handlePostRatings(request, env, now, auth);
-    return jsonError('method_not_allowed', request, env, 405);
+    return methodNotAllowed('GET, POST');
   }
 
-  if (segments.length === 3 && segments[1] === 'ratings' && method === 'DELETE') {
-    return handleDeleteRating(request, env, now, auth, { gameId: segments[2] });
+  if (segments.length === 3 && segments[1] === 'ratings') {
+    if (method === 'DELETE') {
+      return handleDeleteRating(request, env, now, auth, { gameId: segments[2] });
+    }
+    return methodNotAllowed('DELETE');
   }
 
-  if (segments.length === 3 && segments[1] === 'devices' && method === 'DELETE') {
-    return handleDeleteDevice(request, env, now, auth, { deviceId: segments[2] });
+  if (segments.length === 3 && segments[1] === 'devices') {
+    if (method === 'DELETE') {
+      return handleDeleteDevice(request, env, now, auth, { deviceId: segments[2] });
+    }
+    return methodNotAllowed('DELETE');
   }
 
-  if (segments.length === 2 && segments[1] === 'account' && method === 'DELETE') {
-    return handleDeleteAccount(request, env, now, auth);
+  if (segments.length === 2 && segments[1] === 'account') {
+    if (method === 'DELETE') return handleDeleteAccount(request, env, now, auth);
+    return methodNotAllowed('DELETE');
   }
 
   return jsonError('not_found', request, env, 404);

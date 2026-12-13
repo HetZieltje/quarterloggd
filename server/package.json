@@ -1,14 +1,17 @@
 {
   "name": "qs-sync-server",
-  "version": "0.1.0",
+  "version": "2.3.1",
   "private": true,
   "type": "module",
   "description": "Quarterloggd V2 companion sync server (Cloudflare Worker + D1).",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "test": "npm run test:unit && npm run test:routes",
-    "test:unit": "node --test \"test/unit/*.test.js\"",
+    "test:unit": "node --test test/unit/canonical.test.js test/unit/http.test.js test/unit/lww.test.js test/unit/token.test.js test/unit/validation.test.js",
     "test:routes": "vitest run"
   },
   "devDependencies": {

@@ -29,7 +29,7 @@
 // cookie never leaves the invocation; nothing Anubis-related is persisted
 // beyond the public challenge parameters.
 
-import { json, jsonError, MAX_UNAUTH_BODY_BYTES } from '../http.js';
+import { json, jsonError, MAX_UNAUTH_BODY_BYTES, readTextCapped } from '../http.js';
 import { readJsonBody } from '../auth.js';
 import { sha256HexOfString } from '../canonical.js';
 import { ANUBIS_PAGE_RE, parseChallengePage, redeemAndFetch } from '../anubis.js';
@@ -38,6 +38,7 @@ import {
   extractCanonicalUsername,
   extractListInfo,
   extractOwnedText,
+  fetchTimeoutMs,
   userAgent,
 } from '../fetcher.js';
 import {
@@ -47,7 +48,6 @@ import {
   gateVerify,
   gateVerifyPerIp,
   precheckBinding,
-  unverifyUsernameKey,
 } from './verify.js';
 
 const POW_RESPONSE_RE = /^[0-9a-f]{64}$/;
@@ -136,8 +136,9 @@ export async function handleVerifyPowBegin(request, env, now) {
       },
       redirect: 'follow',
       cache: 'no-store', // never persisted, never cached
+      signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
-    if (res.status === 200) html = await res.text();
+    if (res.status === 200) html = await readTextCapped(res);
   } catch {
     return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
   }
@@ -238,23 +239,21 @@ export async function handleVerifyPowComplete(request, env, now) {
   // must BE sha256(stored random data + nonce), and that digest must carry
   // the stored difficulty of leading zero hex digits, for the stored
   // challenge id. Garbage never reaches Backloggd.
+  //
+  // The difficulty is worker-issued, but validate it before building the
+  // repeat() prefix from a row value: a corrupt/legacy row must not allocate
+  // an unbounded string or truncate a non-integer.
+  const difficulty = row.pow_difficulty;
+  if (!Number.isInteger(difficulty) || difficulty <= 0 || difficulty > 64) {
+    return jsonError('invalid_pow', request, env, 400);
+  }
   const digest = await sha256HexOfString(row.pow_random_data + pow.nonce);
   if (
     pow.id !== row.pow_id ||
     pow.response !== digest ||
-    !digest.startsWith('0'.repeat(row.pow_difficulty))
+    !digest.startsWith('0'.repeat(difficulty))
   ) {
     return jsonError('invalid_pow', request, env, 400);
-  }
-
-  // Atomic single-use spend of the solution: NULL -> 1, zero rows changed
-  // means it was already redeemed (double submit).
-  const spent = await db
-    .prepare('UPDATE verify_challenges SET pow_spent = 1 WHERE token = ? AND pow_spent IS NULL')
-    .bind(token)
-    .run();
-  if (!spent.meta || spent.meta.changes === 0) {
-    return jsonError('pow_already_spent', request, env, 409);
   }
 
   // Device conflict pre-check before the outbound fetches.
@@ -266,6 +265,17 @@ export async function handleVerifyPowComplete(request, env, now) {
   // Outbound-fetch budget: complete is 3 fetches (challenge, pass, target).
   const budget = await gateFetchBudget(request, env, now, ip);
   if (budget.error) return budget.error;
+
+  // Atomic single-use spend of the solution: NULL -> 1, zero rows changed
+  // means it was already redeemed (double submit). Spent only AFTER the
+  // binding pre-check and budget so those rejections never burn the solve.
+  const spent = await db
+    .prepare('UPDATE verify_challenges SET pow_spent = 1 WHERE token = ? AND pow_spent IS NULL')
+    .bind(token)
+    .run();
+  if (!spent.meta || spent.meta.changes === 0) {
+    return jsonError('pow_already_spent', request, env, 409);
+  }
 
   const targetUrl = targetUrlFor(env, carrier, usernameKey, token);
   const result = await redeemAndFetch({
@@ -313,9 +323,10 @@ export async function handleVerifyPowComplete(request, env, now) {
   if (carrier === 'list_title') {
     const info = extractListInfo(result.html);
     if (info.owner && info.owner.toLowerCase() !== usernameKey) {
-      // The list page resolves under a different owner: the pinned username
-      // now belongs to someone else.
-      await unverifyUsernameKey(db, usernameKey);
+      // The byline owner is a heuristic (most frequent /u/ link), not proof
+      // of a rename. Report the mismatch for the client to re-check, but
+      // never unverify the pinned user from it: a comment-heavy list page
+      // could point at a third party and the pinned URL already resolved.
       logRun({ phase: 'complete', carrier, outcome: 'username_changed', anubisVersion: result.anubisVersion });
       return jsonError('username_changed', request, env, 409, {
         canonicalUsername: info.owner,

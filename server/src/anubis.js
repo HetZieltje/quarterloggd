@@ -22,7 +22,8 @@
 //   - A fetched page that still looks like an Anubis page is NEVER parsed as
 //     content (ANUBIS_PAGE_RE guard).
 
-import { baseUrl, userAgent } from './fetcher.js';
+import { baseUrl, fetchTimeoutMs, userAgent } from './fetcher.js';
+import { readTextCapped } from './http.js';
 
 // An Anubis challenge page carries the challenge script and/or the app shell
 // marker; a real profile or list page never has either. The id may be
@@ -148,11 +149,12 @@ export async function redeemAndFetch(opts) {
       headers: browserHeaders(env),
       redirect: 'follow',
       cache: 'no-store',
+      signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
   } catch {
     return { ok: false, reason: 'network' };
   }
-  const firstBody = await first.text();
+  const firstBody = await readTextCapped(first);
   const firstParsed = parseChallengePage(firstBody);
   if (!firstParsed) {
     // No challenge was served: the site is not fronting this URL with Anubis
@@ -186,6 +188,7 @@ export async function redeemAndFetch(opts) {
       headers: browserHeaders(env, testCookies.join('; ')),
       redirect: 'manual',
       cache: 'no-store',
+      signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
   } catch {
     return { ok: false, reason: 'network', anubisVersion: firstParsed.anubisVersion };
@@ -208,11 +211,12 @@ export async function redeemAndFetch(opts) {
       headers: browserHeaders(env, [...testCookies, ...authCookies].join('; ')),
       redirect: 'follow',
       cache: 'no-store',
+      signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
   } catch {
     return { ok: false, reason: 'network', anubisVersion: firstParsed.anubisVersion };
   }
-  const html = await cleared.text();
+  const html = await readTextCapped(cleared);
 
   // (f) An Anubis page here means the clearance did not take: retryable,
   // and NEVER parsed as content.

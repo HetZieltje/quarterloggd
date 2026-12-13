@@ -12,6 +12,7 @@
 // the fake profile server in tests, or at a VPS fallback endpoint later.
 
 import { ANUBIS_PAGE_RE } from './anubis.js';
+import { readTextCapped } from './http.js';
 
 export const DEFAULT_BASE_URL = 'https://backloggd.com';
 
@@ -55,6 +56,11 @@ export function baseUrl(env) {
 
 export function userAgent(env) {
   return (env && env.QS_FETCH_UA) || DEFAULT_USER_AGENT;
+}
+
+/** Outbound fetch deadline (ms), shared by every Backloggd reader. */
+export function fetchTimeoutMs(env) {
+  return envNumber(env, 'QS_FETCH_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
 }
 
 // Anubis challenge pages are detected by anubis.js's ANUBIS_PAGE_RE (shared
@@ -177,7 +183,7 @@ export async function fetchProfileForToken(opts) {
   const templates = surfaceTemplates(env);
   const attempts = Math.max(1, envNumber(env, 'QS_FETCH_ATTEMPTS', DEFAULT_ATTEMPTS_PER_SURFACE));
   const retryBase = envNumber(env, 'QS_FETCH_RETRY_BASE_MS', DEFAULT_RETRY_BASE_MS);
-  const timeoutMs = envNumber(env, 'QS_FETCH_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
+  const timeoutMs = fetchTimeoutMs(env);
   const ua = userAgent(env);
   const headers = {
     'user-agent': ua,
@@ -214,7 +220,7 @@ export async function fetchProfileForToken(opts) {
           cache: 'no-store', // never persisted, never cached
           signal: AbortSignal.timeout(timeoutMs),
         });
-        if (res.status === 200) html = await res.text();
+        if (res.status === 200) html = await readTextCapped(res);
       } catch {
         // Network-level failure (connect, headers or body read): retry.
         networkAttempts++;
@@ -301,7 +307,7 @@ export async function fetchTurboListMatches(opts) {
   const query = String(token).toLowerCase();
   const url =
     base + TURBO_LIST_PATH + '?' + new URLSearchParams({ query, type: 'lists' }).toString();
-  const timeoutMs = envNumber(env, 'QS_FETCH_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
+  const timeoutMs = fetchTimeoutMs(env);
   const headers = {
     'user-agent': userAgent(env),
     accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -324,7 +330,7 @@ export async function fetchTurboListMatches(opts) {
         cache: 'no-store', // never persisted, never cached
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (res.status === 200) html = await res.text();
+      if (res.status === 200) html = await readTextCapped(res);
     } catch {
       lastNetwork = true;
       continue;

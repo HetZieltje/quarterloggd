@@ -42,6 +42,9 @@ export function corsHeaders(request, env) {
     'access-control-allow-origin': origin,
     'access-control-allow-methods': ALLOWED_METHODS,
     'access-control-allow-headers': ALLOWED_HEADERS,
+    // 429 responses carry Retry-After; browser clients can only read it when
+    // it is explicitly exposed.
+    'access-control-expose-headers': 'Retry-After',
     'access-control-max-age': '86400',
     vary: 'Origin',
   };
@@ -69,7 +72,12 @@ export function jsonError(code, request, env, status = 400, extra = {}, extraHea
 export function preflight(request, env) {
   const headers = corsHeaders(request, env);
   if (!headers['access-control-allow-origin']) {
-    return new Response(null, { status: 204 });
+    // Still origin-dependent: a shared cache must not serve this answer to
+    // an allowed origin (or vice versa).
+    return new Response(null, {
+      status: 204,
+      headers: { vary: 'Origin', 'cache-control': 'no-store' },
+    });
   }
   return new Response(null, { status: 204, headers });
 }
@@ -139,4 +147,53 @@ export async function readBodyCapped(request, maxBytes) {
     offset += chunk.length;
   }
   return { ok: true, bytes };
+}
+
+// Outbound page bodies get the same treatment as inbound ones: a hostile or
+// broken upstream must never buffer unbounded HTML into the worker.
+export const MAX_PAGE_BYTES = 512 * 1024;
+
+/**
+ * Read a Response body as text under a byte cap.
+ *
+ * Response doubles without a stream (unit tests) fall back to text(). The
+ * returned text may be a truncated prefix when the cap is hit - callers treat
+ * pages as untrusted markup anyway.
+ */
+export async function readTextCapped(response, maxBytes = MAX_PAGE_BYTES) {
+  if (!response) return '';
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    return typeof response.text === 'function' ? response.text() : '';
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  // A body-read failure propagates like Response.text() would: callers decide
+  // whether it is retryable. Only hitting the cap stops early.
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const remaining = maxBytes - total;
+    if (remaining <= 0) {
+      await reader.cancel().catch(() => {});
+      break;
+    }
+    if (value.length > remaining) {
+      chunks.push(value.subarray(0, remaining));
+      total += remaining;
+      await reader.cancel().catch(() => {});
+      break;
+    }
+    chunks.push(value);
+    total += value.length;
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return new TextDecoder().decode(bytes);
 }

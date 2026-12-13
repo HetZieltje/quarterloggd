@@ -2,12 +2,12 @@
 //
 // fetch:    the router (all /v1 endpoints).
 // scheduled: the daily cron stub - purges expired challenges, used challenge
-//            rows older than 24 h, nonces older than 15 min, and stale
-//            rate-limit windows (section 9).
+//            rows older than 24 h, nonces older than 15 min, tombstones past
+//            their 90-day retention, and stale rate-limit windows (section 9).
 
 import { route } from './router.js';
 import { purgeRateLimits } from './ratelimit.js';
-import { NONCE_PURGE_MS } from './lww.js';
+import { NONCE_PURGE_MS, TOMBSTONE_RETENTION_MS } from './lww.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -24,6 +24,14 @@ export async function runCron(env, now) {
   await db
     .prepare('DELETE FROM nonces WHERE seen_at < ?')
     .bind(now - NONCE_PURGE_MS)
+    .run();
+  // Tombstones past the documented 90-day retention. A device that has not
+  // pulled within retention degrades to a full pull (lww.js shouldFullPull),
+  // so the delete can never be missed by an in-retention peer. received_at,
+  // not updated_at: retention runs from when the server accepted the delete.
+  await db
+    .prepare('DELETE FROM ratings WHERE stars = 0 AND received_at < ?')
+    .bind(now - TOMBSTONE_RETENTION_MS)
     .run();
   // Stale rate-limit windows and membership rows.
   await purgeRateLimits(db, now);

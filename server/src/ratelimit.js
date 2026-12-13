@@ -17,6 +17,10 @@ export const READ_SIGNED_PER_HOUR = 120;
 export const READ_SIGNED_USERNAMES_PER_HOUR = 30;
 export const DEVICE_REQUESTS_PER_HOUR = 600; // section 5.2 "per-device rate limits"
 export const VERIFY_PER_IP_PER_HOUR = 60; // cheap per-IP cap on /v1/verify attempts
+// Per-IP cap on signed-route requests, charged BEFORE the device lookup and
+// ECDSA verify: a flood of well-formed device ids with random signatures
+// otherwise forces both costs on every request.
+export const SIGNED_PER_IP_PER_HOUR = 1200;
 // Per-IP budget for verifies that reach the profile fetch, charged once per
 // verify's outbound batch. Each verify is capped at fetcher.MAX_FETCHES_PER_VERIFY
 // (3) fetches, so this bounds outbound Backloggd fetches at 60/hour/IP.
@@ -116,4 +120,18 @@ export async function purgeRateLimits(db, now) {
     .prepare('DELETE FROM rate_reads_seen WHERE hour_start < ?')
     .bind(now - HOUR_MS)
     .run();
+}
+
+// Opportunistic cleanup between daily crons: a flood would otherwise keep a
+// whole day of rate rows (and their membership rows) alive at once.
+const PURGE_SAMPLE_RATE = 100;
+
+/**
+ * Purge stale rate rows on roughly one request in PURGE_SAMPLE_RATE.
+ * Returns true when a purge ran (tests can inject a deterministic rand).
+ */
+export async function maybePurgeRateLimits(db, now, rand = Math.random) {
+  if (rand() >= 1 / PURGE_SAMPLE_RATE) return false;
+  await purgeRateLimits(db, now);
+  return true;
 }
