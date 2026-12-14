@@ -39,7 +39,9 @@ test('loads as a Node module and as a page script (UMD guard)', () => {
 test('validate accepts a well-formed export and normalizes it', () => {
   const result = core.validate(exportObject());
   assert.equal(result.ok, true);
-  assert.deepEqual(result.value, exportObject());
+  const expected = exportObject();
+  expected.accounts = [{ account: null, userId: null, publicId: null, ratings: expected.ratings }];
+  assert.deepEqual(result.value, expected);
   assert.deepEqual(result.warnings, []);
 });
 
@@ -124,7 +126,8 @@ test('validate hard-fails on envelopes the worker also rejects', () => {
     [[], /object/],
     ['text', /object/],
     [exportObject({ format: 'other' }), /format/],
-    [exportObject({ version: 2 }), /version/],
+    [exportObject({ version: 2 }), /accounts/],
+    [exportObject({ version: 3 }), /version/],
     [exportObject({ version: '1' }), /version/],
     [exportObject({ ratings: 'nope' }), /ratings/]
   ];
@@ -344,4 +347,92 @@ test('export -> JSON -> parse -> merge round trip', () => {
   assert.equal(parsed.ok, true);
   const merged = core.merge(parsed.value.ratings, [rating({ gameId: '2', stars: 1, updatedAt: 150 })]);
   assert.deepEqual(merged.map(r => [r.gameId, r.stars]), [['1', 4.25], ['2', 2]]);
+});
+
+// --- grouped v2 (E6 picker) ---
+function grouped(overrides) {
+  return Object.assign({
+    format: 'bgd-qs-ratings', version: 2, exportedAt: 1700000000000,
+    exportedBy: 'TestUser', extensionVersion: '2.6.0',
+    accounts: [
+      { account: 'Alice', userId: 42, publicId: 'a'.repeat(32), ratings: [rating({ gameId: '1', stars: 4.5 })] },
+      { account: 'Bob', userId: 7, publicId: 'b'.repeat(32), ratings: [rating({ gameId: '1', stars: 2 })] }
+    ]
+  }, overrides);
+}
+
+test('v2: same gameId in two groups validates; duplicate within one group fails', () => {
+  assert.equal(core.validate(grouped()).ok, true);
+  const bad = grouped();
+  bad.accounts[0].ratings.push(rating({ gameId: '1', updatedAt: 1700000000001 }));
+  const r = core.validate(bad);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /duplicate gameId 1/);
+});
+
+test('v2: total-across-groups 50000 cap (OQ7)', () => {
+  function many(n, off) {
+    const a = [];
+    for (let i = 0; i < n; i++) a.push(rating({ gameId: String(off + i) }));
+    return a;
+  }
+  const ok = grouped({ accounts: [
+    { account: 'A', userId: 1, publicId: null, ratings: many(25000, 0) },
+    { account: 'B', userId: 2, publicId: null, ratings: many(25000, 100000) }
+  ] });
+  assert.equal(core.validate(ok).ok, true);
+  const over = grouped({ accounts: [
+    { account: 'A', userId: 1, publicId: null, ratings: many(25000, 0) },
+    { account: 'B', userId: 2, publicId: null, ratings: many(25001, 100000) }
+  ] });
+  const r = core.validate(over);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /50000/);
+});
+
+test('v2: duplicate userId/publicId across groups hard-fails', () => {
+  const a = grouped();
+  a.accounts[1].userId = 42;
+  assert.match(core.validate(a).error, /duplicate userId/);
+  const b = grouped();
+  b.accounts[1].publicId = 'a'.repeat(32);
+  assert.match(core.validate(b).error, /duplicate publicId/);
+});
+
+test('v2: malformed group identity hard-fails; tombstone warns once aggregate', () => {
+  const a = grouped();
+  a.accounts[0].userId = -1;
+  assert.equal(core.validate(a).ok, false);
+  const b = grouped();
+  b.accounts[0].publicId = 'bad id!';
+  assert.equal(core.validate(b).ok, false);
+  const c = grouped();
+  c.accounts[0].ratings.push(rating({ gameId: '9', stars: 0 }));
+  c.accounts[1].ratings.push(rating({ gameId: '8', stars: 0 }));
+  const r = core.validate(c);
+  assert.equal(r.ok, true);
+  assert.equal(r.warnings.filter(w => /tombstone/.test(w)).length, 1);
+});
+
+test('v2: createExportGroups round-trip keeps per-group LWW only', () => {
+  const out = core.createExportGroups([
+    { account: 'Alice', userId: 42, publicId: 'a'.repeat(32), records: [rating({ gameId: '5', stars: 1, updatedAt: 10 }), rating({ gameId: '5', stars: 3, updatedAt: 30 })] },
+    { account: 'Bob', userId: 7, publicId: null, records: [rating({ gameId: '5', stars: 2, updatedAt: 20 })] }
+  ], { exportedBy: 'TestUser', extensionVersion: '2.6.0', now: 99 });
+  assert.equal(out.version, 2);
+  assert.equal(out.accounts.length, 2);
+  assert.equal(out.accounts[0].ratings[0].stars, 3);
+  assert.equal(out.accounts[1].ratings[0].stars, 2);
+  const parsed = core.parse(JSON.stringify(out));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.value.accounts.length, 2);
+});
+
+test('v1 file normalizes to a single-group wrapper keeping version 1', () => {
+  const r = core.validate(exportObject());
+  assert.equal(r.ok, true);
+  assert.equal(r.value.version, 1);
+  assert.equal(r.value.accounts.length, 1);
+  assert.equal(r.value.accounts[0].account, null);
+  assert.equal(r.value.accounts[0].ratings.length, 1);
 });

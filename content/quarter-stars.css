@@ -113,8 +113,9 @@
  * the bars themselves keep the site's own .bar-h styling (no new look).
  *
  * Width/left are written INLINE by the content script (it splits the column
- * and halves it per quarter). The old 35%/7.5% seam rules here never applied -
- * inline styles always win - so they were dropped: one source of truth. */
+ * per quarter): 35% wide at a 7.5% inset within each half-slot, keeping an
+ * even seam between quarters and columns. The seam lives in the inline
+ * geometry because inline styles always win over these rules. */
 .top-tooltip a[data-qs-quarters] {
   position: relative;
 }

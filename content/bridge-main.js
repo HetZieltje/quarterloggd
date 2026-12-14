@@ -156,6 +156,9 @@
     api.storageGet = function (key) { return call("storageGet", { key: String(key) }); };
     api.storageSet = function (key, value) { return call("storageSet", { key: String(key), value: value }); };
     api.storageRemove = function (key) { return call("storageRemove", { key: String(key) }); };
+    // v2.6 spike diagnostics: read-only resolved-scope/alias state (the isolated
+    // side answers only on a harness host, like `all`).
+    api.scope = function () { return call("scope", {}); };
   }
   return api;
   })();

@@ -2,6 +2,36 @@
 
 ### Added
 
+- (2.6) The scope registry now drives every storage and sync decision - the
+  rewrite the 2.5.16 foundation prepared. Each account's captures resolve
+  through its name alias to the account's stable sync scope, so the scope
+  survives a rename and never depends on a cached account string; the content
+  script reads the alias projection synchronously (no service-worker
+  round-trip) and a mid-document account switch re-inits late, migrating
+  first. The sync engine gates each push through proof, identity, index and
+  device in that order, and the import path targets the resolved scope. A
+  second machine links to the same account on token proof alone and pulls the
+  complete rating set - no fork, no fresh account (the server half already
+  shipped as server 2.5.0). Rollback follows the ladder: the registry metadata is permanently
+  reversible, the points of no return are the squat-fork downgrade and the
+  manual-combine garbage collection, and exporting before a combine is the
+  backup.
+
+- (2.6) Export and import now let you choose accounts. Export offers a
+  checkbox per account stored on this device (all checked by default) and
+  writes file format version 2, which groups ratings by account - with the
+  account's server ids when linked - instead of merging every account into one
+  list, so two accounts that rated the same game differently both survive the
+  backup; deduplication is now per account group only. Import shows one
+  checkbox per account found in the file and imports only the checked ones,
+  each into its matching account here; a single-group file (every version 1
+  file) imports automatically with no picker. Ratings for an account not
+  linked on this device are stored locally under that account and start
+  syncing once you connect it - they are never written into another account -
+  and the result line says so without blocking. An interrupted import can be
+  resumed or discarded from the options page. Exporting for an older
+  extension version: export a version 1 file before downgrading.
+
 - (2.5.17) A "Delete local data" option in Options wipes the saved ratings
   from this browser, globally or per account, removing the rating capture
   plus that account's pending sync queue and rating timestamps. It is
@@ -86,6 +116,28 @@
   the signed-in account has no binding yet.
 
 ### Fixed
+
+- (2.6) Ratings can no longer bleed from one account into another. The capture
+  scope fell back to a cached account string that could still name a previous
+  account, so after an in-document account switch one account's captures could
+  land under another account's scope. The fallback is now always the encoded
+  CURRENT username, and a resolved alias outranks any stale cache.
+
+- (2.6) The rating filter's remembered quarter no longer sticks after a fresh
+  half-star pick. Choosing the half-star floor of a bin now retires the
+  remembered quarter for that bin, and a remembered quarter revives on a later
+  sort change only when there is no fresh picker choice and no ?qs in the URL -
+  previously the remembered quarter re-took the page after the user had picked
+  the half-star floor in the same document.
+
+- (2.6) The Personal Ratings histogram's quarter bars keep their seams again.
+  Each quarter bar now holds 70% of its half-slot, centered (35% wide at a
+  7.5% inset), so adjacent quarters and columns read as separate bars with an
+  even gap instead of butt-joining into one block; the lowest column's single
+  0.5 bar uses the same 70% width, so every bar is the same pixel width. The
+  seam lives in the inline geometry, where the content script writes it, not
+  in the CSS rules that never applied. Own page and other users' pages share
+  the geometry.
 
 - (2.5.14) Render can no longer strand state, revert a committed rating, or leave a
   half-painted widget set. Every paint path in content/quarter-stars.js - renderAll and

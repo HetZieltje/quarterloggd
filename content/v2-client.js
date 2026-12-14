@@ -599,10 +599,13 @@
       // Split the column in half - left quarter on the left half, right
       // quarter on the right half - matching the hover hitbox's half split.
       bars[0].style.display = '';
-      bars[0].style.width = '50%';
-      bars[0].style.left = '0';
-      bars[1].style.width = '50%';
-      bars[1].style.left = '50%';
+      // Seam pacing (restored): each quarter bar keeps 70% of its half-slot,
+      // centered (35% wide, 7.5% inset), so adjacent quarters and columns
+      // keep an even gap instead of butt-joining into one block.
+      bars[0].style.width = '35%';
+      bars[0].style.left = '7.5%';
+      bars[1].style.width = '35%';
+      bars[1].style.left = '57.5%';
       // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
       // slot is never a rating). Its dead half used to reserve a whole
       // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
@@ -615,7 +618,8 @@
       // with the normal seams between them.
       if (n === 1) {
         col.classList.add('qs-half-col');
-        bars[0].style.width = '100%';
+        bars[0].style.width = '70%';
+        bars[0].style.left = '15%';
         bars[1].style.width = '0';
       } else {
         col.classList.remove('qs-half-col');

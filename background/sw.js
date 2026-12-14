@@ -4,7 +4,8 @@
 // The router protocol is binding for the options page (built by another agent):
 //   qs2_getSettings, qs2_setSettings {patch}, qs2_getStatus,
 //   qs2_startChallenge {username}, qs2_verify {token, carrier?},
-//   qs2_disconnect, qs2_revokeDevice {deviceId}, qs2_export, qs2_import {text},
+//   qs2_disconnect, qs2_revokeDevice {deviceId}, qs2_export {accounts?},
+//   qs2_import {text, accounts?}, qs2_listExportScopes,
 //   qs2_deleteAllRatings, qs2_deleteAccountRatings {account},
 //   qs2_getProfileRatings {username},
 //   qs2_pollList {token}, qs2_verifyPowBegin {token, carrier?},
@@ -152,6 +153,12 @@
     } catch (_) {
       status.accountsWithData = [];
     }
+    try { status.scopes = typeof store.listScopes === 'function' ? await store.listScopes() : []; }
+    catch (_) { status.scopes = []; }
+    try { status.parks = typeof store.listParked === 'function' ? await store.listParked() : []; }
+    catch (_) { status.parks = []; }
+    try { status.combineJournals = typeof store.listCombineJournals === 'function' ? await store.listCombineJournals() : []; }
+    catch (_) { status.combineJournals = []; }
     return { ok: true, status: status };
   }
 
@@ -161,7 +168,16 @@
     const settings = await store.getSettings();
     const serverUrl = settings.serverUrl;
     const kp = await identity.getKeypair();
-    const deviceId = identity.newDeviceId();
+    // Reuse the existing device credential only when the registry guards
+    // (alias + indexes + live device + freshness + no park/conflict) all
+    // agree; otherwise mint fresh. The decision is recorded on the pending
+    // record so a later audit can see why this deviceId was chosen.
+    let reuseDecision = null;
+    if (typeof store.pickReuseDevice === 'function') {
+      try { reuseDecision = await store.pickReuseDevice(username, serverUrl); } catch (_) { reuseDecision = null; }
+    }
+    const deviceId = reuseDecision && reuseDecision.reuse && reuseDecision.deviceId
+      ? reuseDecision.deviceId : identity.newDeviceId();
     const res = await http(serverUrl, '/v1/challenge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -189,6 +205,10 @@
         serverUrl: serverUrl,
         expiresAt: expiresAt,
         createdAt: now(),
+        deviceSource: reuseDecision && reuseDecision.reuse ? 'reuse' : 'fresh',
+        reuseSid: reuseDecision && reuseDecision.reuse ? (reuseDecision.sid || null) : null,
+        reuseUserId: reuseDecision && reuseDecision.reuse ? (reuseDecision.userId || null) : null,
+        reuseReason: reuseDecision ? reuseDecision.reason : 'no_alias',
       });
     });
     return {
@@ -490,34 +510,62 @@
     }
   }
 
-  async function disconnect() {
-    const active = await store.getActiveAccount();
-    let account = active;
-    // v2.4.0 session-follow: the options Disconnect button is gated on the
-    // account whose binding drives sync - the reported session's account - so
-    // clear THAT binding, not a stale active pointer to another remembered
-    // account. No session reported keeps the legacy active-account target.
+  // Target resolution for disconnect/revoke: proof (for the signed-in
+  // session name) -> active_scope -> legacy active_account -> surfaced
+  // error. The session NAME alone never selects a device.
+  async function resolveProofTarget() {
     const session = await store.getSession();
-    if (session && session.signedIn && session.username) {
-      const devices = await store.listDevices();
-      let encoded = null;
-      try { encoded = encodeURIComponent(session.username); } catch (_) { /* no match */ }
-      const match = devices.find(function (d) {
-        return d.username === session.username || (encoded !== null && d.account === encoded);
-      });
-      if (match) account = match.account;
+    if (session && session.signedIn && session.username && typeof store.getProof === 'function') {
+      let proof = null;
+      try { proof = await store.getProof(session.username); } catch (_) { proof = null; }
+      if (proof && Number.isSafeInteger(Number(proof.userId)) && Number(proof.userId) > 0) {
+        if (typeof store.findDeviceByIdentity === 'function') {
+          let found = null;
+          try { found = await store.findDeviceByIdentity(proof); } catch (_) { found = null; }
+          if (found && found.sid) return { account: found.sid, proof: proof };
+        }
+        const devices = await store.listDevices();
+        const match = devices.filter(function (d) {
+          return Number(d.userId) === Number(proof.userId) &&
+            (!proof.publicId || !d.publicId || d.publicId === proof.publicId);
+        })[0];
+        if (match) return { account: match.account, proof: proof };
+      }
     }
-    const device = account ? await store.getDevice(account) : null;
+    if (typeof store.getActiveScope === 'function') {
+      let sid = null;
+      try { sid = await store.getActiveScope(); } catch (_) { sid = null; }
+      if (sid) return { account: sid, proof: null };
+    }
+    const legacy = await store.getActiveAccount();
+    if (legacy) return { account: legacy, proof: null };
+    return { account: null, proof: null };
+  }
+
+  async function disconnect() {
+    const resolved = await resolveProofTarget();
+    let account = resolved.account;
+    if (!account) return { ok: false, error: 'not_bound' };
+    const device = await store.getDevice(account);
     let revokeFailed = false;
+    let parkedId = null;
     if (device) {
-      // Best effort: revoke this device server-side too, but a local
-      // disconnect must still succeed when the server is unreachable.
+      // Park verbatim BEFORE the slot is cleared: the park is the only
+      // revocable handle if the revoke below fails or the SW dies.
+      if (typeof store.parkDevice === 'function') {
+        try {
+          const park = await store.parkDevice(account, 'disconnect');
+          if (park && device.deviceId) parkedId = device.deviceId;
+        } catch (_) { /* clear+revoke proceeds; surfaced below if revoke fails */ }
+      }
       try {
         const res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(device.deviceId));
-        // A 401 revoked/unknown means the credential is already dead.
         const alreadyDead = res && res.status === 401 && res.json &&
           (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
         revokeFailed = !(res && res.ok) && !alreadyDead;
+        if (!revokeFailed && parkedId && typeof store.removePark === 'function') {
+          await store.removePark(parkedId).catch(function () {});
+        }
       } catch (_) {
         revokeFailed = true;
       }
@@ -525,13 +573,21 @@
     // Under the pending lock so an in-flight verify cannot adopt this binding
     // (or clear a newer challenge) after the disconnect clears it.
     await store.withPendingLock(async function () {
-      if (account) await store.clearDevice(account);
-      if (active === account) await store.setActiveAccount(null);
+      if (typeof store.clearBindingLocal === 'function') {
+        await store.clearBindingLocal(account);
+      } else {
+        if (account) await store.clearDevice(account);
+      }
+      // Legacy installs carry no active_scope, so clearBindingLocal leaves
+      // the legacy pointer behind; clear it when it named this account.
+      if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
       await store.clearPending();
     });
+    if (device && resolved.proof && typeof store.clearProof === 'function') {
+      const uname = resolved.proof.username || device.username;
+      if (uname) await store.clearProof(uname).catch(function () {});
+    }
     if (revokeFailed) {
-      // The local disconnect still happened, but the server-side credential is
-      // live: surface that instead of silently claiming a full disconnect.
       await store.setLastError('disconnect_revoke_failed');
     }
     await engine.refreshMode();
@@ -547,13 +603,45 @@
     // a caller-supplied account: otherwise a compromised caller could ask
     // device A to revoke device B (and the local cleanup would target A).
     const devices = await store.listDevices();
-    const device = devices.find(function (d) { return d.deviceId === deviceId; }) || null;
+    let device = devices.find(function (d) { return d.deviceId === deviceId; }) || null;
+    let parked = null;
+    if (!device && typeof store.listParked === 'function') {
+      const parks = await store.listParked();
+      parked = parks.find(function (pk) { return pk.deviceId === deviceId; }) || null;
+      if (parked && parked.record) device = Object.assign({ account: parked.sid }, parked.record);
+    }
     if (!device) return { ok: false, error: 'not_bound' };
     const account = device.account;
-    const res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId));
+    // A parked device can only be revoked by a surviving same-identity
+    // device on the same server (the parked keypair may be gone); a live
+    // device signs its own revocation.
+    let signer = device;
+    if (parked) {
+      signer = devices.filter(function (d) {
+        return d.deviceId !== deviceId && Number(d.userId) === Number(device.userId) &&
+          d.serverUrl === device.serverUrl;
+      })[0] || null;
+      if (!signer) return { ok: false, error: 'not_bound' };
+    }
+    const res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId));
     if (!res.ok) return { ok: false, error: apiError(res, 'revoke_failed') };
-    await store.clearDevice(account);
-    if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
+    if (parked) {
+      await store.removePark(deviceId).catch(function () {});
+    } else if (typeof store.clearBindingLocal === 'function') {
+      await store.clearBindingLocal(account);
+    } else {
+      await store.clearDevice(account);
+      if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
+    }
+    // Clear the proof that matched this device's identity, if any name has one.
+    if (device.username && typeof store.clearProof === 'function') {
+      let proof = null;
+      try { proof = await store.getProof(device.username); } catch (_) { proof = null; }
+      if (proof && Number(proof.userId) === Number(device.userId) &&
+          (!proof.publicId || !device.publicId || proof.publicId === device.publicId)) {
+        await store.clearProof(device.username).catch(function () {});
+      }
+    }
     await engine.refreshMode();
     return { ok: true };
   }
@@ -576,13 +664,27 @@
     return { ok: true, deleted: deleted };
   }
 
-  async function exportRatings() {
-    // Export works in every storage mode (architecture section 6.2): every
-    // known account (bound devices plus unscoped V1 entries) merged LWW
-    // per game, regardless of which account is active. A bound active
-    // account no longer narrows the export to itself - every scope that
-    // has stars on this install is collected.
-    const account = await store.getActiveAccount();
+  function validExportUserId(v) {
+    if (typeof v === 'boolean' || v === null || v === undefined) return null;
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  function validExportPublicId(v) {
+    return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+  }
+  function decodeScopeLabel(acct) {
+    try { return decodeURIComponent(acct); } catch (_) { return acct; }
+  }
+  function encScope(name) {
+    try { return encodeURIComponent(name); } catch (_) { return name; }
+  }
+  function accountLabelFor(acct, dev) {
+    if (!acct) return null;
+    if (dev && typeof dev.username === 'string' && dev.username) return dev.username;
+    return decodeScopeLabel(acct);
+  }
+
+  async function listExportScopes() {
     const accounts = [];
     const all = await store.get(null);
     Object.keys(all).forEach(function (k) {
@@ -590,47 +692,81 @@
       if (!parsed) return;
       if (accounts.indexOf(parsed.account) === -1) accounts.push(parsed.account);
     });
-    const best = new Map();
-    let skippedNoTimestamp = 0;
+    const scopes = [];
     for (const acct of accounts) {
       const stars = await store.listStars(acct);
+      const dev = acct ? await store.getDevice(acct) : null;
+      scopes.push({
+        account: acct,
+        count: Object.keys(stars).length,
+        hasDevice: !!dev,
+        usernameHint: acct ? accountLabelFor(acct, dev) : '',
+        userId: dev ? validExportUserId(dev.userId) : null,
+        publicId: dev ? validExportPublicId(dev.publicId) : null,
+      });
+    }
+    return { ok: true, scopes: scopes };
+  }
+
+  async function exportRatings(msg) {
+    const requested = (msg && Array.isArray(msg.accounts) && msg.accounts.length)
+      ? msg.accounts.filter(function (a) { return typeof a === 'string'; })
+      : null;
+    let account = null;
+    if (typeof store.getActiveScope === 'function') {
+      try { account = await store.getActiveScope(); } catch (_) { account = null; }
+    }
+    if (!account) account = await store.getActiveAccount();
+    const accounts = [];
+    const all = await store.get(null);
+    Object.keys(all).forEach(function (k) {
+      const parsed = store.parseStarsKey(k);
+      if (!parsed) return;
+      if (accounts.indexOf(parsed.account) === -1) accounts.push(parsed.account);
+    });
+    const groups = [];
+    const flat = [];
+    let skippedNoTimestamp = 0;
+    for (const acct of (requested || accounts)) {
+      if (requested && accounts.indexOf(acct) === -1) continue;
+      const stars = await store.listStars(acct);
+      const seen = new Map();
       for (const gameId of Object.keys(stars)) {
         const value = Number(stars[gameId]);
         if (!Number.isFinite(value) || value <= 0 || value > 5) continue;
         const meta = await store.getMeta(acct, gameId);
-        const updatedAt = meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0
-          ? meta.updatedAt
-          : 0;
-        if (updatedAt <= 0) {
-          // Without a provenance stamp the server and stricter importers
-          // reject the record; exporting a fabricated 0 would bake the
-          // problem into the file. Surface the skip instead.
-          skippedNoTimestamp++;
-          continue;
-        }
-        const prev = best.get(gameId);
-        if (!prev || updatedAt > prev.updatedAt) {
-          best.set(gameId, { gameId: gameId, stars: value, updatedAt: updatedAt });
-        }
+        const updatedAt = meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0 ? meta.updatedAt : 0;
+        if (updatedAt <= 0) { skippedNoTimestamp++; continue; }
+        const prev = seen.get(gameId);
+        if (!prev || updatedAt > prev.updatedAt) seen.set(gameId, { gameId: gameId, stars: value, updatedAt: updatedAt });
       }
+      if (!seen.size) continue;
+      const dev = acct ? await store.getDevice(acct) : null;
+      const ratings = Array.from(seen.values());
+      flat.push.apply(flat, ratings);
+      groups.push({
+        account: acct ? accountLabelFor(acct, dev) : null,
+        userId: dev ? validExportUserId(dev.userId) : null,
+        publicId: dev ? validExportPublicId(dev.publicId) : null,
+        ratings: ratings,
+      });
     }
-    const ratings = Array.from(best.values());
-    const device = account ? await store.getDevice(account) : null;
+    let device = account ? await store.getDevice(account) : null;
+    if (!device && account && typeof store.listDevices === 'function') {
+      // Fork-sid devices: active_account may still name the bare username
+      // while the device lives at u:<id>; match by device username.
+      const devices = await store.listDevices();
+      device = devices.find(function (d) { return d.username === account || d.username === decodeScopeLabel(account); }) || null;
+    }
     const extensionVersion = chromeApi && chromeApi.runtime && chromeApi.runtime.getManifest
-      ? chromeApi.runtime.getManifest().version
-      : null;
+      ? chromeApi.runtime.getManifest().version : null;
     const data = {
-      format: 'bgd-qs-ratings',
-      version: 1,
-      exportedAt: now(),
+      format: 'bgd-qs-ratings', version: 2, exportedAt: now(),
       exportedBy: device ? device.username : null,
-      extensionVersion: extensionVersion,
-      ratings: ratings,
+      extensionVersion: extensionVersion, accounts: groups,
     };
-    // v2-e2e finding (stub): the options page reads response.text / response.ratings
-    // (see options.js), not {data,json} - expose both shapes.
     const json = JSON.stringify(data, null, 2);
-    return { ok: true, data: data, json: json, text: json, ratings: ratings, skippedNoTimestamp: skippedNoTimestamp };
+    return { ok: true, data: data, json: json, text: json, ratings: flat, accounts: groups, skippedNoTimestamp: skippedNoTimestamp };
   }
 
   function validImportStars(value) {
@@ -643,48 +779,162 @@
     return n;
   }
 
+  function hintsConflict(aUser, aPub, bUser, bPub) {
+    if (aUser !== null && bUser !== null && aUser !== bUser) return true;
+    if (aPub !== null && bPub !== null && aPub !== bPub) return true;
+    return false;
+  }
+  function pubsCompatible(a, b) { return a === null || b === null || a === b; }
+
+  async function resolveLegacyTarget() {
+    let account = '';
+    if (typeof store.getActiveScope === 'function') {
+      try { account = (await store.getActiveScope()) || ''; } catch (_) { account = ''; }
+    }
+    if (!account) account = (await store.getActiveAccount()) || '';
+    if (!account && typeof store.resolveScope === 'function') {
+      const session = await store.getSession();
+      if (session && session.signedIn && session.username) {
+        try {
+          const resolved = await store.resolveScope(session.username, { create: false });
+          if (resolved && resolved.sid) account = resolved.sid;
+        } catch (_) { /* fall through */ }
+      }
+    }
+    return account;
+  }
+
+  async function resolveImportTarget(group) {
+    const gUser = validExportUserId(group.userId);
+    const gPub = validExportPublicId(group.publicId);
+    const label = typeof group.account === 'string' && group.account ? group.account : null;
+    if (!label && !gUser && !gPub) return { target: await resolveLegacyTarget(), reason: 'local' };
+    let conflict = false;
+    if (gPub && typeof store.getPubScope === 'function') {
+      let e = null; try { e = await store.getPubScope(gPub); } catch (_) { e = null; }
+      if (e && e.sid) {
+        const dev = await store.getDevice(e.sid);
+        if (!dev || !hintsConflict(gUser, gPub, validExportUserId(dev.userId), validExportPublicId(dev.publicId))) {
+          return { target: e.sid, reason: 'publicId', entry: e };
+        }
+        conflict = true;
+      }
+    }
+    if (gUser && typeof store.getUidScope === 'function') {
+      let e = null; try { e = await store.getUidScope(gUser); } catch (_) { e = null; }
+      if (e && e.sid) {
+        const dev = await store.getDevice(e.sid);
+        if (pubsCompatible(validExportPublicId(e.publicId), gPub) &&
+            (!dev || !hintsConflict(gUser, gPub, validExportUserId(dev.userId), validExportPublicId(dev.publicId)))) {
+          return { target: e.sid, reason: 'userId', entry: e };
+        }
+        conflict = true;
+      }
+    }
+    let alias = null;
+    if (label && typeof store.getScopeByName === 'function') {
+      try { alias = await store.getScopeByName(label); } catch (_) { alias = null; }
+    }
+    if (alias && alias.sid && !hintsConflict(gUser, gPub, validExportUserId(alias.userId), validExportPublicId(alias.publicId))) {
+      return { target: alias.sid, reason: 'alias', entry: alias };
+    }
+    if (alias && alias.sid && hintsConflict(gUser, gPub, validExportUserId(alias.userId), validExportPublicId(alias.publicId))) conflict = true;
+    if (!alias && !conflict && label) return { target: encScope(label), reason: (gUser || gPub) ? 'local' : 'name-fallback' };
+    if (conflict && (gUser || gPub)) {
+      return { target: 'u:' + (gPub || String(gUser)), reason: 'fork' };
+    }
+    if (!alias && !label && (gUser || gPub)) return { target: 'u:' + (gPub || String(gUser)), reason: 'fork' };
+    if (alias && alias.sid) return { target: alias.sid, reason: 'local', entry: alias, conflict: true };
+    if (label) return { target: encScope(label), reason: 'name-fallback' };
+    return { target: await resolveLegacyTarget(), reason: 'local' };
+  }
+
+  async function writeAliasHintIfNew(group, target, entry) {
+    if (!target || entry) return;
+    const label = typeof group.account === 'string' && group.account ? group.account : null;
+    if (!label || typeof store.getScopeByName !== 'function' || typeof store.set !== 'function') return;
+    let existing = null;
+    try { existing = await store.getScopeByName(label); } catch (_) { existing = null; }
+    if (existing) return;
+    let nk = null;
+    try { nk = encodeURIComponent(label.toLowerCase()); } catch (_) { return; }
+    const batch = {};
+    batch['bgd_qs2_scope_' + nk] = {
+      sid: target, userId: validExportUserId(group.userId),
+      publicId: validExportPublicId(group.publicId), username: label, at: now(),
+    };
+    await store.set(batch);
+  }
+
+  function groupStructurallyValid(g) {
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return false;
+    if (!(g.account === null || g.account === undefined || typeof g.account === 'string')) return false;
+    if (!(g.userId === null || g.userId === undefined || validExportUserId(g.userId) !== null)) return false;
+    if (!(g.publicId === null || g.publicId === undefined || validExportPublicId(g.publicId) !== null)) return false;
+    return Array.isArray(g.ratings);
+  }
+
   async function importRatings(msg) {
     const text = msg && msg.text;
     if (typeof text !== 'string' || !text.trim()) return { ok: false, error: 'invalid_import' };
     let data = null;
     try { data = JSON.parse(text); } catch (_) { return { ok: false, error: 'invalid_json' }; }
-    if (!data || data.format !== 'bgd-qs-ratings' || data.version !== 1 || !Array.isArray(data.ratings)) {
-      return { ok: false, error: 'invalid_format' };
+    if (!data || data.format !== 'bgd-qs-ratings') return { ok: false, error: 'invalid_format' };
+    let groups = null;
+    if (data.version === 1) {
+      if (!Array.isArray(data.ratings)) return { ok: false, error: 'invalid_format' };
+      groups = [{ account: null, userId: null, publicId: null, ratings: data.ratings }];
+    } else if (data.version === 2) {
+      if (!Array.isArray(data.accounts) || !data.accounts.length) return { ok: false, error: 'invalid_format' };
+      groups = data.accounts;
+    } else return { ok: false, error: 'invalid_format' };
+    let selected = null;
+    if (msg && Array.isArray(msg.accounts) && msg.accounts.length) {
+      selected = [];
+      msg.accounts.forEach(function (i) {
+        if (typeof i === 'number' && Number.isInteger(i) && i >= 0 && i < groups.length && selected.indexOf(i) === -1) selected.push(i);
+      });
+    } else selected = groups.map(function (_, i) { return i; });
+    for (const idx of selected) {
+      if (!groupStructurallyValid(groups[idx])) return { ok: false, error: 'invalid_format' };
     }
-    // Import works without a bound account too (local mode): unscoped V1
-    // stars are the target then. Values imported in local mode are pushed
-    // later by the pull's re-queue path once sync is enabled again.
-    const account = (await store.getActiveAccount()) || '';
-    const device = account ? await store.getDevice(account) : null;
-    const deviceId = device ? device.deviceId : 'import';
     const settings = await store.getSettings();
-    let imported = 0;
-    let skipped = 0;
-    for (const rec of data.ratings) {
-      const gameId = rec && rec.gameId !== undefined && rec.gameId !== null ? String(rec.gameId) : '';
-      const stars = rec ? validImportStars(rec.stars) : null;
-      const rawAt = rec ? Number(rec.updatedAt) : NaN;
-      // updatedAt must be a positive stamp: the server rejects 0, so
-      // accepting it here would create a queue entry that can never push.
-      if (!/^\d{1,12}$/.test(gameId) || stars === null || !Number.isFinite(rawAt) || rawAt <= 0) {
-        skipped++;
-        continue;
+    let totalImported = 0; let totalSkipped = 0;
+    const outGroups = [];
+    for (const idx of selected) {
+      const group = groups[idx];
+      const resolved = await resolveImportTarget(group);
+      const target = resolved.target;
+      const device = target ? await store.getDevice(target) : null;
+      const linked = !!device;
+      const deviceId = device ? device.deviceId : 'import';
+      await writeAliasHintIfNew(group, target, resolved.entry);
+      let imported = 0; let skipped = 0;
+      for (const rec of group.ratings) {
+        const gameId = rec && rec.gameId !== undefined && rec.gameId !== null ? String(rec.gameId) : '';
+        const stars = rec ? validImportStars(rec.stars) : null;
+        const rawAt = rec ? Number(rec.updatedAt) : NaN;
+        if (!/^\d{1,12}$/.test(gameId) || stars === null || !Number.isFinite(rawAt) || rawAt <= 0) { skipped++; continue; }
+        const updatedAt = Math.min(rawAt, now());
+        const meta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: null };
+        const local = await store.getMeta(target, gameId);
+        if (!engine.isNewer(meta, local)) { skipped++; continue; }
+        await store.apply(target, gameId, stars, meta);
+        if (settings.storageMode === 'sync' && linked) {
+          const queued = await store.upsertQueue(target, gameId, { stars: stars, updatedAt: updatedAt, deviceId: deviceId }, QUEUE_CAP);
+          if (!queued.ok) await store.setLastError('queue_full');
+        }
+        imported++;
       }
-      // Import honors updatedAt (LWW) so it can never fabricate a timestamp
-      // that clobbers a newer local value.
-      const updatedAt = Math.min(rawAt, now());
-      const meta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: null };
-      const local = await store.getMeta(account, gameId);
-      if (!engine.isNewer(meta, local)) { skipped++; continue; }
-      await store.apply(account, gameId, stars, meta);
-      if (settings.storageMode === 'sync') {
-        const queued = await store.upsertQueue(account, gameId, { stars: stars, updatedAt: updatedAt, deviceId: deviceId }, QUEUE_CAP);
-        if (!queued.ok) await store.setLastError('queue_full');
-      }
-      imported++;
+      totalImported += imported; totalSkipped += skipped;
+      outGroups.push({
+        account: (typeof group.account === 'string' && group.account) ? group.account : null,
+        target: target, linked: linked, reason: resolved.reason,
+        imported: imported, skipped: skipped,
+      });
     }
-    if (imported) engine.scheduleDrain(0);
-    return { ok: true, imported: imported, skipped: skipped };
+    if (totalImported) engine.scheduleDrain(0);
+    return { ok: true, groups: outGroups, imported: totalImported, skipped: totalSkipped };
   }
 
   function sanitizeProfileRating(rec) {
@@ -777,15 +1027,60 @@
   // Turbo navigations re-report the unchanged pair and must stay cheap.
   const SESSION_USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
+  const PROOF_READ_TTL_MS = 15 * 60 * 1000;
+  // Anonymous read-tier refresh of the proof for the signed-in name only
+  // (username leaves the browser, never a cookie). A positive uid writes
+  // source:'read'; a 404 or failure never clears an existing bind proof.
+  async function refreshSessionProof(username) {
+    if (!username || !SESSION_USERNAME_RE.test(username)) return;
+    try {
+      const settings = await store.getSettings();
+      const res = await http(settings.serverUrl, '/v1/users/' + encodeURIComponent(username) + '/ratings', { method: 'GET' });
+      if (!res || res.status === 404 || !res.ok) return;
+      const userId = res.json && Number(res.json.userId);
+      if (!Number.isSafeInteger(userId) || userId <= 0) return;
+      const publicId = res.json && typeof res.json.publicId === 'string' && res.json.publicId ? res.json.publicId : null;
+      if (typeof store.setProof !== 'function') return;
+      await store.setProof({
+        userId: userId, publicId: publicId, username: username, at: now(), source: 'read',
+      });
+    } catch (_) { /* proof refresh is best-effort */ }
+  }
+
   async function sessionReport(msg, sender) {
     if (!sender || !sender.tab) return { ok: false, error: 'invalid_sender' };
     const signedIn = !!(msg && msg.signedIn === true);
     const raw = msg && typeof msg.username === 'string' ? msg.username : '';
     const username = signedIn && SESSION_USERNAME_RE.test(raw) ? raw : null;
     const prev = await store.getSession();
-    await store.setSession({ username: username, signedIn: signedIn, at: now() });
+    // sid is an SW-resolved display hint only (never a gate input): resolve
+    // the session name through the alias without creating one.
+    let sidHint = null;
+    if (username && typeof store.resolveScope === 'function') {
+      try {
+        const resolved = await store.resolveScope(username, { create: false });
+        sidHint = resolved && resolved.source === 'alias' && resolved.sid ? resolved.sid : null;
+      } catch (_) { sidHint = null; }
+    }
+    await store.setSession({ username: username, signedIn: signedIn, at: now(), sid: sidHint });
     const changed = !prev || prev.signedIn !== signedIn ||
       (prev.username || null) !== (username || null);
+    // Refresh the proof on a pair change, a missing/expired proof, or a
+    // signed-in activation whose proof is older than the read TTL (even a
+    // bind proof) so a rename/squat is detected promptly. 404-safe inside.
+    if (signedIn && username) {
+      let needRefresh = changed;
+      if (!needRefresh && typeof store.getProof === 'function') {
+        try {
+          const proof = await store.getProof(username);
+          if (!proof) needRefresh = true;
+          else if (now() - proof.at >= PROOF_READ_TTL_MS) needRefresh = true;
+        } catch (_) { needRefresh = true; }
+      } else if (!needRefresh) {
+        needRefresh = true;
+      }
+      if (needRefresh) refreshSessionProof(username).catch(function () {});
+    }
     await engine.onSessionChanged(changed);
     return { ok: true };
   }
@@ -811,6 +1106,114 @@
     return !sender.tab;
   }
 
+  async function previewCombine(msg) {
+    const srcSid = msg && msg.srcSid; const dstSid = msg && msg.dstSid;
+    if (typeof srcSid !== 'string' || !srcSid || typeof dstSid !== 'string' || !dstSid) {
+      return { ok: false, error: 'combine_not_found' };
+    }
+    if (typeof store.previewCombine !== 'function') return { ok: false, error: 'combine_not_found' };
+    const plan = await store.previewCombine(srcSid, dstSid);
+    if (plan && plan.error) return { ok: false, error: plan.error };
+    return { ok: true, plan: plan };
+  }
+
+  async function combineScopes(msg) {
+    const srcSid = msg && msg.srcSid; const dstSid = msg && msg.dstSid;
+    if (msg && msg.discard === true) {
+      if (typeof srcSid !== 'string' || !srcSid || typeof store.discardCombine !== 'function') {
+        return { ok: false, error: 'combine_not_found' };
+      }
+      const discarded = await store.discardCombine(srcSid);
+      if (discarded && discarded.error) return { ok: false, error: discarded.error };
+      return { ok: true, result: discarded };
+    }
+    if (msg && msg.resume === true) {
+      if (typeof srcSid !== 'string' || !srcSid || typeof store.resumeCombine !== 'function') {
+        return { ok: false, error: 'combine_not_found' };
+      }
+      engine.disableSync();
+      try {
+        const resumed = await store.resumeCombine(srcSid, {
+          revokeParked: async function (parkRecord, signer) {
+            const res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(parkRecord.deviceId));
+            return !!(res && res.ok) || (res && res.status === 401 && res.json &&
+              (res.json.error === 'revoked_device' || res.json.error === 'unknown_device'));
+          },
+        });
+        if (resumed && resumed.error) return { ok: false, error: resumed.error };
+        return { ok: true, result: resumed };
+      } finally {
+        await engine.refreshMode();
+      }
+    }
+    if (typeof srcSid !== 'string' || !srcSid || typeof dstSid !== 'string' || !dstSid) {
+      return { ok: false, error: 'combine_not_found' };
+    }
+    if (msg && msg.confirm !== true) return { ok: false, error: 'combine_plan_stale' };
+    if (typeof store.previewCombine !== 'function' || typeof store.executeCombine !== 'function') {
+      return { ok: false, error: 'combine_not_found' };
+    }
+    const plan = await store.previewCombine(srcSid, dstSid);
+    if (plan && plan.error) return { ok: false, error: plan.error };
+    engine.disableSync();
+    try {
+      const result = await store.withRegistryLock(function () {
+        return store.executeCombine(plan, {
+          revokeParked: async function (parkRecord, signer) {
+            const res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(parkRecord.deviceId));
+            return !!(res && res.ok) || (res && res.status === 401 && res.json &&
+              (res.json.error === 'revoked_device' || res.json.error === 'unknown_device'));
+          },
+        });
+      });
+      return { ok: true, result: result };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err).indexOf('combine_') === 0 ? String(err.message) : 'combine_failed' };
+    } finally {
+      await engine.refreshMode();
+    }
+  }
+
+  async function retryParkedRevoke(msg) {
+    const deviceId = msg && msg.deviceId;
+    if (typeof deviceId !== 'string' || !deviceId || typeof store.listParked !== 'function') {
+      return { ok: false, error: 'not_bound' };
+    }
+    const parks = await store.listParked();
+    const park = parks.find(function (pk) { return pk.deviceId === deviceId; }) || null;
+    if (!park || !park.record) return { ok: false, error: 'not_bound' };
+    let signer = null;
+    if (park.reason === 'disconnect') signer = park.record;
+    else {
+      const devices = await store.listDevices();
+      signer = devices.filter(function (d) {
+        return Number(d.userId) === Number(park.record.userId) &&
+          d.serverUrl === park.record.serverUrl && d.deviceId !== deviceId;
+      })[0] || null;
+    }
+    if (!signer) return { ok: false, error: 'not_bound' };
+    const res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId));
+    const alreadyDead = res && res.status === 401 && res.json &&
+      (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
+    if (!((res && res.ok) || alreadyDead)) {
+      if (typeof store.updateParkAttempt === 'function') {
+        await store.updateParkAttempt(deviceId, { lastError: apiError(res, 'revoke_failed') }).catch(function () {});
+      }
+      return { ok: false, error: apiError(res, 'revoke_failed') };
+    }
+    if (typeof store.removePark === 'function') await store.removePark(deviceId);
+    return { ok: true };
+  }
+
+  async function forgetParked(msg) {
+    const deviceId = msg && msg.deviceId;
+    if (typeof deviceId !== 'string' || !deviceId || typeof store.removePark !== 'function') {
+      return { ok: false, error: 'invalid_device_id' };
+    }
+    await store.removePark(deviceId);
+    return { ok: true };
+  }
+
   async function handle(msg, sender) {
     const type = msg && msg.type;
     if (!isExtensionSender(sender) && !CONTENT_SCRIPT_TYPES[type]) {
@@ -831,13 +1234,18 @@
         case 'qs2_revokeDevice': return await revokeDevice(msg);
         case 'qs2_deleteAllRatings': return await deleteAllRatings();
         case 'qs2_deleteAccountRatings': return await deleteAccountRatings(msg);
-        case 'qs2_export': return await exportRatings();
+        case 'qs2_export': return await exportRatings(msg);
+        case 'qs2_listExportScopes': return await listExportScopes();
         case 'qs2_import': return await importRatings(msg);
         case 'qs2_getProfileRatings': return await getProfileRatings(msg);
         case 'qs2_pollList': return await pollList(msg);
         case 'qs2_verifyPowBegin': return await verifyPowBegin(msg);
         case 'qs2_verifyPowSolve': return await verifyPowSolve(msg);
         case 'qs2_verifyPowComplete': return await verifyPowComplete(msg);
+        case 'qs2_previewCombine': return await previewCombine(msg);
+        case 'qs2_combineScopes': return await combineScopes(msg);
+        case 'qs2_retryParkedRevoke': return await retryParkedRevoke(msg);
+        case 'qs2_forgetParked': return await forgetParked(msg);
         default: return { ok: false, error: 'unknown_type' };
       }
     } catch (err) {

@@ -45,6 +45,8 @@
 
   var FORMAT = 'bgd-qs-ratings';
   var VERSION = 1;
+  var VERSION_GROUPED = 2;
+  var PUBLIC_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
   var MAX_RATINGS = 50000;
   var GAME_ID_RE = /^[0-9]{1,12}$/;
   var MAX_TITLE_LENGTH = 4096;
@@ -115,13 +117,24 @@
    * { ok: false, error }. Hard failures are reserved for what the worker
    * rejects or what a backup must never contain; everything the worker would
    * still import becomes a warning. */
-  function validate(data) {
-    if (!isPlainObject(data)) return fail('export must be a JSON object');
-    if (data.format !== FORMAT) return fail("format must be '" + FORMAT + "'");
-    if (data.version !== VERSION) return fail('version must be ' + VERSION);
-    var warnings = [];
-    // The worker ignores these three envelope fields entirely, so a missing or
-    // odd value cannot stop an import - warn and keep what is usable.
+  function validateRatings(list, where) {
+    var seen = Object.create(null);
+    var ratings = [];
+    var tombstones = 0;
+    for (var i = 0; i < list.length; i++) {
+      var result = normalizeRecord(list[i], where + '[' + i + ']', true);
+      if (!result.ok) return result;
+      if (seen[result.value.gameId]) {
+        return fail(where + '[' + i + ']: duplicate gameId ' + result.value.gameId);
+      }
+      seen[result.value.gameId] = true;
+      if (result.tombstone) tombstones++;
+      ratings.push(result.value);
+    }
+    return { ok: true, ratings: ratings, tombstones: tombstones };
+  }
+
+  function validateEnvelope(data, warnings) {
     var exportedAt = 0;
     if (isPositiveInteger(data.exportedAt)) exportedAt = data.exportedAt;
     else warnings.push('exportedAt is missing or not a positive integer (the worker ignores it)');
@@ -141,6 +154,74 @@
     } else {
       warnings.push('extensionVersion is missing or not a string (the worker ignores it)');
     }
+    return { exportedAt: exportedAt, exportedBy: exportedBy, extensionVersion: extensionVersion };
+  }
+
+  function validateGrouped(data, env, warnings) {
+    if (!Array.isArray(data.accounts)) return fail('accounts must be an array');
+    if (!data.accounts.length) return fail('accounts must not be empty');
+    var groups = [];
+    var total = 0;
+    var tombstones = 0;
+    var seenUsers = Object.create(null);
+    var seenPubs = Object.create(null);
+    for (var g = 0; g < data.accounts.length; g++) {
+      var raw = data.accounts[g];
+      var where = 'accounts[' + g + ']';
+      if (!isPlainObject(raw)) return fail(where + ': not an object');
+      var account = raw.account === undefined ? null : raw.account;
+      if (account !== null && (typeof account !== 'string' || account.length > MAX_EXPORTED_BY_LENGTH)) {
+        return fail(where + ': account must be a string or null');
+      }
+      var userId = raw.userId === undefined ? null : raw.userId;
+      if (userId !== null && !isPositiveInteger(userId)) {
+        return fail(where + ': userId must be a positive integer or null');
+      }
+      var publicId = raw.publicId === undefined ? null : raw.publicId;
+      if (publicId !== null && (typeof publicId !== 'string' || !PUBLIC_ID_RE.test(publicId))) {
+        return fail(where + ': publicId is malformed');
+      }
+      if (userId !== null && seenUsers[userId]) return fail(where + ': duplicate userId ' + userId + ' across groups');
+      if (publicId !== null && seenPubs[publicId]) return fail(where + ': duplicate publicId across groups');
+      if (userId !== null) seenUsers[userId] = true;
+      if (publicId !== null) seenPubs[publicId] = true;
+      if (!Array.isArray(raw.ratings)) return fail(where + '.ratings must be an array');
+      total += raw.ratings.length;
+      if (total > MAX_RATINGS) return fail('ratings exceeds the ' + MAX_RATINGS + ' entry cap');
+      var checked = validateRatings(raw.ratings, where + '.ratings');
+      if (!checked.ok) return checked;
+      tombstones += checked.tombstones;
+      groups.push({ account: account, userId: userId, publicId: publicId, ratings: checked.ratings });
+    }
+    if (tombstones) {
+      warnings.push(tombstones + ' tombstone record' + (tombstones === 1 ? '' : 's') +
+        ' (stars 0) clear ratings on import');
+    }
+    var flat = [];
+    groups.forEach(function (group) { flat = flat.concat(group.ratings); });
+    return {
+      ok: true, warnings: warnings,
+      value: {
+        format: FORMAT, version: VERSION_GROUPED,
+        exportedAt: env.exportedAt, exportedBy: env.exportedBy,
+        extensionVersion: env.extensionVersion,
+        accounts: groups, ratings: flat
+      }
+    };
+  }
+
+  function validate(data) {
+    if (!isPlainObject(data)) return fail('export must be a JSON object');
+    if (data.format !== FORMAT) return fail("format must be '" + FORMAT + "'");
+    if (data.version !== VERSION && data.version !== VERSION_GROUPED) {
+      return fail('version must be ' + VERSION + ' or ' + VERSION_GROUPED);
+    }
+    var warnings = [];
+    var env = validateEnvelope(data, warnings);
+    if (data.version === VERSION_GROUPED) return validateGrouped(data, env, warnings);
+    var exportedAt = env.exportedAt;
+    var exportedBy = env.exportedBy;
+    var extensionVersion = env.extensionVersion;
     if (!Array.isArray(data.ratings)) return fail('ratings must be an array');
     if (data.ratings.length > MAX_RATINGS) {
       return fail('ratings exceeds the ' + MAX_RATINGS + ' entry cap');
@@ -173,7 +254,10 @@
         exportedAt: exportedAt,
         exportedBy: exportedBy,
         extensionVersion: extensionVersion,
-        ratings: ratings
+        ratings: ratings,
+        // One normalized shape for every caller: a v1 file is a single
+        // unscoped group; version stays 1 for the worker.
+        accounts: [{ account: null, userId: null, publicId: null, ratings: ratings }]
       }
     };
   }
@@ -224,6 +308,42 @@
     // validate() only WARNS on envelope metadata because an imported file may
     // legitimately be loose; the file this extension WRITES must stay fully
     // valid, so a warning here is a caller bug.
+    if (exportObject.warnings.length) throw new Error(exportObject.warnings[0]);
+    return exportObject.value;
+  }
+
+  /* Builds a grouped v2 export. Each group dedupes within itself only, so
+   * the same game rated differently by two accounts survives. Groups:
+   * [{ account, userId, publicId, records }] (records may be `ratings`).
+   * Empty groups are omitted. Throws on invalid input, like createExport. */
+  function createExportGroups(groups, opts) {
+    if (!Array.isArray(groups) || !groups.length) throw new TypeError('groups must be a non-empty array');
+    opts = opts || {};
+    var accounts = [];
+    groups.forEach(function (group, gi) {
+      var records = Array.isArray(group.records) ? group.records : group.ratings;
+      if (!Array.isArray(records)) throw new TypeError('groups[' + gi + '].records must be an array');
+      var single = createExport(records, {
+        exportedBy: 'x', extensionVersion: 'x', now: 1
+      });
+      if (!single.ratings.length) return;
+      accounts.push({
+        account: group.account === undefined ? null : group.account,
+        userId: group.userId === undefined ? null : group.userId,
+        publicId: group.publicId === undefined ? null : group.publicId,
+        ratings: single.ratings
+      });
+    });
+    if (!accounts.length) throw new Error('no ratings to export');
+    var exportObject = validate({
+      format: FORMAT,
+      version: VERSION_GROUPED,
+      exportedAt: opts.now === undefined ? Date.now() : opts.now,
+      exportedBy: opts.exportedBy === undefined ? null : opts.exportedBy,
+      extensionVersion: opts.extensionVersion,
+      accounts: accounts
+    });
+    if (!exportObject.ok) throw new Error(exportObject.error);
     if (exportObject.warnings.length) throw new Error(exportObject.warnings[0]);
     return exportObject.value;
   }
@@ -279,12 +399,14 @@
   return {
     FORMAT: FORMAT,
     VERSION: VERSION,
+    VERSION_GROUPED: VERSION_GROUPED,
     MAX_RATINGS: MAX_RATINGS,
     GAME_ID_RE: GAME_ID_RE,
     isQuarterStep: isQuarterStep,
     validate: validate,
     parse: parse,
     createExport: createExport,
+    createExportGroups: createExportGroups,
     merge: merge
   };
 });

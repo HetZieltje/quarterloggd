@@ -217,6 +217,20 @@
   // the plain status line above stays exactly what it was before this
   // feature. A missing activeAccount (hybrid build) is unknown too - and a
   // signed-in session without a reported username is never guessed at.
+  // Device username for an opaque scope sid: labels prefer the device
+  // record's username; the sid itself is never shown as a name.
+  function deviceUsernameForAccount(status, account) {
+    var devices = status && Array.isArray(status.devices) ? status.devices : [];
+    for (var i = 0; i < devices.length; i++) {
+      var device = devices[i] || {};
+      if (device.account === account) {
+        return typeof device.username === 'string' && device.username ? device.username
+          : (typeof device.name === 'string' && device.name ? device.name : null);
+      }
+    }
+    return null;
+  }
+
   function sessionLine(status) {
     if (!status || typeof status !== 'object') return null;
     var session = status.session;
@@ -227,6 +241,9 @@
     if (!username) return null;
     if (status.activeAccount === undefined) return null;
     if (status.activeAccount === username) return 'Syncing as ' + username;
+    if (deviceUsernameForAccount(status, status.activeAccount) === username) {
+      return 'Syncing as ' + username;
+    }
     return 'Signed in as ' + username + ' - connect to sync';
   }
 
@@ -244,7 +261,8 @@
       var account = device && typeof device.account === 'string' ? device.account : '';
       if (!account || seen[account]) return;
       seen[account] = true;
-      var display = typeof device.name === 'string' && device.name ? device.name : account;
+      var display = (typeof device.username === 'string' && device.username ? device.username
+        : (typeof device.name === 'string' && device.name ? device.name : account));
       if (exclude && (display === exclude || account === exclude)) return;
       out.push(display);
     });
@@ -288,7 +306,8 @@
     var username = sessionUsername();
     if (!username) return null;
     if (status.activeAccount === undefined) return boundUser(); // hybrid build
-    return status.activeAccount === username ? username : null;
+    if (status.activeAccount === username) return username;
+    return deviceUsernameForAccount(status, status.activeAccount) === username ? username : null;
   }
 
   // The 2.4.1 scenario: the browser session names an account that has no
@@ -628,7 +647,8 @@
         els.status.textContent = 'Sync paused - this browser syncs as ' + (user || 'your sync account') +
           ' when signed in.' + (pull ? ' Last pull ' + pull + '.' : '');
       } else if (sessionKnown() && session.signedIn === true &&
-          sessionUsername() && statusInfo.activeAccount === sessionUsername()) {
+          sessionUsername() && (statusInfo.activeAccount === sessionUsername() ||
+            deviceUsernameForAccount(statusInfo, statusInfo.activeAccount) === sessionUsername())) {
         els.status.textContent = 'Syncing as ' + sessionUsername() + (pull ? ' - last pull ' + pull : '');
       } else {
         // Legacy line for an unknown session (older service worker) and the
@@ -932,7 +952,21 @@
       ? self.BGDQSConnectFlow.createController({
         send: send,
         connectApi: self.QS2Connect || null,
-        onStatus: onRunStatus
+        onStatus: onRunStatus,
+        // Inline claim confirm (native confirm would close the popup): the
+        // retry button becomes the explicit "Claim as new account" choice
+        // and the connect run waits for that click.
+        confirmClaim: function () {
+          return new Promise(function (resolve) {
+            run.claimResolve = resolve;
+            els.autoFail.textContent = 'That username is already linked with a different sync key. ' +
+              'Claim it as a new account? The old account keeps its ratings; this browser starts fresh under that name.';
+            els.autoFail.classList.remove('hidden');
+            els.retry.textContent = 'Claim as new account';
+            els.retry.classList.remove('hidden');
+            setLiveStatus('Waiting for your claim decision...', false);
+          });
+        }
       })
       : (function () {
         function direct(message, via) {
@@ -962,6 +996,12 @@
     });
     els.copy.addEventListener('click', copyToken);
     els.retry.addEventListener('click', function () {
+      if (run.claimResolve) {
+        var resolve = run.claimResolve;
+        run.claimResolve = null;
+        resolve(true);
+        return;
+      }
       if (run.phase === 'running') return;
       startListRun(state.pendingToken || '');
     });

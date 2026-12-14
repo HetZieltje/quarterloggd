@@ -12,6 +12,7 @@ require('./delete-data.test.js');
 require('./sync.test.js');
 require('./session.test.js');
 require('./router.test.js');
+require('./picker.test.js');
 require('./connect-flow.test.js');
 require('./pow.test.js');
 require('./connect.test.js');

@@ -69,6 +69,60 @@ test('friendlyError translates actionable codes and passes unknown ones through'
   assert.equal(Flow.friendlyError(''), null);
 });
 
+test('D-group: friendlyError covers scope_invalid_identity, pubkey_mismatch, combine_*', function () {
+  assert.match(Flow.friendlyError('scope_invalid_identity'), /invalid account identity/);
+  assert.match(Flow.friendlyError('pubkey_mismatch'), /Claim it as new account|claim/);
+  assert.match(Flow.friendlyError('combine_cross_account'), /different sync accounts/);
+  assert.match(Flow.friendlyError('combine_same_scope'), /same local scope/);
+  assert.match(Flow.friendlyError('combine_plan_stale'), /preview it again/);
+  assert.match(Flow.friendlyError('combine_something_new'), /cannot be combined/);
+});
+
+test('D-group: pubkey_mismatch - declined claim sends no retry', async function () {
+  const timers = fakes.createFakeTimers();
+  let confirms = 0;
+  const send = fakeSend(function () { return { ok: false, error: 'pubkey_mismatch' }; });
+  const ctl = Flow.createController({
+    send: send, connectApi: null, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    confirmClaim: async function () { confirms++; return false; }
+  });
+  const out = await settle(timers, ctl.runBio(TOKEN));
+  assert.equal(out.ok, false);
+  assert.equal(out.error, 'pubkey_mismatch');
+  assert.equal(confirms, 1);
+  assert.equal(send.calls.filter(c => c.claimNewAccount).length, 0);
+  assert.equal(send.calls.length, 1);
+});
+
+test('D-group: pubkey_mismatch - accepted claim retries verify once with claimNewAccount', async function () {
+  const timers = fakes.createFakeTimers();
+  const send = fakeSend(function (msg) {
+    return msg.claimNewAccount ? { ok: true, username: 'Alice' } : { ok: false, error: 'pubkey_mismatch' };
+  });
+  const ctl = Flow.createController({
+    send: send, connectApi: null, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    confirmClaim: async function () { return true; }
+  });
+  const out = await settle(timers, ctl.runBio(TOKEN));
+  assert.equal(out.ok, true);
+  assert.equal(out.username, 'Alice');
+  const claims = send.calls.filter(c => c.claimNewAccount);
+  assert.equal(claims.length, 1);
+  assert.equal(claims[0].type, 'qs2_verify');
+});
+
+test('D-group: pubkey_mismatch without a confirm callback never retries', async function () {
+  const timers = fakes.createFakeTimers();
+  const send = fakeSend(function () { return { ok: false, error: 'pubkey_mismatch' }; });
+  const ctl = Flow.createController({
+    send: send, connectApi: null, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout
+  });
+  const out = await settle(timers, ctl.runList(TOKEN));
+  assert.equal(out.ok, false);
+  assert.equal(out.error, 'pubkey_mismatch');
+  assert.equal(send.calls.filter(c => c.claimNewAccount).length, 0);
+});
+
 test('isTerminalError gates the retry affordance', function () {
   assert.equal(Flow.isTerminalError('rate_limited'), true);
   assert.equal(Flow.isTerminalError('no_pending_challenge'), true);

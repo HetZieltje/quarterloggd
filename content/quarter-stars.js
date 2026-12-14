@@ -96,15 +96,114 @@
   let scopeAtLastScan = ''; // v1.11.1: detect the empty -> known transition
   let lastResolvedScope = ''; // survives Turbo: detects an ACCOUNT change across it
   let migrationAttemptedWithAccount = false;
+  // v2.6 spike: alias projection. The service worker's registry writes the
+  // name -> sid routing hint under bgd_qs2_scope_<enc(lower(name))>; this file
+  // reads ONLY that hint, never device material. It is hydrated once per name
+  // through a direct chrome.storage.local read, kept fresh by storage.onChanged,
+  // and consumed synchronously by accountKey() - no service-worker round-trip.
+  let scopeAlias = null; // {key, sid, userId, at, checkedAt} for scopeAliasKey
+  let scopeAliasKey = ''; // nameScopeKey(name) the projection belongs to
+  let scopeAliasReadAt = 0; // last completed read attempt (failure backoff)
+  let scopeAliasEpoch = 0; // supersedes in-flight reads
+  let scopeAliasInFlight = null;
+  const SCOPE_ALIAS_RETRY_MS = 5000;
+
+  function nameScopeKey(name) {
+    try { return 'bgd_qs2_scope_' + encodeURIComponent(String(name).toLowerCase()); }
+    catch (_) { return ''; } // lone surrogate in a hostile name: no alias lookup
+  }
+
+  function normalizeScopeAlias(key, v) {
+    return {
+      key: key,
+      sid: v && typeof v === 'object' && typeof v.sid === 'string' && v.sid ? v.sid : null,
+      userId: v && typeof v === 'object' && Number.isInteger(v.userId) && v.userId > 0 ? v.userId : null,
+      at: v && typeof v === 'object' && Number.isFinite(v.at) ? v.at : 0,
+      checkedAt: Date.now(),
+    };
+  }
+
+  // One direct storage read. A FAILED read is never cached as absence
+  // (storageGet returns {ok:false}, not an empty value - the Race#7 principle).
+  function loadScopeAlias(name) {
+    const key = nameScopeKey(name);
+    if (!key) return Promise.resolve(null);
+    if (scopeAliasInFlight) return scopeAliasInFlight;
+    const epoch = ++scopeAliasEpoch;
+    scopeAliasInFlight = storageGet(key).then(res => {
+      scopeAliasInFlight = null;
+      scopeAliasReadAt = Date.now(); // backoff applies to failures too
+      if (epoch !== scopeAliasEpoch) return null; // superseded
+      if (!res.ok) return null; // retry later
+      scopeAliasKey = key;
+      scopeAlias = normalizeScopeAlias(key, res.value);
+      applyScopeAlias();
+      return scopeAlias;
+    });
+    return scopeAliasInFlight;
+  }
+
+  // The ONLY place the alias feeds the scope cache. A changed scope re-enters
+  // the normal scan path: its late-scope branch re-initializes every widget and
+  // resets the scope-keyed caches, exactly like a Turbo account switch.
+  function applyScopeAlias() {
+    const name = selfUsername();
+    if (!name || scopeAliasKey !== nameScopeKey(name)) return;
+    const next = scopeAlias && scopeAlias.sid ? scopeAlias.sid : encodeURIComponent(name);
+    if (next === accountScope) return;
+    accountScope = next;
+    scan();
+  }
+
+  // Write boundary: a write must not run on the name fallback while the alias
+  // is merely UNKNOWN. One bounded retry, then Q-F1-2: proceed on the name scope
+  // (today's behavior) with a loud warning - never refuse the user's rating.
+  // A KNOWN alias (even a proved-absent one) never falls back.
+  async function ensureScopeReady() {
+    const name = selfUsername();
+    if (!name) return; // no identity: today's unscoped path
+    const key = nameScopeKey(name);
+    if (!key || scopeAliasKey === key) return;
+    let got = await loadScopeAlias(name);
+    if (!got && scopeAliasKey !== key) got = await loadScopeAlias(name); // one bounded retry
+    if (!got && scopeAliasKey !== key) {
+      console.warn(LOG, 'scope alias unavailable for ' + name + ' - writing to the name scope (fallback)');
+    }
+  }
+
+  // Scope-keyed caches must not survive a resolved-scope change: they were
+  // populated from the previous scope's storage and would paint its values.
+  function resetScopeCaches() {
+    exactKey = ''; exactStars.clear(); sortReqSeq++;
+    filterExactKey = ''; filterExactStars.clear(); filterReqSeq++;
+    staticRowStars.clear();
+    personalRatingsDone = false;
+    previews.clear();
+    lastConfirm.clear();
+    modalOptimistic.clear();
+    if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
+  }
+
   function accountKey() {
     // v1.7.6: encodeURIComponent is injective over distinct usernames
     // ('ExampleName' -> 'J%C3%BCrgen' vs 'ExampleName'), unlike character replacement,
     // which mapped distinct accounts onto one storage scope. Plain names are
     // unchanged ('TestUser'), so existing scopes need no migration.
     // v1.8.1: retry until the nav provides the username (never cache a miss).
-    if (accountScope) return accountScope;
+    // v2.6 spike: a resolved alias sid wins over a stale cached accountScope
+    // (a Turbo-restored cache must not outlive a newer alias).
     const u = selfUsername();
-    if (u) accountScope = encodeURIComponent(u);
+    if (u && scopeAliasKey === nameScopeKey(u) && scopeAlias && scopeAlias.sid) {
+      return scopeAlias.sid;
+    }
+    // Bleed fix: with the alias unresolved for the current name, fall back to
+    // the encoded CURRENT username, never the cached accountScope — that cache
+    // can still name a previous account, and reusing it is what let one
+    // account's captures land under another account's scope.
+    if (u) {
+      accountScope = encodeURIComponent(u);
+      return accountScope;
+    }
     return accountScope;
   }
   const logKey = gameId => `bgd_qs_log_${accountKey() ? accountKey() + '_' : ''}${gameId}`;
@@ -118,17 +217,26 @@
     chrome.storage.local.get(null, items => {
       if (chrome.runtime && chrome.runtime.lastError) { done(); return; }
       const moves = {};
+      const stale = []; // unscoped keys whose scoped copy exists after this pass
       Object.keys(items || {}).forEach(k => {
         const m = /^bgd_qs_(stars|log)_(\d+)$/.exec(k);
         if (!m) return;
         const scoped = 'bgd_qs_' + m[1] + '_' + acct + '_' + m[2];
         if (!(scoped in items)) moves[scoped] = items[k];
+        stale.push(k);
       });
-      if (!Object.keys(moves).length) { done(); return; }
+      // An empty moves is NOT a no-op when stale is non-empty: the scoped copy
+      // already landed (a prior partial migration), so the unscoped keys must
+      // still be removed - otherwise they linger and re-migrate forever.
+      if (!Object.keys(moves).length) {
+        if (!stale.length) { done(); return; }
+        chrome.storage.local.remove(stale, () => { done(); });
+        return;
+      }
       chrome.storage.local.set(moves, () => {
         if (chrome.runtime && chrome.runtime.lastError) { done(); return; }
         chrome.storage.local.remove(
-          Object.keys(items).filter(k => /^bgd_qs_(stars|log)_\d+$/.test(k)),
+          stale,
           () => { done(); }
         );
       });
@@ -650,6 +758,9 @@
       console.warn(LOG, 'submitRating: rejecting invalid stars', stars);
       return;
     }
+    // v2.6 spike: the first scoped write below must not run on the name
+    // fallback while the alias is merely unknown (one bounded retry inside).
+    await ensureScopeReady();
     if (s.busy) return;
     interactionEpoch++;
     // Race v1.3.15 (NEW-1): capture the epoch this op belongs to. resetTurboCaches()
@@ -795,6 +906,8 @@
       console.warn(LOG, 'clearRating: rejecting invalid game id', gameId);
       return;
     }
+    // v2.6 spike: same write boundary as submitRating.
+    await ensureScopeReady();
     const s = state.get(gameId);
     if (!s || s.busy) return;
     interactionEpoch++;
@@ -1722,9 +1835,12 @@
     const Np = Nm ? parseInt(Nm[1], 10) : null;
     const pq = parseQs();
     const uq = pq && pq.value != null && Np != null && Math.floor(pq.value * 2) === Np ? pq.value : null;
-    const seed = uq != null ? uq : (pend && pend.bin === (checked ? parseInt(checked.value, 10) : -1)
+    const fi = (typeof filterIntended !== 'undefined' && filterIntended) || null;
+    const seed = uq != null ? uq
+      : (fi && Np != null && fi.N === Np && validStoredStars(fi.value) != null ? validStoredStars(fi.value)
+      : (pend && pend.bin === (checked ? parseInt(checked.value, 10) : -1)
       ? (validStoredStars(pend.value) || (parseInt(checked.value, 10) || 0) / 2)
-      : checked ? (parseInt(checked.value, 10) || 0) / 2 : 0);
+      : checked ? (parseInt(checked.value, 10) || 0) / 2 : 0));
     const s = state.get(FILTER_WIDGET_ID);
     if (!s) state.set(FILTER_WIDGET_ID, { stars: seed, logId: null, busy: false, opSeq: 0 });
     else s.stars = seed;
@@ -1796,7 +1912,20 @@
       // some listing surfaces there is no .star-ratings-static row for fixStaticRows
       // to catch. Paint whatever static row DOES exist under this card directly,
       // pixel-exact, so the fill is right regardless of what the site wrote.
-      const row = card.querySelector('.star-ratings-static');
+      let row = card.querySelector('.star-ratings-static');
+      if (!row) {
+        // The when-added view renders the static row as a SIBLING of the card
+        // inside the game's column, not under it, so the descendant lookup
+        // above misses and the site's floored % width stays visible (.25
+        // under-fills, .75 over-fills against the real glyph row). Paint the
+        // column's row instead, but only when it resolves to THIS game.
+        const col = card.closest('.col-cus-user-games');
+        const sib = col ? col.querySelector('.star-ratings-static') : null;
+        if (sib && col) {
+          const ids = new Set([...col.querySelectorAll('[game_id]')].map(el => el.getAttribute('game_id')));
+          if (ids.size === 1 && ids.has(gameId)) row = sib;
+        }
+      }
       if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
     });
     const missing = [...new Set(cards.map(c => c.getAttribute('game_id')))]
@@ -2255,6 +2384,20 @@
         scan(); // v1.6.2: invalidation alone left the visual order stale
       }
     });
+    // v2.6 spike: adopt the current name's alias from the event payload (no
+    // read). This is what lets an open tab follow a bind made elsewhere without
+    // a (signedIn, username) pair change or a reload; a removal falls back.
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      const name = selfUsername();
+      const key = name ? nameScopeKey(name) : '';
+      if (!key || !Object.prototype.hasOwnProperty.call(changes, key)) return;
+      scopeAliasEpoch++; // supersede any in-flight read: the event payload is newer
+      scopeAliasKey = key;
+      scopeAlias = normalizeScopeAlias(key, changes[key].newValue);
+      scopeAliasReadAt = Date.now();
+      applyScopeAlias();
+    });
   }
 
   function collectionScope() {
@@ -2462,6 +2605,43 @@
   let filterExactKey = '';
   let filterReqSeq = 0;
   let filterIntended = null; // resolved exact request for this page load (one-shot intent)
+  // A sort change is a SOFT navigation in the same document whose URL drops
+  // ?qs, while a fresh visit is a new document. Remember the last resolved
+  // quarter under a per-document id: the refinement may revive it only in
+  // this same document (sort change), never on a fresh navigation/reload.
+  const QS_DOC_ID = String(Date.now()) + '.' + String((Math.random() || 0.5)).slice(2);
+  const LAST_QUARTER_KEY = 'bgd_qs_filter_last_quarter';
+  function rememberLastQuarter(N, value) {
+    try {
+      sessionStorage.setItem(LAST_QUARTER_KEY, JSON.stringify({
+        N, value, doc: QS_DOC_ID,
+        scope: location.pathname.split('/').slice(0, 4).join('/'),
+        at: Date.now(),
+      }));
+    } catch (_) {}
+  }
+  function recallLastQuarter(N) {
+    try {
+      const j = JSON.parse(sessionStorage.getItem(LAST_QUARTER_KEY) || 'null');
+      if (!j || j.doc !== QS_DOC_ID || j.N !== N) return null;
+      if (j.scope !== location.pathname.split('/').slice(0, 4).join('/')) return null;
+      if (!(Date.now() - (j.at || 0) < 5 * 60 * 1000)) return null;
+      const v = validStoredStars(j.value);
+      return v != null && Math.floor(v * 2) === N && Math.abs(v * 2 - N) > 1e-9 ? v : null;
+    } catch (_) { return null; }
+  }
+  // A half-star resolution retires the remembered quarter for this bin: the
+  // user just chose the half-star floor, so a stale quarter must not revive on
+  // a later sort change in the same document (user report: filter 0.75 then
+  // 0.5, the 0.75 stuck).
+  function forgetLastQuarter(N) {
+    try {
+      const j = JSON.parse(sessionStorage.getItem(LAST_QUARTER_KEY) || 'null');
+      if (!j || j.doc !== QS_DOC_ID || j.N !== N) return;
+      if (j.scope !== location.pathname.split('/').slice(0, 4).join('/')) return;
+      sessionStorage.removeItem(LAST_QUARTER_KEY);
+    } catch (_) {}
+  }
   let filterClearedKey = ''; // v1.13.6: URL the user explicitly cleared - do not re-default it
   const filterExactStars = new Map();
   // gids whose filter value is the SERVER-rendered one (no published exact
@@ -2791,10 +2971,42 @@
       } else {
         const applied = readAppliedFilter();
         if (applied != null) value = applied;
+        else {
+          const lastQ = recallLastQuarter(N);
+          if (lastQ != null) value = lastQ;
+        }
       }
       filterIntended = { N, value };
+      if (Math.abs(value * 2 - N) > 1e-9) rememberLastQuarter(N, value);
+      else forgetLastQuarter(N); // half-star choice: retire any stale quarter
     }
-    const intended = filterIntended.value;
+    let intended = filterIntended.value;
+    // Revive a remembered quarter only when there is NO fresh picker choice and
+    // no ?qs: a fresh same-bin pick (pendingUsable) is the user's current intent
+    // and must not be overridden by the remembered quarter (user report: change
+    // the filter 0.75 -> 0.5, the 0.75 stuck and re-took the page).
+    if (urlQs == null && !pendingUsable && Math.abs(intended * 2 - N) <= 1e-9) {
+      const lastQ2 = recallLastQuarter(N);
+      if (lastQ2 != null) { intended = lastQ2; filterIntended = { N, value: lastQ2 }; }
+    }
+    // A sort change navigates without ?qs, so a surviving quarter intent must
+    // re-assert itself in the address bar (and the filter widget, seeded from
+    // the URL earlier in this scan) or the next sort/filter action falls back
+    // to the half-star bin. Only a quarter intended value is re-asserted: a
+    // plain half-star page never gains a ?qs it did not ask for.
+    if (intended != null && Math.floor(intended * 2) === N && Math.abs(intended * 2 - N) > 1e-9) {
+      const pqNow = parseQs();
+      if (!pqNow || pqNow.value !== intended) {
+        try {
+          const u = new URL(location.href);
+          u.searchParams.set('qs', String(intended));
+          history.replaceState(history.state, '', u.pathname + u.search + u.hash);
+          setAppliedFilter(location.pathname + location.search, intended);
+        } catch (_) {}
+      }
+      const fs = state.get(FILTER_WIDGET_ID);
+      if (fs && fs.stars !== intended) { fs.stars = intended; renderAll(FILTER_WIDGET_ID); }
+    }
     const gidOfCol = col => {
       // v2.5.11: the foreign rating page's columns carry the game id on a card
       // without the own page's .user-rating class, so the generic [game_id]
@@ -2906,12 +3118,17 @@
             // list every game.
             v = sv;
             filterBinFallback.add(gid);
+          } else if (pubOk && pubSettled && sv > 0) {
+            // The published read SETTLED and the map is present: a game absent
+            // from it has no shared quarter, so its server-rendered half value
+            // IS its exact value for filtering. Leaving it visible (the old
+            // rule) kept every lower .25 game on screen under a quarter
+            // (e.g. 2.25) filter, while a .5 filter hid them via the bin
+            // comparison below. Compare exactly, like a mapped game.
+            v = sv;
           } else {
-            // A published map IS present and non-empty but lacks this game's
-            // exact quarter: stay visible (the native page already filtered by
-            // bin, and a missing exact value must not hide a genuinely matching
-            // game). Also the not-yet-settled transient, where the map may
-            // still land and re-run this refine.
+            // The not-yet-settled transient: the map may still land and re-run
+            // this refine, so nothing is hidden on a guess.
             v = null;
           }
         } else {
@@ -3130,10 +3347,13 @@
         // uses this same geometry so all bars are the same width.
         if (!bars[1]) return; // defensive: the creation above guarantees two
         bars[0].style.display = '';
-        bars[0].style.width = '50%';
-        bars[0].style.left = '0';
-        bars[1].style.width = '50%';
-        bars[1].style.left = '50%';
+        // Seam pacing (restored): each quarter bar keeps 70% of its half-slot,
+        // centered (35% wide, 7.5% inset), so adjacent quarters and columns
+        // keep an even gap instead of butt-joining into one block.
+        bars[0].style.width = '35%';
+        bars[0].style.left = '7.5%';
+        bars[1].style.width = '35%';
+        bars[1].style.left = '57.5%';
         // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
         // slot is never a rating). Its dead half used to reserve a whole
         // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
@@ -3146,7 +3366,8 @@
         // with the normal seams between them.
         if (n === 1) {
           col.classList.add('qs-half-col');
-          bars[0].style.width = '100%';
+          bars[0].style.width = '70%';
+          bars[0].style.left = '15%';
           bars[1].style.width = '0';
         } else {
           col.classList.remove('qs-half-col');
@@ -3301,16 +3522,31 @@
     const run = () => {
       scanQueued = false;
       lastScanAt = Date.now();
+      // v2.6 spike: hydrate a late identity's alias once (5s backoff after a
+      // failed read). This scan proceeds on the fallback; the read's completion
+      // re-enters scan() through applyScopeAlias.
+      const aliasName = selfUsername();
+      if (aliasName && scopeAliasKey !== nameScopeKey(aliasName) &&
+          Date.now() - scopeAliasReadAt >= SCOPE_ALIAS_RETRY_MS) {
+        loadScopeAlias(aliasName);
+      }
       // v1.11.1: if the account scope only became known AFTER widgets were
       // reconciled, re-run reconciliation against the scoped keys and retry the
       // one-time migration.
       const scopeNow = accountKey();
       const signedOut = !!(document.body && document.body.dataset.authenticated === 'false');
-      if (lastResolvedScope && (signedOut || (scopeNow && scopeNow !== lastResolvedScope))) {
-        // Account changed in the same document (Turbo login/logout/switch): log
-        // ids and op sequences belong to the previous account - a later clear
-        // could DELETE its log and the 404 path then zeroed the new account's
-        // rating. Stars re-reconcile from the new scope's storage below.
+      const scopeChanged = !!(lastResolvedScope &&
+        (signedOut || (scopeNow && scopeNow !== lastResolvedScope)));
+      if (scopeChanged) {
+        // Account changed in the same document (Turbo login/logout/switch, or
+        // v2.6 alias adoption): log ids and op sequences belong to the previous
+        // account - a later clear could DELETE its log and the 404 path then
+        // zeroed the new account's rating. Stars re-reconcile from the new
+        // scope's storage below. The epoch bump makes in-flight work from the
+        // old scope treat itself as superseded, exactly like Turbo.
+        interactionEpoch++;
+        resetScopeCaches();
+        migrationAttemptedWithAccount = false; // still-unscoped keys may migrate
         state.forEach(s => { s.logId = null; s.opSeq = 0; });
         initSeq.clear();
         deadLogIds.clear();
@@ -3319,6 +3555,10 @@
       if (scopeNow && !signedOut) lastResolvedScope = scopeNow;
       if (scopeNow && scopeAtLastScan !== scopeNow) {
         scopeAtLastScan = scopeNow;
+        // First resolve ('' -> name) or a non-scopeChanged transition: caches
+        // may hold unscoped values from before identity resolved, and the
+        // migration below is about to move them.
+        resetScopeCaches();
         // v1.13.35: migrate the unscoped keys BEFORE the re-init. The old order
         // re-read the (still empty) scoped key and overwrote a just-restored exact
         // value with the floored server value.
@@ -3611,13 +3851,28 @@
     // landing after the first refine must re-run the filter refine as well.
     try { refineNativeRatingPage(); } catch (err) { console.warn(LOG, 'post-publish filter refine failed:', err); }
   });
-  document.addEventListener('turbo:click', () => {
+  document.addEventListener('turbo:click', ev => {
     // v1.9.3: a navigation STARTS here. Retire the previous page's resolved
     // intent now (the click that produced the current intent runs its handler
     // before this document-level listener, so its own navigation keeps it in
     // sessionStorage and resolves it on arrival). turbo:load must NOT clear it:
     // it fires after the first scans of the new page.
-    filterIntended = null;
+    // A SORT change within the same rating page keeps the same rating:N bin
+    // and only drops ?qs (the site's sort navigation does not carry it):
+    // retire the intent there and the quarter refinement desyncs from the
+    // URL/radio even though nothing about the filter changed. Keep it when
+    // the destination is the same bin on the same collection path prefix.
+    let keepIntent = false;
+    try {
+      const dest = ev && ev.detail && ev.detail.url ? new URL(String(ev.detail.url), location.origin) : null;
+      if (dest && filterIntended) {
+        const dm = /(?:^|[;/])rating:(\d+)(?::[a-z]+)?(?:[;/]|$)/.exec(dest.pathname);
+        const sameUser = dest.pathname.indexOf('/u/') === location.pathname.indexOf('/u/') &&
+          dest.pathname.split('/').slice(0, 3).join('/') === location.pathname.split('/').slice(0, 3).join('/');
+        keepIntent = !!(dm && parseInt(dm[1], 10) === filterIntended.N && sameUser);
+      }
+    } catch (_) {}
+    if (!keepIntent) filterIntended = null;
     // v1.13.12: do NOT retire the durable cleared record here. The native-cancel
     // clear happens in a capture handler and Turbo then fires turbo:click for
     // the same interaction; clearing here lost the explicit clear on reload.
@@ -3803,8 +4058,16 @@
     // is never overwritten with the closed game's prefill.
     guardRender('modal restore', () => restoreModalFieldNative(modalField, modalGameIdAny() || 'modal'));
   });
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => migrateUnscopedStorage(scan));
-  else migrateUnscopedStorage(scan);
+  // v2.6 spike: the one-time unscoped migration must target the RESOLVED scope,
+  // so hydrate the alias first when the identity is already known; without a
+  // name the migration is a no-op and the late-scope branch handles it later.
+  function bootScoped() {
+    const name = selfUsername();
+    if (!name) { scan(); return; }
+    loadScopeAlias(name).then(() => migrateUnscopedStorage(scan), () => migrateUnscopedStorage(scan));
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootScoped);
+  else bootScoped();
 
   // debug hooks for the empirical test phase (isolated world). NOTE: distinct name
   // from the MAIN-world bridge object (window.__bgdQS) — page-context eval reaches
@@ -3877,8 +4140,13 @@
   // session/settings, diagnostics or another account's scope. Scoped keys must
   // belong to the current account once it is known; the legacy unscoped numeric
   // form is allowed because the CDP harness seeds fixtures under it.
+  // v2.6 spike: the harness also seeds the registry ROUTING hint families
+  // (scope/uid/pub) - never active_scope, session, device or merge keys. The
+  // caller keeps the whole proxy harness-gated (non-Backloggd host only).
   function bridgeStorageKeyAllowed(key) {
-    const m = /^bgd_qs_(?:stars|log)_(.+)$/.exec(String(key));
+    const k = String(key);
+    if (/^bgd_qs2_(?:scope|uid|pub)_[A-Za-z0-9_%:.-]+$/.test(k)) return true;
+    const m = /^bgd_qs_(?:stars|log)_(.+)$/.exec(k);
     if (!m) return false;
     const rest = m[1];
     if (/^\d+$/.test(rest)) return true;
@@ -3948,6 +4216,16 @@
       try {
         if (op === 'state') result = state.has(gameId) ? { ...state.get(gameId) } : null;
         else if (op === 'all') result = harness ? [...state.entries()].map(([k, v]) => [k, { ...v }]) : 'error: forbidden';
+        // v2.6 spike diagnostics: the resolved scope and the alias projection.
+        // Read-only and harness-only, like `all`.
+        else if (op === 'scope') result = harness ? {
+          scope: accountKey(),
+          lastResolvedScope,
+          aliasKey: scopeAliasKey,
+          aliasSid: scopeAlias ? scopeAlias.sid : null,
+          // diagnostics for the §6h spike: the scope-keyed row cache
+          staticRow4001: staticRowStars.has('4001') ? staticRowStars.get('4001') : 'absent',
+        } : 'error: forbidden';
         else if (op === 'preview') result = previews.has(gameId) ? previews.get(gameId) : null;
         else if (op === 'scan') { scan(); result = 'ok'; }
         // test/debug hook: re-run a game's init decision path (storage restore +

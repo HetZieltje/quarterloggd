@@ -114,13 +114,13 @@ test('qs2_export / qs2_import roundtrip honors updatedAt (LWW)', async function 
   const exported = await router.handle({ type: 'qs2_export' });
   assert.equal(exported.ok, true);
   assert.equal(exported.data.format, 'bgd-qs-ratings');
-  assert.equal(exported.data.version, 1);
+  assert.equal(exported.data.version, 2);
   assert.equal(exported.data.exportedBy, 'TestUser');
-  assert.deepEqual(exported.data.ratings, [{ gameId: '111', stars: 4.25, updatedAt: 500 }]);
+  assert.deepEqual(exported.data.accounts[0].ratings, [{ gameId: '111', stars: 4.25, updatedAt: 500 }]);
   // options.js reads response.text / response.ratings (v2-e2e finding)
   assert.equal(typeof exported.text, 'string');
   assert.deepEqual(JSON.parse(exported.text), exported.data);
-  assert.deepEqual(exported.ratings, exported.data.ratings);
+  assert.deepEqual(exported.ratings, exported.data.accounts[0].ratings);
 
   const importDoc = {
     format: 'bgd-qs-ratings',
@@ -264,7 +264,7 @@ test('qs2_export works without a bound account and skips timestamp-less entries'
   assert.equal(res.data.exportedBy, null);
 });
 
-test('qs2_export merges accounts LWW when no active account is set', async function () {
+test('qs2_export keeps per-account groups when no active account is set', async function () {
   const rig = createRig();
   await rig.seed({ 'bgd_qs_stars_acctA_555': 1.5 });
   await rig.store.setMeta('acctA', '555', { updatedAt: 500, deviceId: 'dA', syncedAt: null });
@@ -274,7 +274,7 @@ test('qs2_export merges accounts LWW when no active account is set', async funct
   const router = makeRouter(rig);
   const res = await router.handle({ type: 'qs2_export' });
   assert.equal(res.ok, true);
-  assert.deepEqual(res.ratings, [{ gameId: '555', stars: 3, updatedAt: 900 }]);
+  assert.deepEqual(res.ratings, [{ gameId: '555', stars: 1.5, updatedAt: 500 }, { gameId: '555', stars: 3, updatedAt: 900 }]);
 });
 
 test('qs2_export collects every account scope even when one is active', async function () {
@@ -308,7 +308,7 @@ test('qs2_import works without a bound account and rejects updatedAt 0', async f
     ],
   });
   const res = await router.handle({ type: 'qs2_import', text: text });
-  assert.deepEqual(res, { ok: true, imported: 1, skipped: 1 });
+  assert.equal(res.ok, true); assert.equal(res.imported, 1); assert.equal(res.skipped, 1);
   assert.equal(await rig.store.getStars('', '777'), 3.5);
   assert.equal(await rig.store.getStars('', '888'), undefined);
 });
@@ -497,4 +497,70 @@ test('profile cache is FIFO-capped at PROFILE_CACHE_MAX entries', async function
   // A recently fetched entry is still cached: no extra call.
   await router.handle({ type: 'qs2_getProfileRatings', username: name(N) });
   assert.equal(calls, afterFill + 1);
+});
+
+/* ---------------- G3: registry wiring ---------------- */
+
+test('G3 startChallenge reuses a guarded device and records the decision', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/challenge') >= 0) {
+        return { status: 200, body: { token: 'tok12345', expiresAt: rigClockNow(rig) + 60000 } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  function rigClockNow(r) { return r.clock.now; }
+  await rig.bind('acct', { deviceId: 'reuse-device-1' });
+  await rig.store.updateSettings({ serverUrl: 'http://localhost:8787' });
+  await rig.store.ensureScopeRegistry();
+  const res = await makeRouter(rig).handle({ type: 'qs2_startChallenge', username: 'acct' });
+  assert.equal(res.ok, true);
+  const pending = await rig.store.getPending();
+  assert.equal(pending.deviceId, 'reuse-device-1', 'guarded device is reused, not minted');
+  assert.equal(pending.deviceSource, 'reuse');
+  assert.equal(pending.reuseReason, 'ok');
+});
+
+test('G3 combine router types are extension-sender only', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  await rig.seed({ 'bgd_qs_stars_Src_111': 3, 'bgd_qs_stars_Dst_111': 4 });
+  const tabSender = { tab: { id: 1 }, url: 'https://backloggd.com/u/acct' };
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_previewCombine', srcSid: 'Src', dstSid: 'Dst' }, tabSender),
+    { ok: false, error: 'invalid_sender' });
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_forgetParked', deviceId: 'whatever1' }, tabSender),
+    { ok: false, error: 'invalid_sender' });
+  const okRes = await router.handle({ type: 'qs2_previewCombine', srcSid: 'Src', dstSid: 'Dst' });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.plan.srcSid, 'Src');
+});
+
+test('G3 getStatus carries scopes, parks, combineJournals and per-device identity', async function () {
+  const rig = createRig();
+  await rig.bind('acct', { deviceId: 'd1', userId: 7, publicId: 'a'.repeat(32) });
+  const res = await makeRouter(rig).handle({ type: 'qs2_getStatus' });
+  assert.equal(res.ok, true);
+  assert.ok(Array.isArray(res.status.scopes));
+  assert.ok(Array.isArray(res.status.parks));
+  assert.ok(Array.isArray(res.status.combineJournals));
+  assert.equal(res.status.devices[0].userId, 7);
+  assert.equal(res.status.devices[0].publicId, 'a'.repeat(32));
+  assert.equal(res.status.devices[0].parkedRevokePending, false);
+});
+
+test('G3 import target precedence: active_scope wins', async function () {
+  const rig = createRig();
+  await rig.store.setActiveScope('TargetSid');
+  const text = JSON.stringify({
+    format: 'bgd-qs-ratings', version: 1,
+    ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now }],
+  });
+  const res = await makeRouter(rig).handle({ type: 'qs2_import', text: text });
+  assert.equal(res.ok, true);
+  assert.equal(res.imported, 1);
+  const dump = await rig.store.get(null);
+  assert.equal(dump['bgd_qs_stars_TargetSid_111'], 4);
 });

@@ -81,6 +81,16 @@
       </div>
 
       <p id="connect-result" class="result hidden" role="status"></p>
+      <div id="claim-box" class="hidden">
+        <div class="field check">
+          <input type="checkbox" id="claim-new-account">
+          <div>
+            <label for="claim-new-account">Claim as new account</label>
+            <p class="hint">That username is already linked on the server with a different sync key. Claiming starts a fresh account under that name: the old account and its ratings stay on the server, untouched.</p>
+          </div>
+        </div>
+        <div class="row"><button id="claim-confirm" type="button" disabled>Claim as new account</button></div>
+      </div>
 
       <div class="device-header">
         <h3>Authorized devices</h3>
@@ -92,11 +102,58 @@
       </ul>
 
       <button id="disconnect" type="button" class="danger hidden">Disconnect this browser</button>
+
+      <h3>Local scopes</h3>
+      <p class="hint">One row per local account scope on this device. Combining merges one scope into another on this browser; export first if you want a backup.</p>
+      <ul id="scope-list" class="device-list">
+        <li class="muted">No local scopes.</li>
+      </ul>
+
+      <div id="combine-box">
+        <h3>Combine local scopes</h3>
+        <div class="row">
+          <select id="combine-src" aria-label="Source local scope"></select>
+          <span aria-hidden="true">→</span>
+          <select id="combine-dst" aria-label="Destination local scope"></select>
+          <button id="combine-preview" type="button" class="secondary">Preview combine</button>
+        </div>
+        <div id="combine-panel" class="hidden">
+          <p id="combine-summary" class="hint"></p>
+          <p class="hint">Export first (below) if you want a backup file before combining.</p>
+          <div class="field check">
+            <input type="checkbox" id="combine-understand">
+            <div><label for="combine-understand">I understand</label>
+            <p class="hint">The source scope is merged into the destination on this device and then removed here.</p></div>
+          </div>
+          <div class="row"><button id="combine-confirm" type="button" class="danger" disabled>Combine scopes</button></div>
+        </div>
+        <p id="combine-result" class="result hidden" role="status"></p>
+      </div>
+
+      <div id="parks-box" class="hidden">
+        <h3>Parked devices</h3>
+        <p class="hint">Devices whose server revoke did not finish. Retry revokes them; Forget drops the local record without revoking.</p>
+        <ul id="park-list" class="device-list"></ul>
+      </div>
+
+      <div id="journals-box" class="hidden">
+        <h3>Unfinished combines</h3>
+        <ul id="journal-list" class="device-list"></ul>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="backup-title">
       <h2 id="backup-title">Export / import</h2>
       <p class="hint">Exact ratings with their timestamps as JSON. Import merges newest-wins per game, so an older file never overwrites a newer rating. Log ids are never exported or imported. Works in every storage mode.</p>
+      <fieldset id="export-accounts" class="hidden">
+        <legend>Accounts to export (all checked = everything, as before)</legend>
+      </fieldset>
+      <fieldset id="import-accounts" class="hidden">
+        <legend>Accounts in this file</legend>
+        <p class="hint">Accounts not linked on this device are stored locally under that account and sync once connected; they are never written into another account.</p>
+        <div id="import-accounts-rows"></div>
+        <div class="row"><button id="import-confirm" type="button">Import selected</button></div>
+      </fieldset>
       <div class="row">
         <button id="export-button" type="button">Export ratings</button>
         <label class="file-button" for="import-input">Import ratings

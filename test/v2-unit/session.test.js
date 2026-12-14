@@ -402,6 +402,8 @@ test('qs2_disconnect targets the session account, not the stale active account',
   await rig.bind('acct', { deviceId: 'd1' });
   await secondDevice(rig);
   await setSession(rig, true, 'other');
+  // Proof-gated target: the session name alone cannot select a device.
+  await rig.store.setProof({ userId: 2, publicId: null, username: 'other', at: rig.clock.now, source: 'bind' });
   assert.deepEqual(await makeRouter(rig).handle({ type: 'qs2_disconnect' }), { ok: true });
   assert.equal(await rig.store.getDevice('other'), null);
   assert.ok(await rig.store.getDevice('acct'), 'the other remembered binding is untouched');
@@ -432,4 +434,39 @@ test('qs2_revokeDevice clears the binding of the account it is given', async fun
   const del = calls.find(function (c) { return c.method === 'DELETE'; });
   assert.ok(del && del.url.indexOf('/v1/devices/' + otherId) >= 0);
   assert.equal(del.headers['X-QS-Device'], otherId, 'signed by the target device');
+
+/* ---------------- G4: proof gate ---------------- */
+
+test('G4 gate: same userId with a different known publicId selects no device', function () {
+  const session = { username: 'acct', signedIn: true, at: 1000 };
+  const proof = { userId: 7, publicId: 'b'.repeat(32), username: 'acct', at: 900, source: 'bind' };
+  const dev = { account: 'acct', username: 'acct', userId: 7, publicId: 'a'.repeat(32), deviceId: 'd1' };
+  assert.equal(QS2Sync.isSessionDevice(dev, session, proof, 1000), false);
+  const okDev = { account: 'acct', username: 'acct', userId: 7, publicId: 'b'.repeat(32), deviceId: 'd1' };
+  assert.equal(QS2Sync.isSessionDevice(okDev, session, proof, 1000), true);
+  assert.equal(QS2Sync.isSessionDevice(okDev, session, null, 1000), false, 'no proof = gated out');
+});
+
+test('G4 gate: read proofs expire at the TTL, bind proofs do not', function () {
+  const session = { username: 'acct', signedIn: true, at: 0 };
+  const read = { userId: 7, publicId: null, username: 'acct', at: 1000, source: 'read' };
+  assert.ok(QS2Sync.sessionIdentity(session, read, 1000 + QS2Sync.PROOF_READ_TTL_MS - 1));
+  assert.equal(QS2Sync.sessionIdentity(session, read, 1000 + QS2Sync.PROOF_READ_TTL_MS), null);
+  const bind = { userId: 7, publicId: null, username: 'acct', at: 1000, source: 'bind' };
+  assert.ok(QS2Sync.sessionIdentity(session, bind, 1000 + 10 * QS2Sync.PROOF_READ_TTL_MS));
+  const dev = { account: 'acct', username: 'acct', userId: 7, publicId: null, deviceId: 'd1' };
+  assert.equal(QS2Sync.isSessionDevice(dev, session, dev, 1000), false, 'forged proof without source fails closed');
+});
+
+test('G4 engine: a mismatched proof leaves sync unbound (no push)', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await setSession(rig, true, 'acct');
+  await rig.store.setProof({ userId: 99, publicId: null, username: 'acct', at: rig.clock.now, source: 'bind' });
+  await rig.engine.refreshMode();
+  assert.equal(rig.engine.getState(), 'unbound');
+  const res = await makeRouter(rig).handle({ type: 'qs2_getStatus' });
+  assert.equal(res.status.activeAccount, null);
+});
 });

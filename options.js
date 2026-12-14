@@ -79,7 +79,27 @@
     importResult: $('import-result'),
     accountDataList: $('account-data-list'),
     deleteAllData: $('delete-all-data'),
-    deleteResult: $('delete-result')
+    deleteResult: $('delete-result'),
+    scopeList: $('scope-list'),
+    combineSrc: $('combine-src'),
+    combineDst: $('combine-dst'),
+    combinePreview: $('combine-preview'),
+    combinePanel: $('combine-panel'),
+    combineSummary: $('combine-summary'),
+    combineUnderstand: $('combine-understand'),
+    combineConfirm: $('combine-confirm'),
+    combineResult: $('combine-result'),
+    parksBox: $('parks-box'),
+    parkList: $('park-list'),
+    journalsBox: $('journals-box'),
+    journalList: $('journal-list'),
+    claimBox: $('claim-box'),
+    claimCheckbox: $('claim-new-account'),
+    claimConfirm: $('claim-confirm'),
+    exportAccounts: $('export-accounts'),
+    importAccounts: $('import-accounts'),
+    importAccountsRows: $('import-accounts-rows'),
+    importConfirm: $('import-confirm')
   };
 
   var state = {
@@ -94,6 +114,9 @@
   var settingsGen = 0;
   var statusGen = 0;
   var importGen = 0;
+  var exportScopesGen = 0;
+  var pendingImport = null; // { text, parsed, fileName, gen }
+  var pendingClaimToken = null;
 
   /* ---------------------------------------------------------------- messaging */
 
@@ -351,7 +374,7 @@
 
       var name = document.createElement('span');
       name.className = 'device-name';
-      name.textContent = device.name || 'Device';
+      name.textContent = device.username || device.name || 'Device';
       if (isCurrent) {
         var badge = document.createElement('span');
         badge.className = 'device-badge';
@@ -367,6 +390,9 @@
       var scope = device && typeof device.account === 'string' ? device.account : '';
       meta.textContent = [
         scope ? 'account ' + scope : '',
+        device.userId !== null && device.userId !== undefined ? 'user ' + device.userId : '',
+        device.publicId ? 'public ' + device.publicId : '',
+        device.parkedRevokePending ? 'revoke pending' : '',
         shortId(device.deviceId),
         device.lastSeenAt ? 'last seen ' + formatTime(device.lastSeenAt) : ''
       ].filter(Boolean).join(' - ');
@@ -434,6 +460,209 @@
     });
   }
 
+  function scopeLabel(scope) {
+    if (!scope || typeof scope !== 'object') return '';
+    return scope.username || scope.usernameHint || scope.name || scope.sid || '';
+  }
+
+  function renderScopes(scopes) {
+    scopes = Array.isArray(scopes) ? scopes : [];
+    els.scopeList.textContent = '';
+    els.combineSrc.textContent = '';
+    els.combineDst.textContent = '';
+    if (!scopes.length) {
+      var empty = document.createElement('li');
+      empty.className = 'muted';
+      empty.textContent = 'No local scopes.';
+      els.scopeList.appendChild(empty);
+      return;
+    }
+    scopes.forEach(function (scope) {
+      var sid = scope.sid || scope.account || '';
+      var item = document.createElement('li');
+      item.className = 'device';
+      var info = document.createElement('div');
+      info.className = 'device-info';
+      var name = document.createElement('span');
+      name.className = 'device-name';
+      name.textContent = scopeLabel(scope) || '(local, no account)';
+      var meta = document.createElement('span');
+      meta.className = 'device-meta';
+      var parts = [];
+      if (scope.userId !== null && scope.userId !== undefined) parts.push('user ' + scope.userId);
+      if (scope.publicId) parts.push('public ' + scope.publicId);
+      if (typeof scope.stars === 'number') parts.push(scope.stars + ' ratings');
+      else if (typeof scope.count === 'number') parts.push(scope.count + ' ratings');
+      if (typeof scope.meta === 'number') parts.push(scope.meta + ' timestamps');
+      if (typeof scope.queue === 'number') parts.push(scope.queue + ' pending sync');
+      else if (typeof scope.queued === 'number') parts.push(scope.queued + ' pending sync');
+      if (scope.orphan) parts.push('orphan');
+      if (scope.conflict) parts.push('conflict');
+      if (scope.bound || scope.hasDevice) parts.push('connected');
+      meta.textContent = parts.join(' - ');
+      info.appendChild(name);
+      info.appendChild(meta);
+      item.appendChild(info);
+      els.scopeList.appendChild(item);
+      [els.combineSrc, els.combineDst].forEach(function (select) {
+        var opt = document.createElement('option');
+        opt.value = sid;
+        opt.textContent = scopeLabel(scope) || sid;
+        select.appendChild(opt);
+      });
+    });
+    // Default destination: the first scope that is not the source.
+    if (els.combineSrc.options.length > 1) {
+      els.combineDst.selectedIndex = els.combineDst.selectedIndex === 0 ? 1 : els.combineDst.selectedIndex;
+    }
+  }
+
+  function parkLabel(park) {
+    var rec = (park && park.record) || {};
+    return rec.username || park.username || park.sid || shortId(park.deviceId || rec.deviceId);
+  }
+
+  function renderParks(parks) {
+    parks = Array.isArray(parks) ? parks : [];
+    els.parksBox.classList.toggle('hidden', !parks.length);
+    els.parkList.textContent = '';
+    parks.forEach(function (park) {
+      var deviceId = park.deviceId || (park.record && park.record.deviceId) || '';
+      var item = document.createElement('li');
+      item.className = 'device';
+      var info = document.createElement('div');
+      info.className = 'device-info';
+      var name = document.createElement('span');
+      name.className = 'device-name';
+      name.textContent = parkLabel(park);
+      var meta = document.createElement('span');
+      meta.className = 'device-meta';
+      meta.textContent = [
+        park.reason || '',
+        park.attempts ? park.attempts + ' attempt' + (park.attempts === 1 ? '' : 's') : '',
+        park.lastError ? String(friendly(park.lastError) || park.lastError) : ''
+      ].filter(Boolean).join(' - ');
+      info.appendChild(name);
+      info.appendChild(meta);
+      item.appendChild(info);
+      [['Retry', 'qs2_retryParkedRevoke'], ['Forget', 'qs2_forgetParked']].forEach(function (pair) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = (pair[0] === 'Forget' ? 'danger small' : 'secondary small');
+        btn.textContent = pair[0];
+        btn.disabled = !deviceId;
+        btn.addEventListener('click', function () {
+          if (pair[0] === 'Forget' && !window.confirm('Forget this parked device? Its local record is dropped without revoking it on the server.')) return;
+          btn.disabled = true;
+          send({ type: pair[1], deviceId: deviceId }).then(function (response) {
+            if (!response.ok) {
+              showResult(els.combineResult, false, friendly(response.error) || response.error || 'Could not ' + pair[0].toLowerCase() + ' the parked device.');
+              return;
+            }
+            showResult(els.combineResult, true, 'Parked device ' + pair[0].toLowerCase() + 'd.');
+            loadStatus();
+          });
+        });
+        item.appendChild(btn);
+      });
+      els.parkList.appendChild(item);
+    });
+  }
+
+  function renderJournals(journals) {
+    journals = Array.isArray(journals) ? journals : [];
+    els.journalsBox.classList.toggle('hidden', !journals.length);
+    els.journalList.textContent = '';
+    journals.forEach(function (journal) {
+      var srcSid = journal.srcSid || journal.sid || '';
+      var item = document.createElement('li');
+      item.className = 'device';
+      var info = document.createElement('div');
+      info.className = 'device-info';
+      var name = document.createElement('span');
+      name.className = 'device-name';
+      name.textContent = srcSid + (journal.dstSid ? ' → ' + journal.dstSid : '');
+      var meta = document.createElement('span');
+      meta.className = 'device-meta';
+      meta.textContent = journal.phase || '';
+      info.appendChild(name);
+      info.appendChild(meta);
+      item.appendChild(info);
+      [['Resume', true], ['Discard', false]].forEach(function (pair) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = (pair[0] === 'Discard' ? 'danger small' : 'secondary small');
+        btn.textContent = pair[0];
+        btn.addEventListener('click', function () {
+          if (!pair[1] && !window.confirm('Discard this unfinished combine journal? Ratings already copied stay in the destination scope.')) return;
+          btn.disabled = true;
+          send({
+            type: 'qs2_combineScopes', srcSid: srcSid, dstSid: journal.dstSid || '',
+            resume: pair[1], discard: !pair[1]
+          }).then(function (response) {
+            if (!response.ok) {
+              showResult(els.combineResult, false, friendly(response.error) || response.error || 'Could not ' + pair[0].toLowerCase() + ' the combine.');
+              return;
+            }
+            showResult(els.combineResult, true, 'Combine journal ' + pair[0].toLowerCase() + 'd.');
+            loadStatus();
+          });
+        });
+        item.appendChild(btn);
+      });
+      els.journalList.appendChild(item);
+    });
+  }
+
+  function resetCombinePanel() {
+    els.combinePanel.classList.add('hidden');
+    els.combineUnderstand.checked = false;
+    els.combineConfirm.disabled = true;
+  }
+
+  function previewCombine() {
+    var srcSid = els.combineSrc.value;
+    var dstSid = els.combineDst.value;
+    if (!srcSid || !dstSid) return;
+    hide(els.combineResult);
+    resetCombinePanel();
+    send({ type: 'qs2_previewCombine', srcSid: srcSid, dstSid: dstSid }).then(function (response) {
+      if (!response.ok) {
+        resetCombinePanel();
+        showResult(els.combineResult, false, friendly(response.error) || response.error || 'Combine preview failed.');
+        return;
+      }
+      var plan = response.plan || response.preview || response;
+      var counts = plan.counts || plan;
+      var bits = [];
+      if (typeof counts.games === 'number') bits.push(counts.games + ' games');
+      if (typeof counts.conflictsNoStamp === 'number') bits.push(counts.conflictsNoStamp + ' without timestamps');
+      if (typeof counts.queueLive === 'number') bits.push(counts.queueLive + ' pending sync');
+      els.combineSummary.textContent = 'Preview: ' + srcSid + ' → ' + dstSid + (bits.length ? ' (' + bits.join(', ') + ')' : '') +
+        '. Export first if you want a backup.';
+      els.combinePanel.classList.remove('hidden');
+      els.combineUnderstand.checked = false;
+      els.combineConfirm.disabled = true;
+    });
+  }
+
+  function confirmCombine() {
+    if (!els.combineUnderstand.checked) return;
+    var srcSid = els.combineSrc.value;
+    var dstSid = els.combineDst.value;
+    els.combineConfirm.disabled = true;
+    send({ type: 'qs2_combineScopes', srcSid: srcSid, dstSid: dstSid }).then(function (response) {
+      if (!response.ok) {
+        showResult(els.combineResult, false, friendly(response.error) || response.error || 'Combine failed.');
+        els.combineConfirm.disabled = !els.combineUnderstand.checked;
+        return;
+      }
+      resetCombinePanel();
+      showResult(els.combineResult, true, 'Scopes combined.');
+      return loadStatus();
+    });
+  }
+
   function loadStatus() {
     var gen = ++statusGen;
     return send({ type: 'qs2_getStatus' }).then(function (response) {
@@ -454,6 +683,9 @@
         retractPendingChallenge();
         renderDevices([]);
         renderAccountsWithData([]);
+        renderScopes([]);
+        renderParks([]);
+        renderJournals([]);
         return;
       }
       var status = response.status || response;
@@ -462,6 +694,10 @@
       renderDevices(Array.isArray(status.devices) ? status.devices : []);
       renderAccountsWithData(
         Array.isArray(status.accountsWithData) ? status.accountsWithData : []);
+      renderScopes(Array.isArray(status.scopes) ? status.scopes : []);
+      renderParks(Array.isArray(status.parks) ? status.parks : []);
+      renderJournals(Array.isArray(status.combineJournals) ? status.combineJournals : []);
+      loadExportScopes();
       if (status.pending && status.pending.token) adoptPendingChallenge(status);
       else retractPendingChallenge();
     });
@@ -558,18 +794,46 @@
       var text = friendly(code, response.retryAfterSeconds, { carrier: 'bio', hasToken: true })
         || 'Verification failed (' + code + '). Is the token still on your public profile?';
       showResult(els.connectResult, false, text);
+      if (code === 'pubkey_mismatch') {
+        pendingClaimToken = els.challengeToken.value.trim();
+        els.claimCheckbox.checked = false;
+        els.claimConfirm.disabled = true;
+        els.claimBox.classList.remove('hidden');
+      }
       // The server may have bound the account even though this answer was
       // lost (or another surface finished it): re-read instead of trusting
       // the failure text until a manual Refresh.
       return loadStatus();
     }
     var username = response.username || els.username.value.trim();
+    pendingClaimToken = null;
+    els.claimBox.classList.add('hidden');
     showResult(els.connectResult, true,
       'Sync account connected: ' + username + '. You can delete the test list (or the bio token) now.');
     els.challengeBox.classList.add('hidden');
     els.challengeToken.value = '';
     els.challengeTokenDisplay.textContent = '';
     return Promise.all([loadSettings(), loadStatus()]);
+  }
+
+  // Explicit claim retry: one more verify (list carrier, bio fallback) with
+  // claimNewAccount, only after the checkbox is ticked.
+  function claimAsNewAccount() {
+    var token = pendingClaimToken || els.challengeToken.value.trim();
+    if (!token || !els.claimCheckbox.checked) return;
+    pendingClaimToken = null;
+    els.claimBox.classList.add('hidden');
+    verifyInFlight = true;
+    els.verifyChallenge.disabled = true;
+    els.claimConfirm.disabled = true;
+    send({ type: 'qs2_verify', token: token, carrier: 'list_title', claimNewAccount: true }).then(function (response) {
+      if (response.ok) return handleVerifyResponse(response);
+      var code = response.error || 'verify_failed';
+      if (code === 'token_not_found' || code === 'verify_failed') {
+        return send({ type: 'qs2_verify', token: token, claimNewAccount: true }).then(handleVerifyResponse);
+      }
+      handleVerifyResponse(response);
+    });
   }
 
   function verifyChallenge() {
@@ -666,10 +930,114 @@
 
   /* --------------------------------------------------------------- export/import */
 
+  function pickerRow(container, idPrefix, index, label, hint) {
+    var row = document.createElement('div');
+    row.className = 'field check';
+    var input = document.createElement('input');
+    input.type = 'checkbox';
+    input.id = idPrefix + index;
+    input.checked = true; // all checked by default: never silently narrow a backup
+    input.dataset.index = String(index);
+    var text = document.createElement('div');
+    var lab = document.createElement('label');
+    lab.setAttribute('for', input.id);
+    lab.textContent = label;
+    text.appendChild(lab);
+    if (hint) {
+      var p = document.createElement('p');
+      p.className = 'hint';
+      p.textContent = hint;
+      text.appendChild(p);
+    }
+    row.appendChild(input);
+    row.appendChild(text);
+    container.appendChild(row);
+    return input;
+  }
+
+  function checkedPickerIndexes(container) {
+    var out = [];
+    var boxes = container.querySelectorAll('input[type="checkbox"]');
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].checked) out.push(Number(boxes[i].dataset.index));
+    }
+    return out;
+  }
+
+  function renderExportScopes(scopes) {
+    scopes = Array.isArray(scopes) ? scopes : [];
+    els.exportAccounts.textContent = '';
+    var legend = document.createElement('legend');
+    legend.textContent = 'Accounts to export (all checked = everything, as before)';
+    els.exportAccounts.appendChild(legend);
+    if (!scopes.length) {
+      els.exportAccounts.classList.add('hidden');
+      return;
+    }
+    scopes.forEach(function (scope, i) {
+      var account = scope.account !== undefined ? scope.account : (scope.sid || '');
+      var count = typeof scope.count === 'number' ? scope.count
+        : (typeof scope.stars === 'number' ? scope.stars : 0);
+      var label = (scope.usernameHint || scope.username || scope.name || (account ? account : '(local, no account)')) +
+        ' — ' + count + ' ratings';
+      var hint = (scope.hasDevice || scope.bound) ? '' : '(not linked on this device)';
+      var input = pickerRow(els.exportAccounts, 'exp-acct-', i, label, hint);
+      input.value = account;
+      input.dataset.account = account;
+    });
+    els.exportAccounts.classList.remove('hidden');
+  }
+
+  function loadExportScopes() {
+    var gen = ++exportScopesGen;
+    return send({ type: 'qs2_listExportScopes' }).then(function (response) {
+      if (gen !== exportScopesGen) return;
+      if (response.ok) {
+        renderExportScopes(response.scopes || response.accounts || response.exportScopes || []);
+        return;
+      }
+      // Older worker without the listing message: fall back to status scopes.
+      var status = state.status || {};
+      var scopes = (status.scopes || []).map(function (s) {
+        return {
+          account: s.sid || s.account || '', count: s.stars || s.count || 0,
+          hasDevice: !!(s.bound || s.hasDevice),
+          usernameHint: s.username || s.usernameHint || s.name || ''
+        };
+      });
+      if (!scopes.length && Array.isArray(status.accountsWithData)) {
+        scopes = status.accountsWithData.map(function (a) {
+          return {
+            account: a.account || '', count: a.ratings || 0,
+            hasDevice: !!a.bound, usernameHint: a.name || ''
+          };
+        });
+      }
+      renderExportScopes(scopes);
+    });
+  }
+
+  function checkedExportAccounts() {
+    if (els.exportAccounts.classList.contains('hidden')) return null;
+    var out = [];
+    var boxes = els.exportAccounts.querySelectorAll('input[type="checkbox"]');
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].checked) out.push(boxes[i].dataset.account || '');
+    }
+    return out;
+  }
+
   function exportRatings() {
+    var selected = checkedExportAccounts();
+    if (selected && !selected.length) {
+      showResult(els.exportResult, false, 'Select at least one account to export.');
+      return;
+    }
     els.exportButton.disabled = true;
     hide(els.exportResult);
-    send({ type: 'qs2_export' }).then(function (response) {
+    var message = { type: 'qs2_export' };
+    if (selected) message.accounts = selected;
+    send(message).then(function (response) {
       els.exportButton.disabled = false;
       if (!response.ok) {
         showResult(els.exportResult, false, response.error || 'Export failed.');
@@ -679,6 +1047,10 @@
       try {
         if (typeof response.text === 'string') {
           text = response.text;
+        } else if (response.data && typeof response.data === 'object') {
+          text = JSON.stringify(response.data, null, 2);
+        } else if (Array.isArray(response.accounts)) {
+          text = JSON.stringify(response, null, 2);
         } else {
           var ratings = Array.isArray(response.ratings) ? response.ratings
             : response.export && Array.isArray(response.export.ratings) ? response.export.ratings
@@ -715,12 +1087,74 @@
     });
   }
 
+  function hideImportPicker() {
+    pendingImport = null;
+    els.importAccounts.classList.add('hidden');
+    els.importAccountsRows.textContent = '';
+  }
+
+  function sendImport(gen, text, parsed, fileName, indexes) {
+    els.importConfirm.disabled = true;
+    return send({ type: 'qs2_import', text: text, accounts: indexes }).then(function (response) {
+      if (gen !== importGen) return;
+      els.importConfirm.disabled = false;
+      els.importInput.value = '';
+      hideImportPicker();
+      if (!response.ok) {
+        showResult(els.importResult, false, response.error || 'Import failed.');
+        return;
+      }
+      var groups = Array.isArray(parsed.value.accounts) ? parsed.value.accounts : [];
+      var count = 0;
+      (indexes || []).forEach(function (idx) {
+        if (groups[idx]) count += groups[idx].ratings.length;
+      });
+      var message;
+      if (typeof response.imported === 'number') {
+        // Lead with what the worker actually applied: every record in the
+        // file may have been skipped as older or invalid.
+        message = 'Import finished: ' + response.imported + ' applied';
+        if (typeof response.skipped === 'number' && response.skipped > 0) {
+          message += ', ' + response.skipped + ' skipped (older or invalid)';
+        }
+        message += '. ' + count + ' record' + (count === 1 ? '' : 's') + ' in ' + fileName + '.';
+      } else {
+        message = 'Imported ' + count + ' rating' + (count === 1 ? '' : 's') + ' from ' + fileName + '.';
+      }
+      // Per-account outcomes are informational (warn-only): an unlinked
+      // account is stored locally and syncs once connected.
+      if (Array.isArray(response.groups)) {
+        response.groups.forEach(function (group) {
+          var label = group.account || '(local, no account)';
+          message += ' ' + label + ' → ' + (group.linked ? 'linked (syncs)' : 'stored locally (connect to sync)') + '.';
+        });
+      }
+      // Soft pre-check notes (loose envelope, tombstones): the import went
+      // through, but the user should know what the worker will do with it.
+      var preWarnings = parsed.warnings || [];
+      if (preWarnings.length) message += ' Warnings: ' + preWarnings.join('; ') + '.';
+      showResult(els.importResult, true, message);
+      return loadStatus();
+    });
+  }
+
+  function confirmImport() {
+    if (!pendingImport) return;
+    var indexes = checkedPickerIndexes(els.importAccountsRows);
+    if (!indexes.length) {
+      showResult(els.importResult, false, 'Select at least one account to import.');
+      return;
+    }
+    sendImport(pendingImport.gen, pendingImport.text, pendingImport.parsed, pendingImport.fileName, indexes);
+  }
+
   function importRatings() {
     var file = els.importInput.files && els.importInput.files[0];
     if (!file) return;
-    // Generation guard: choosing file B while A is still importing must not
-    // let A's late answer clear B's selection or overwrite B's result.
+    // Generation guard: choosing file B while A is still importing (or while
+    // A's picker is open) must not let A's late answer clobber B.
     var gen = ++importGen;
+    hideImportPicker();
     hide(els.importResult);
     file.text().then(function (text) {
       if (gen !== importGen) return;
@@ -730,33 +1164,20 @@
         els.importInput.value = '';
         return;
       }
-      return send({ type: 'qs2_import', text: text }).then(function (response) {
-        if (gen !== importGen) return;
-        els.importInput.value = '';
-        if (!response.ok) {
-          showResult(els.importResult, false, response.error || 'Import failed.');
-          return;
-        }
-        var count = parsed.value.ratings.length;
-        var message;
-        if (typeof response.imported === 'number') {
-          // Lead with what the worker actually applied: every record in the
-          // file may have been skipped as older or invalid.
-          message = 'Import finished: ' + response.imported + ' applied';
-          if (typeof response.skipped === 'number' && response.skipped > 0) {
-            message += ', ' + response.skipped + ' skipped (older or invalid)';
-          }
-          message += '. ' + count + ' record' + (count === 1 ? '' : 's') + ' in ' + file.name + '.';
-        } else {
-          message = 'Imported ' + count + ' rating' + (count === 1 ? '' : 's') + ' from ' + file.name + '.';
-        }
-        // Soft pre-check notes (loose envelope, tombstones): the import went
-        // through, but the user should know what the worker will do with it.
-        var preWarnings = parsed.warnings || [];
-        if (preWarnings.length) message += ' Warnings: ' + preWarnings.join('; ') + '.';
-        showResult(els.importResult, true, message);
-        return loadStatus();
-      });
+      var groups = Array.isArray(parsed.value.accounts) ? parsed.value.accounts : [];
+      if (groups.length >= 2) {
+        pendingImport = { gen: gen, text: text, parsed: parsed, fileName: file.name };
+        els.importAccountsRows.textContent = '';
+        groups.forEach(function (group, i) {
+          var label = (group.account || '(local, no account)') + ' — ' + group.ratings.length + ' ratings';
+          pickerRow(els.importAccountsRows, 'imp-acct-', i, label, '');
+        });
+        els.importAccounts.classList.remove('hidden');
+        showResult(els.importResult, true, 'Choose which accounts in ' + file.name + ' to import.');
+        return;
+      }
+      // One group (incl. every v1 file): import automatically, no picker.
+      return sendImport(gen, text, parsed, file.name, [0]);
     }).catch(function (error) {
       if (gen !== importGen) return;
       els.importInput.value = '';
@@ -786,6 +1207,16 @@
     els.refreshStatus.addEventListener('click', function () { loadStatus(); });
     els.exportButton.addEventListener('click', exportRatings);
     els.importInput.addEventListener('change', importRatings);
+    els.importConfirm.addEventListener('click', confirmImport);
+    els.combinePreview.addEventListener('click', previewCombine);
+    els.combineConfirm.addEventListener('click', confirmCombine);
+    els.combineUnderstand.addEventListener('change', function () {
+      els.combineConfirm.disabled = !els.combineUnderstand.checked;
+    });
+    els.claimCheckbox.addEventListener('change', function () {
+      els.claimConfirm.disabled = !els.claimCheckbox.checked;
+    });
+    els.claimConfirm.addEventListener('click', claimAsNewAccount);
     els.deleteAllData.addEventListener('click', deleteAllRatings);
 
     els.username.addEventListener('keydown', function (event) {

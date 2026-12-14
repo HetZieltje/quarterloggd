@@ -45,6 +45,8 @@
   // entries with nothing to honor them until the next pull alarm.
   const RETRY_ALARM = 'qs2-retry';
   const HTTP_TIMEOUT_MS = 15000;
+  const PROOF_READ_TTL_MS = 15 * 60 * 1000;
+  const PROOF_DEVICE_TTL_MS = 60 * 1000;
 
   function parseRetryAfter(headers) {
     if (!headers) return 0;
@@ -110,28 +112,62 @@
     return String(a.deviceId || '') > String(b.deviceId || '');
   }
 
-  // v2.4.0 session-follow helpers. The session username is the page's display
-  // name; a device binding is stored under the URI-encoded account scope with
-  // the plain username on the record. Match on the record's username first,
-  // then the encoded scope. The SW normalizes reported usernames to
-  // /^[A-Za-z0-9_-]{1,32}$/, which encodeURIComponent never throws on.
-  function isSessionDevice(dev, username) {
+  // Session identity chain (proof gate): the session name is
+  // page-influenced, so it is never trusted alone. A device drives sync
+  // only when a proof for that name (bind/read/device-bridge) names the
+  // same userId, and any known publicId agrees on both sides. Bind proofs
+  // do not expire; read proofs live PROOF_READ_TTL_MS, device proofs
+  // PROOF_DEVICE_TTL_MS; a future stamp fails closed.
+  function normalizeName(v) {
+    return typeof v === 'string' ? v.trim().toLowerCase() : '';
+  }
+  function identityCompatibleIds(a, b) {
+    if (!a || !b) return false;
+    const au = Number(a.userId); const bu = Number(b.userId);
+    if (!Number.isSafeInteger(au) || au <= 0) return false;
+    if (!Number.isSafeInteger(bu) || bu <= 0) return false;
+    if (au !== bu) return false;
+    if (a.publicId && b.publicId && a.publicId !== b.publicId) return false;
+    return true;
+  }
+  function sessionIdentity(session, proof, nowMs) {
+    if (!session || !session.signedIn || !normalizeName(session.username)) return null;
+    if (!proof || !Number.isSafeInteger(Number(proof.userId)) || Number(proof.userId) <= 0) return null;
+    if (proof.username && normalizeName(proof.username) !== normalizeName(session.username)) return null;
+    if (!Number.isFinite(proof.at) || proof.at <= 0) return null;
+    const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const age = t - proof.at;
+    if (age < 0) return null;
+    if (proof.source === 'read') { if (age >= PROOF_READ_TTL_MS) return null; }
+    else if (proof.source === 'device') { if (age >= PROOF_DEVICE_TTL_MS) return null; }
+    else if (proof.source !== 'bind') return null;
+    return { userId: Number(proof.userId), publicId: proof.publicId || null };
+  }
+  function deviceNameMatches(dev, username) {
     if (!dev || !username) return false;
-    if (dev.username === username) return true;
+    if (dev.username && normalizeName(dev.username) === normalizeName(username)) return true;
     // A stored session can be foreign-written; encodeURIComponent throws on a
-    // lone surrogate. Treat that as "no match" (the engine then stays unbound)
-    // instead of failing the whole drain/pull.
+    // lone surrogate. Treat that as "no match" instead of failing the drain.
     try { return dev.account === encodeURIComponent(username); } catch (_) { return false; }
   }
+  // proof === undefined keeps the pure helper's legacy name-only behavior
+  // for direct callers; every engine path passes the resolved proof (null
+  // means gated out). A string session is the old two-argument form.
+  function isSessionDevice(dev, session, proof, nowMs) {
+    if (!dev) return false;
+    if (typeof session === 'string') return deviceNameMatches(dev, session);
+    if (!session || !session.signedIn) return false;
+    if (proof === undefined) return deviceNameMatches(dev, session.username);
+    const id = sessionIdentity(session, proof, nowMs);
+    if (!id) return false;
+    return identityCompatibleIds(id, dev);
+  }
 
-  // State after a mode (re)arm. No session ever reported -> legacy rule: the
-  // bindings decide (idle when any exist). Signed out -> signed_out whatever
-  // is bound. Signed in -> idle only while THIS username has a binding, else
-  // unbound (the binding that drives sync does not follow another account).
-  function syncStateFor(devices, session) {
+  // State after a mode (re)arm. No session ever reported -> legacy rule.
+  function syncStateFor(devices, session, proof, nowMs) {
     if (!session) return devices.length ? 'idle' : 'unbound';
     if (!session.signedIn) return 'signed_out';
-    return devices.some(function (d) { return isSessionDevice(d, session.username); })
+    return devices.some(function (d) { return isSessionDevice(d, session, proof, nowMs); })
       ? 'idle' : 'unbound';
   }
 
@@ -166,6 +202,42 @@
     let syncEpoch = 0;
 
     function setState(next) { state = next; }
+
+    // The one eligibility resolution every engine path shares. No session
+    // ever reported -> legacy all-devices rule. Signed in -> the proof for
+    // the session name decides; two devices claiming the session identity
+    // (rowid reuse / index conflict) yield none. With no proof, a fresh
+    // session plus exactly one name-matching device may bridge for the
+    // device-proof TTL (pre-registry installs); it can never widen to a
+    // second device.
+    async function eligibleDevices() {
+      const session = await store.getSession();
+      const devices = await store.listDevices();
+      if (!session) return { session: session, devices: devices, legacy: true, proof: null };
+      if (!session.signedIn) return { session: session, devices: [], legacy: false, proof: null };
+      let proof = null;
+      if (typeof store.getProof === 'function' && session.username) {
+        try { proof = await store.getProof(session.username); } catch (_) { proof = null; }
+      }
+      if (!proof) {
+        const named = devices.filter(function (d) { return deviceNameMatches(d, session.username); });
+        const fresh = Number.isFinite(session.at) && session.at > 0 &&
+          now() - session.at >= 0 && now() - session.at < PROOF_DEVICE_TTL_MS;
+        if (fresh && named.length === 1 && Number.isSafeInteger(Number(named[0].userId)) && Number(named[0].userId) > 0) {
+          proof = {
+            userId: Number(named[0].userId), publicId: named[0].publicId || null,
+            username: named[0].username || session.username, at: now(), source: 'device',
+          };
+        }
+      }
+      const id = sessionIdentity(session, proof, now());
+      if (!id) return { session: session, devices: [], legacy: false, proof: proof };
+      // Index corroboration when the registry is present: the uid_/pub_
+      // entry must not point at a different sid than the matching device.
+      const matched = devices.filter(function (d) { return identityCompatibleIds(id, d); });
+      if (matched.length !== 1) return { session: session, devices: [], legacy: false, proof: proof };
+      return { session: session, devices: matched, legacy: false, proof: proof };
+    }
 
     /* ---------------- timers / backoff ---------------- */
 
@@ -328,7 +400,10 @@
     // The state the stored devices + session imply right now. Both refresh
     // paths share this one derivation so they can never disagree.
     async function deriveState() {
-      return syncStateFor(await store.listDevices(), await store.getSession());
+      const e = await eligibleDevices();
+      if (!e.session) return e.devices.length ? 'idle' : 'unbound';
+      if (!e.session.signedIn) return 'signed_out';
+      return e.devices.length ? 'idle' : 'unbound';
     }
 
     // MODE refresh: settings/storageMode (or a session report re-arming the
@@ -355,15 +430,16 @@
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') { disableSync(); return; }
       ensureAlarm();
-      const session = await store.getSession();
+      const elig = await eligibleDevices();
+      const session = elig.session;
       if (session && !session.signedIn) { setState('signed_out'); return; }
-      const devices = await store.listDevices();
-      // The session decides which binding drives sync: its device when
-      // reported (unbound -> nothing to migrate or pull), the active account
-      // otherwise (legacy rule, unchanged).
+      const devices = elig.devices;
+      // The session decides which binding drives sync: its proof-gated
+      // device when reported (unbound -> nothing to migrate or pull), all
+      // bindings otherwise (legacy rule, unchanged).
       let target = null;
       if (session && session.signedIn) {
-        target = devices.find(function (d) { return isSessionDevice(d, session.username); }) || null;
+        target = devices[0] || null;
         if (!target) { setState('unbound'); return; }
       }
       if (!devices.length) { setState('unbound'); return; }
@@ -386,9 +462,10 @@
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') { setState('disabled'); return; }
       ensureAlarm();
-      const devices = await store.listDevices();
-      const session = await store.getSession();
-      setState(syncStateFor(devices, session));
+      const elig = await eligibleDevices();
+      const devices = elig.devices;
+      const session = elig.session;
+      setState(await deriveState());
       if (session && !session.signedIn) return; // signed out: nothing to arm
       if (devices.length) {
         await pull().catch(function () {});
@@ -615,12 +692,10 @@
         // Session gate (v2.4.0): signed out stops pulls entirely; signed in
         // pulls only the session account's device; no session ever reported
         // keeps the legacy all-devices pull.
-        const session = await store.getSession();
+        const elig = await eligibleDevices();
+        const session = elig.session;
         if (session && !session.signedIn) { setState('signed_out'); return { skipped: 'signed_out' }; }
-        let devices = await store.listDevices();
-        if (session && session.signedIn) {
-          devices = devices.filter(function (d) { return isSessionDevice(d, session.username); });
-        }
+        let devices = elig.devices;
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let revokedAny = false;
         for (const dev of devices) {
@@ -800,13 +875,11 @@
         // Session gate (v2.4.0): signed out stops the drain; signed in pushes
         // only the session account's device (others idle); no session ever
         // reported keeps the legacy all-devices drain.
-        const session = await store.getSession();
+        const elig = await eligibleDevices();
+        const session = elig.session;
         if (session && !session.signedIn) { setState('signed_out'); return { skipped: 'signed_out' }; }
-        let devices = await store.listDevices();
-        if (session && session.signedIn) {
-          devices = devices.filter(function (d) { return isSessionDevice(d, session.username); });
-          if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
-        }
+        let devices = elig.devices;
+        if (session && session.signedIn && !devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let nextRetryAt = 0;
         const revokedAccounts = new Set();
@@ -820,13 +893,14 @@
           }
           // Same re-check for the session: a sign-out (or an account switch
           // whose new account has no binding) must stop the next POST too.
-          const sessionNow = await store.getSession();
+          const eligNow = await eligibleDevices();
+          const sessionNow = eligNow.session;
           if (sessionNow && !sessionNow.signedIn) {
             setState('signed_out');
             return { ok: false, skipped: 'signed_out' };
           }
           if (sessionNow && sessionNow.signedIn &&
-              !devices.some(function (d) { return isSessionDevice(d, sessionNow.username); })) {
+              !eligNow.devices.some(function (d) { return devices.indexOf(d) !== -1 || devices.some(function (x) { return x.deviceId === d.deviceId && x.account === d.account; }); })) {
             setState('unbound');
             return { ok: false, skipped: 'unbound' };
           }
@@ -939,7 +1013,7 @@
           // Mirror the session at completion: the in-loop checks only run
           // between iterations, so a flip during the FINAL push (sign-out or
           // account switch) must not be overwritten with a stale idle.
-          setState(syncStateFor(await store.listDevices(), await store.getSession()));
+          setState(await deriveState());
         } else {
           setState('idle');
         }
@@ -999,14 +1073,10 @@
       // Reconciliation is a signed request like any other: only the binding
       // that drives sync may spend it. No session ever reported keeps the
       // legacy devices[0] target.
-      const session = await store.getSession();
+      const elig = await eligibleDevices();
+      const session = elig.session;
       if (!session || session.signedIn) {
-        const devices = await store.listDevices();
-        let target = devices[0] || null;
-        if (session && session.signedIn) {
-          target = devices.find(function (d) { return isSessionDevice(d, session.username); }) || null;
-        }
-        if (target) await reconcileShare(target);
+        if (elig.devices.length) await reconcileShare(elig.devices[0]);
       }
       await pull();
       await drain();
@@ -1038,12 +1108,12 @@
       // ever reported -> legacy rule: the sole device's account, else null.
       // Signed out -> null. Signed in -> the session's account only while
       // that username still has a device binding.
-      const session = await store.getSession();
+      const elig = await eligibleDevices();
+      const session = elig.session;
       let activeAccount = null;
       if (session) {
-        if (session.signedIn && session.username) {
-          const match = devices.find(function (d) { return isSessionDevice(d, session.username); });
-          if (match) activeAccount = match.username || match.account;
+        if (session.signedIn && session.username && elig.devices.length) {
+          activeAccount = elig.devices[0].username || elig.devices[0].account;
         }
       } else if (devices.length === 1) {
         activeAccount = devices[0].username || devices[0].account;
@@ -1065,6 +1135,13 @@
       // A started-but-unverified challenge survives popup close (it lives in
       // storage); expose it so the popup can rehydrate the wizard instead of
       // silently invalidating the token the user already pasted.
+      let parkedDeviceIds = [];
+      try {
+        if (typeof store.listParked === 'function') {
+          const parks = await store.listParked();
+          parkedDeviceIds = (parks || []).map(function (pk) { return pk.deviceId; });
+        }
+      } catch (_) { parkedDeviceIds = []; }
       const storedPending = await store.getPending();
       const keyStorage = identity.getKeyStorageKind ? identity.getKeyStorageKind() : null;
       return {
@@ -1088,6 +1165,9 @@
             account: d.account,
             name: d.username,
             createdAt: d.boundAt,
+            userId: Number.isSafeInteger(Number(d.userId)) ? Number(d.userId) : null,
+            publicId: d.publicId || null,
+            parkedRevokePending: parkedDeviceIds.indexOf(d.deviceId) !== -1,
             current: Boolean(device && d.deviceId === device.deviceId),
           };
         }),
@@ -1148,6 +1228,11 @@
     isNewer: isNewer,
     isSessionDevice: isSessionDevice,
     syncStateFor: syncStateFor,
+    normalizeName: normalizeName,
+    sessionIdentity: sessionIdentity,
+    identityCompatibleIds: identityCompatibleIds,
+    PROOF_READ_TTL_MS: PROOF_READ_TTL_MS,
+    PROOF_DEVICE_TTL_MS: PROOF_DEVICE_TTL_MS,
     parseRetryAfter: parseRetryAfter,
     createEngine: createEngine,
   };

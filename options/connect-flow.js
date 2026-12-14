@@ -97,6 +97,23 @@
     if (code === 'invalid_challenge_response' || code === 'invalid_verify_response') {
       return 'The sync server sent an unexpected answer - reload the extension and try again.';
     }
+    if (code === 'scope_invalid_identity') {
+      return 'The sync server sent an invalid account identity - reload the extension and try again.';
+    }
+    if (code === 'pubkey_mismatch') {
+      return 'This browser\'s sync key does not match the key already linked to that username. If this is a new account under that name, claim it as new below; otherwise use the browser that is already linked.';
+    }
+    if (code.indexOf('combine_') === 0) {
+      var combineCopy = {
+        combine_same_scope: 'Those are the same local scope - pick two different scopes to combine.',
+        combine_not_found: 'One of those local scopes no longer exists - refresh and try again.',
+        combine_cross_account: 'Those two scopes belong to different sync accounts and cannot be combined.',
+        combine_queue_cap: 'Combining would exceed the pending-sync limit - sync or clear some pending changes first.',
+        combine_bind_dst_first: 'Connect the destination scope first (or combine into a connected scope).',
+        combine_plan_stale: 'That combine preview is out of date - preview it again before confirming.'
+      };
+      return combineCopy[code] || 'Those local scopes cannot be combined right now.';
+    }
     if (code === 'not_bound') {
       return 'This browser is not connected to a sync account yet - connect first.';
     }
@@ -189,6 +206,24 @@
     // the superseded run to settle, so the two never race on a one-time
     // challenge.
     var tails = Object.create(null);
+    var confirmClaim = typeof d.confirmClaim === 'function' ? d.confirmClaim : null;
+
+    // One explicit claim retry: only a 409 pubkey_mismatch, only after the
+    // host page's confirm callback agrees, only once per run.
+    function claimRetry(state, res, retry) {
+      if (state.claimUsed || !res || res.ok || res.error !== 'pubkey_mismatch' || !confirmClaim) {
+        return Promise.resolve(res);
+      }
+      state.claimUsed = true;
+      return Promise.resolve()
+        .then(function () { return confirmClaim(); })
+        .then(function (yes) { return yes ? retry() : res; })
+        .then(function (next) { return unwrap(next); }, function () { return res; });
+    }
+    function withClaim(msg, claim) {
+      if (claim) msg.claimNewAccount = true;
+      return msg;
+    }
 
     function alive(my) { return my === seq; }
     function emit(my, stage, info) {
@@ -221,7 +256,8 @@
     // -> solve -> complete, re-beginning on anubis_blocked (retry-after 5s),
     // at most attemptMax times. Every await is followed by an alive() check:
     // a cancelled run stops before its next message.
-    async function relayLoop(my, token, carrier) {
+    async function relayLoop(my, token, carrier, claimState) {
+      claimState = claimState || { claimUsed: false };
       for (var attempt = 1; attempt <= attemptMax; attempt++) {
         if (!alive(my)) return cancelled();
         emit(my, 'pow', { attempt: attempt, max: attemptMax });
@@ -236,6 +272,12 @@
             var plainMsg = { type: 'qs2_verify', token: token };
             if (carrier === 'list_title') plainMsg.carrier = 'list_title';
             var plain = unwrap(await send(plainMsg));
+            if (!alive(my)) return cancelled();
+            plain = await claimRetry(claimState, plain, function () {
+              var retryMsg = { type: 'qs2_verify', token: token, claimNewAccount: true };
+              if (carrier === 'list_title') retryMsg.carrier = 'list_title';
+              return send(retryMsg);
+            });
             if (!alive(my)) return cancelled();
             return plain.ok
               ? { ok: true, username: plain.username, via: carrier === 'list_title' ? 'read_a' : 'bio' }
@@ -253,7 +295,7 @@
         }));
         if (!alive(my)) return cancelled();
         if (!solved.ok) return { ok: false, error: solved.error || 'pow_failed' };
-        var completed = unwrap(await send({
+        var completed = unwrap(await send(withClaim({
           type: 'qs2_verifyPowComplete',
           token: token,
           carrier: carrier,
@@ -264,7 +306,7 @@
             // Sane positive real solve time (Anubis sanity-checks it).
             elapsedTimeMs: Math.max(1, now() - solveStartedAt),
           },
-        }));
+        }, claimState.claimAgain)));
         if (!alive(my)) return cancelled();
         if (completed.ok) {
           return {
@@ -274,6 +316,13 @@
           };
         }
         var cErr = completed.error || 'pow_complete_failed';
+        if (cErr === 'pubkey_mismatch' && !claimState.claimUsed && confirmClaim) {
+          claimState.claimUsed = true;
+          var agreed = false;
+          try { agreed = await confirmClaim(); } catch (_) { agreed = false; }
+          if (!alive(my)) return cancelled();
+          if (agreed && attempt < attemptMax) { claimState.claimAgain = true; continue; }
+        }
         if (cErr === 'anubis_blocked' && attempt < attemptMax) {
           var waitMs = completed.retryAfterMs > 0
             ? Math.max(completed.retryAfterMs, retryMinMs)
@@ -288,15 +337,20 @@
     }
 
     /* Primary flow: the list-title carrier (see background/v2-connect.js). */
-    async function runListOnce(my, token) {
+    async function runListOnce(my, token, opts) {
       if (!send) return { ok: false, error: 'connect_unavailable' };
       active = true;
+      var claimState = { claimUsed: !!(opts && opts.claimNewAccount), claimAgain: !!(opts && opts.claimNewAccount) };
       try {
         if (!connectApi) {
           // Degraded: the state-machine module is missing from this build.
           // One direct Read A attempt - no polling, no relay.
           emit(my, 'checking', {});
-          var res = unwrap(await send({ type: 'qs2_verify', token: token, carrier: 'list_title' }));
+          var res = unwrap(await send(withClaim({ type: 'qs2_verify', token: token, carrier: 'list_title' }, claimState.claimAgain)));
+          if (!alive(my)) return cancelled();
+          res = await claimRetry(claimState, res, function () {
+            return send({ type: 'qs2_verify', token: token, carrier: 'list_title', claimNewAccount: true });
+          });
           if (!alive(my)) return cancelled();
           return res.ok
             ? { ok: true, username: res.username, via: 'read_a' }
@@ -304,7 +358,13 @@
         }
         var runner = connectApi.createConnect({
           pollList: guarded(my, function (t) { return send({ type: 'qs2_pollList', token: t }); }),
-          verify: guarded(my, function (t, carrier) { return send({ type: 'qs2_verify', token: t, carrier: carrier }); }),
+          verify: guarded(my, async function (t, carrier) {
+            var first = unwrap(await send(withClaim({ type: 'qs2_verify', token: t, carrier: carrier }, claimState.claimAgain)));
+            if (!alive(my)) return { ok: false, error: 'cancelled' };
+            return claimRetry(claimState, first, function () {
+              return send({ type: 'qs2_verify', token: t, carrier: carrier, claimNewAccount: true });
+            });
+          }),
           powBegin: guarded(my, function (t, carrier) { return send({ type: 'qs2_verifyPowBegin', token: t, carrier: carrier }); }),
           powSolve: guarded(my, function (randomData, difficulty) {
             // The machine emits 'solving' through the onProgress callback,
@@ -314,8 +374,13 @@
             emit(my, 'solving', {});
             return send({ type: 'qs2_verifyPowSolve', randomData: randomData, difficulty: difficulty });
           }),
-          powComplete: guarded(my, function (t, carrier, pow) {
-            return send({ type: 'qs2_verifyPowComplete', token: t, carrier: carrier, pow: pow });
+          powComplete: guarded(my, async function (t, carrier, pow) {
+            var first = unwrap(await send(withClaim(
+              { type: 'qs2_verifyPowComplete', token: t, carrier: carrier, pow: pow }, claimState.claimAgain)));
+            if (!alive(my)) return { ok: false, error: 'cancelled' };
+            return claimRetry(claimState, first, function () {
+              return send({ type: 'qs2_verifyPowComplete', token: t, carrier: carrier, pow: pow, claimNewAccount: true });
+            });
           }),
           // A cancelled run must not keep the shared runner sleeping out its
           // poll/retry window: resolve its waits immediately so it unwinds
@@ -341,18 +406,23 @@
     }
 
     /* Fallback flow: the bio carrier (plain verify, relayed when blocked). */
-    async function runBioOnce(my, token) {
+    async function runBioOnce(my, token, opts) {
       if (!send) return { ok: false, error: 'connect_unavailable' };
       active = true;
+      var claimState = { claimUsed: !!(opts && opts.claimNewAccount), claimAgain: !!(opts && opts.claimNewAccount) };
       try {
         emit(my, 'checking', {});
-        var res = unwrap(await send({ type: 'qs2_verify', token: token }));
+        var res = unwrap(await send(withClaim({ type: 'qs2_verify', token: token }, claimState.claimAgain)));
+        if (!alive(my)) return cancelled();
+        res = await claimRetry(claimState, res, function () {
+          return send({ type: 'qs2_verify', token: token, claimNewAccount: true });
+        });
         if (!alive(my)) return cancelled();
         if (res.ok) return { ok: true, username: res.username, via: 'bio' };
         var code = res.error || 'verify_failed';
-        if (isTerminalError(code)) return { ok: false, error: code };
+        if (isTerminalError(code) || code === 'pubkey_mismatch') return { ok: false, error: code };
         // Not terminal: the profile read may be bot-blocked - relay it.
-        return await relayLoop(my, token, 'bio');
+        return await relayLoop(my, token, 'bio', claimState);
       } catch (err) {
         return { ok: false, error: String(err && err.message || err) };
       } finally {
@@ -363,20 +433,20 @@
     // A run captures its generation when requested, not when it finally
     // starts: a run cancelled while queued behind another must not come back
     // to life. The queue is per token so a takeover never overlaps.
-    function startRun(token, runner) {
+    function startRun(token, runner, opts) {
       var my = ++seq;
       return serialized(token, function () {
         if (!alive(my)) return cancelled();
-        return runner(my, token);
+        return runner(my, token, opts || {});
       });
     }
 
-    function runList(token) {
-      return startRun(token, runListOnce);
+    function runList(token, opts) {
+      return startRun(token, runListOnce, opts);
     }
 
-    function runBio(token) {
-      return startRun(token, runBioOnce);
+    function runBio(token, opts) {
+      return startRun(token, runBioOnce, opts);
     }
 
     function cancel() {
