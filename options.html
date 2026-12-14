@@ -107,6 +107,16 @@
       <p id="import-result" class="result hidden" role="status"></p>
     </section>
 
+    <section class="card" aria-labelledby="delete-title">
+      <h2 id="delete-title">Delete local data</h2>
+      <p class="hint">Removes saved ratings from this browser only - the rating capture, its pending sync queue and rating timestamps, globally or for one account below. Your account stays connected: the device binding, registry, settings and the server copy are untouched, and nothing is deleted server-side. Export first (above) if you want a backup file; restoring later means importing an export or a full re-sync.</p>
+      <ul id="account-data-list" class="device-list">
+        <li class="muted">No saved ratings on this device.</li>
+      </ul>
+      <p><button id="delete-all-data" type="button" class="danger">Delete all local data</button></p>
+      <p id="delete-result" class="result hidden" role="status"></p>
+    </section>
+
     <footer class="page-footer">
       <p>Quarterloggd keeps exact ratings that Backloggd itself cannot store. Ratings are not treated as secret data; see the options above for what is shared.</p>
     </footer>

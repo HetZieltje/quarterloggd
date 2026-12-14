@@ -5,6 +5,7 @@
 //   qs2_getSettings, qs2_setSettings {patch}, qs2_getStatus,
 //   qs2_startChallenge {username}, qs2_verify {token, carrier?},
 //   qs2_disconnect, qs2_revokeDevice {deviceId}, qs2_export, qs2_import {text},
+//   qs2_deleteAllRatings, qs2_deleteAccountRatings {account},
 //   qs2_getProfileRatings {username},
 //   qs2_pollList {token}, qs2_verifyPowBegin {token, carrier?},
 //   qs2_verifyPowSolve {randomData, difficulty},
@@ -143,7 +144,15 @@
   }
 
   async function getStatus() {
-    return { ok: true, status: await engine.status() };
+    const status = await engine.status();
+    // Accounts holding local rating capture (bound or local-only) for the
+    // options delete list; additive, so older pages ignore it.
+    try {
+      status.accountsWithData = await store.listAccountsWithData();
+    } catch (_) {
+      status.accountsWithData = [];
+    }
+    return { ok: true, status: status };
   }
 
   async function startChallenge(msg) {
@@ -549,6 +558,24 @@
     return { ok: true };
   }
 
+  // Browser-only wipe of the local rating capture: no server call, no
+  // revoke, no disconnect - the account stays connected and keeps syncing.
+  // The store keeps the pull watermark, so deleted older ratings are not
+  // re-fetched by the next incremental pull.
+  async function deleteAllRatings() {
+    const deleted = await store.deleteAllRatings();
+    return { ok: true, deleted: deleted };
+  }
+
+  async function deleteAccountRatings(msg) {
+    const account = msg && msg.account;
+    if (typeof account !== 'string' || !account || account.length > 160) {
+      return { ok: false, error: 'invalid_account' };
+    }
+    const deleted = await store.deleteRatingsForAccount(account);
+    return { ok: true, deleted: deleted };
+  }
+
   async function exportRatings() {
     // Export works in every storage mode (architecture section 6.2): every
     // known account (bound devices plus unscoped V1 entries) merged LWW
@@ -802,6 +829,8 @@
         case 'qs2_verify': return await verify(msg);
         case 'qs2_disconnect': return await disconnect();
         case 'qs2_revokeDevice': return await revokeDevice(msg);
+        case 'qs2_deleteAllRatings': return await deleteAllRatings();
+        case 'qs2_deleteAccountRatings': return await deleteAccountRatings(msg);
         case 'qs2_export': return await exportRatings();
         case 'qs2_import': return await importRatings(msg);
         case 'qs2_getProfileRatings': return await getProfileRatings(msg);

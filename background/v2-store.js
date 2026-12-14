@@ -1075,6 +1075,147 @@
         });
       });
     }
+
+    /* ---------------- delete local rating capture ---------------- */
+    // Browser-only wipe of the rating capture: stars/log keys, the
+    // per-account queue and per-game meta go; bindings, registry, settings,
+    // session, the pending challenge, lastError, the pull watermark and the
+    // migrated flag stay. Keeping lastpull_/migrated_ is what makes the wipe
+    // stick: the incremental pull keeps its since= watermark, so older
+    // server ratings are not re-fetched. A full pull (after the retention
+    // gap, or a cleared watermark) would restore them from the server copy -
+    // the server is the backup, and re-importing an export restores too.
+    // Stars removal goes through apply() tombstones so the removal event is
+    // echo-suppressed instead of being read as a user clear that would
+    // queue a tombstone and delete the server copy.
+    function starsGamesFor(all, account) {
+      const games = [];
+      Object.keys(all).forEach(function (k) {
+        const p = parseStarsKey(k);
+        if (p && p.account === account) games.push(p.gameId);
+      });
+      return games.sort(function (a, b) { return Number(a) - Number(b); });
+    }
+    function metaKeysFor(all, account) {
+      const prefix = PREFIX + 'meta_' + account + '_';
+      return Object.keys(all).filter(function (k) {
+        return k.indexOf(prefix) === 0 && /^\d+$/.test(k.slice(prefix.length));
+      }).sort();
+    }
+    function logKeysFor(all, account) {
+      return Object.keys(all).filter(function (k) {
+        const p = parseLogKey(k);
+        return !!(p && p.account === account);
+      }).sort();
+    }
+    // Caller holds the registry lock. The meta pass includes every wiped
+    // game's meta key explicitly: apply() stamps meta for games that had
+    // stars without meta, and those keys are not in the snapshot.
+    async function wipeCaptureForAccount(all, account) {
+      const games = starsGamesFor(all, account);
+      const stamp = { updatedAt: now(), deviceId: null, syncedAt: null };
+      for (let i = 0; i < games.length; i++) {
+        await apply(account, games[i], 0, stamp);
+      }
+      const seen = {};
+      const removals = [];
+      const add = function (k) {
+        if (!seen[k]) { seen[k] = true; removals.push(k); }
+      };
+      metaKeysFor(all, account).forEach(add);
+      games.forEach(function (g) { add(metaKey(account, g)); });
+      logKeysFor(all, account).forEach(add);
+      add(queueKey(account));
+      for (let i = 0; i < removals.length; i += 500) {
+        await remove(removals.slice(i, i + 500));
+      }
+      return games.length;
+    }
+    // Every account holding local capture data - bound or local-only - with
+    // a display name where resolvable (device, then alias, then index, then
+    // the decoded sid) plus stars/queue counts for the options list.
+    function listAccountsWithData() {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const devPrefix = PREFIX + 'dev_';
+        const devNameBySid = {};
+        const aliasNameBySid = {};
+        const indexNameBySid = {};
+        Object.keys(all).sort().forEach(function (k) {
+          if (k.indexOf(devPrefix) === 0) {
+            const rec = all[k];
+            if (rec && typeof rec === 'object' && typeof rec.username === 'string' && rec.username) {
+              devNameBySid[k.slice(devPrefix.length)] = rec.username;
+            }
+          } else if (k.indexOf(SCOPE_PREFIX) === 0) {
+            const a = normalizeAliasEntry(all[k]);
+            if (a && a.username && !aliasNameBySid[a.sid]) aliasNameBySid[a.sid] = a.username;
+          } else if (k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
+            const e = normalizeAliasEntry(all[k]);
+            if (e && e.username && !indexNameBySid[e.sid]) indexNameBySid[e.sid] = e.username;
+          }
+        });
+        const byAccount = {};
+        const ensure = function (acct) {
+          return byAccount[acct] || (byAccount[acct] = { ratings: 0, queued: 0 });
+        };
+        Object.keys(all).forEach(function (k) {
+          const ps = parseStarsKey(k);
+          if (ps && ps.account) ensure(ps.account).ratings++;
+        });
+        Object.keys(all).forEach(function (k) {
+          if (k.indexOf(PREFIX + 'queue_') !== 0) return;
+          const acct = k.slice((PREFIX + 'queue_').length);
+          if (!acct) return;
+          const q = all[k];
+          if (!q || typeof q !== 'object' || Array.isArray(q)) return;
+          const n = Object.keys(q).length;
+          // Queue-only accounts (pending edits, no stars left) still hold
+          // local rating data the user may want gone.
+          if (n || byAccount[acct]) ensure(acct).queued = n;
+        });
+        return Object.keys(byAccount).sort().map(function (acct) {
+          return {
+            account: acct,
+            name: devNameBySid[acct] || aliasNameBySid[acct] ||
+              indexNameBySid[acct] || displayNameFor(acct),
+            ratings: byAccount[acct].ratings,
+            queued: byAccount[acct].queued,
+            bound: !!all[devKey(acct)],
+          };
+        });
+      });
+    }
+    function deleteRatingsForAccount(account) {
+      return withRegistryLock(async function () {
+        if (!isValidSid(account)) throw new Error('invalid_account');
+        const all = await get(null);
+        return wipeCaptureForAccount(all, account);
+      });
+    }
+    function deleteAllRatings() {
+      return withRegistryLock(async function () {
+        const all = await get(null);
+        const accounts = new Set();
+        Object.keys(all).forEach(function (k) {
+          const ps = parseStarsKey(k);
+          if (ps) accounts.add(ps.account);
+          const pl = parseLogKey(k);
+          if (pl) accounts.add(pl.account);
+        });
+        // Queue/meta-only scopes (no stars/log keys left) still get cleaned.
+        Object.keys(all).forEach(function (k) {
+          const p = parseAccountKey(k);
+          if (p && (p.family === 'queue' || p.family === 'meta')) accounts.add(p.account);
+        });
+        let deleted = 0;
+        const sorted = Array.from(accounts).sort();
+        for (let i = 0; i < sorted.length; i++) {
+          deleted += await wipeCaptureForAccount(all, sorted[i]);
+        }
+        return deleted;
+      });
+    }
     // Reuse is allowed only when alias, both indexes (when known), the live
     // device record, the server URL, the freshness window and the park and
     // conflict checks all agree; any disagreement mints fresh. A future stamp
@@ -2120,6 +2261,9 @@
       clearProof: clearProof,
       listParked: listParked,
       listScopes: listScopes,
+      listAccountsWithData: listAccountsWithData,
+      deleteRatingsForAccount: deleteRatingsForAccount,
+      deleteAllRatings: deleteAllRatings,
       pickReuseDevice: pickReuseDevice,
       planBind: planBind,
       commitBind: commitBind,

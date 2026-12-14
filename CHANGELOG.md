@@ -2,6 +2,17 @@
 
 ### Added
 
+- (2.5.17) A "Delete local data" option in Options wipes the saved ratings
+  from this browser, globally or per account, removing the rating capture
+  plus that account's pending sync queue and rating timestamps. It is
+  ratings-only and browser-only: device bindings, the scope registry,
+  settings, session and the server copy are untouched, no credential is
+  revoked, and the account stays connected and keeps syncing (the pull
+  watermark is kept, so deleted older ratings are not re-downloaded;
+  restoring later means importing an export or a full re-sync). The release
+  itself stays reversible per the R1 rollback tier: older builds simply have no
+  delete option.
+
 - (2.5.16) Registry foundation for the user_id rewrite: a scope registry
   (name aliases, uid/publicId indexes, per-name proofs, active_scope) adopted
   metadata-only at startup with device-first repair. No behavior change -

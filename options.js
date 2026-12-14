@@ -12,6 +12,8 @@
  * qs2_verify              { token, carrier?} { username }  (carrier 'list_title' = Read A; default bio)
  * qs2_disconnect          -                  -
  * qs2_revokeDevice        { deviceId, account? } -
+ * qs2_deleteAllRatings    -                  { deleted }   (browser-only wipe)
+ * qs2_deleteAccountRatings { account }      { deleted }
  * qs2_export              -                  { ratings }
  * qs2_import              { text }           { imported?, skipped? }
  * qs2_getProfileRatings   { username }       { ratings, cached?, disabled?, notShared? }
@@ -26,7 +28,8 @@
  *               { deviceId, account?, name?, createdAt?, lastSeenAt?, current? } ],
  *               pending: { token, username, expiresAt } | null,
  *               session: { username, signedIn, at } | null,   (2.4.0)
- *               activeAccount: string | null }                (2.4.0)
+ *               activeAccount: string | null,                 (2.4.0)
+ *               accountsWithData: [{ account, name, ratings, queued, bound }] } (2.5.17)
  *
  * All extension communication goes through the service worker; this page
  * never talks to the API and never reads chrome.storage directly. The
@@ -73,7 +76,10 @@
     exportButton: $('export-button'),
     importInput: $('import-input'),
     exportResult: $('export-result'),
-    importResult: $('import-result')
+    importResult: $('import-result'),
+    accountDataList: $('account-data-list'),
+    deleteAllData: $('delete-all-data'),
+    deleteResult: $('delete-result')
   };
 
   var state = {
@@ -384,6 +390,50 @@
     });
   }
 
+  // Per-account local capture rows (2.5.17): every account holding saved
+  // ratings on this device, bound or local-only, each with its own Delete.
+  function renderAccountsWithData(accounts) {
+    els.accountDataList.textContent = '';
+    if (!Array.isArray(accounts) || !accounts.length) {
+      var empty = document.createElement('li');
+      empty.className = 'muted';
+      empty.textContent = 'No saved ratings on this device.';
+      els.accountDataList.appendChild(empty);
+      return;
+    }
+    accounts.forEach(function (entry) {
+      var item = document.createElement('li');
+      item.className = 'device';
+
+      var info = document.createElement('div');
+      info.className = 'device-info';
+      var name = document.createElement('span');
+      name.className = 'device-name';
+      name.textContent = entry.name || entry.account;
+      var meta = document.createElement('span');
+      meta.className = 'device-meta';
+      var parts = [entry.ratings + ' saved rating' + (entry.ratings === 1 ? '' : 's')];
+      if (entry.queued) parts.push(entry.queued + ' pending sync');
+      if (entry.bound) parts.push('connected');
+      meta.textContent = parts.join(' - ');
+      info.appendChild(name);
+      info.appendChild(meta);
+      item.appendChild(info);
+
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'danger small';
+      del.textContent = 'Delete';
+      del.setAttribute('aria-label',
+        'Delete local ratings for ' + (entry.name || entry.account));
+      del.addEventListener('click', function () {
+        deleteAccountRatings(entry);
+      });
+      item.appendChild(del);
+      els.accountDataList.appendChild(item);
+    });
+  }
+
   function loadStatus() {
     var gen = ++statusGen;
     return send({ type: 'qs2_getStatus' }).then(function (response) {
@@ -403,12 +453,15 @@
         els.connectExtra.textContent = '';
         retractPendingChallenge();
         renderDevices([]);
+        renderAccountsWithData([]);
         return;
       }
       var status = response.status || response;
       state.status = status;
       renderStatus(status);
       renderDevices(Array.isArray(status.devices) ? status.devices : []);
+      renderAccountsWithData(
+        Array.isArray(status.accountsWithData) ? status.accountsWithData : []);
       if (status.pending && status.pending.token) adoptPendingChallenge(status);
       else retractPendingChallenge();
     });
@@ -573,6 +626,44 @@
     });
   }
 
+  /* ------------------------------------------------------------ delete local data */
+
+  function deleteAccountRatings(entry) {
+    var label = entry.name || entry.account;
+    var message = 'Delete ' + label + "'s saved ratings from this browser? This removes the rating capture, its pending sync queue and rating timestamps on this device only. " +
+      label + "'s account stays connected - the device binding, registry, settings and the server copy are untouched, and nothing is deleted server-side. Export first if you want a backup file. This cannot be undone on this browser.";
+    if (!window.confirm(message)) return;
+    hide(els.deleteResult);
+    send({ type: 'qs2_deleteAccountRatings', account: entry.account }).then(function (response) {
+      if (!response.ok) {
+        showResult(els.deleteResult, false, response.error || 'Could not delete the local ratings.');
+        return;
+      }
+      var deleted = typeof response.deleted === 'number' ? response.deleted : 0;
+      showResult(els.deleteResult, true,
+        'Deleted ' + deleted + ' saved rating' + (deleted === 1 ? '' : 's') +
+        ' for ' + label + ' from this browser.');
+      return loadStatus();
+    });
+  }
+
+  function deleteAllRatings() {
+    var message = 'Delete ALL saved ratings from this browser for every account? This removes the rating capture, its pending sync queue and rating timestamps on this device only. Your accounts stay connected - device bindings, registry and settings are untouched, and the server keeps its copy: nothing is deleted server-side. Export first if you want a backup file. Restoring later means importing an export or a full re-sync. This cannot be undone on this browser.';
+    if (!window.confirm(message)) return;
+    hide(els.deleteResult);
+    send({ type: 'qs2_deleteAllRatings' }).then(function (response) {
+      if (!response.ok) {
+        showResult(els.deleteResult, false, response.error || 'Could not delete the local ratings.');
+        return;
+      }
+      var deleted = typeof response.deleted === 'number' ? response.deleted : 0;
+      showResult(els.deleteResult, true,
+        'Deleted ' + deleted + ' saved rating' + (deleted === 1 ? '' : 's') +
+        ' from this browser. Your accounts stay connected.');
+      return loadStatus();
+    });
+  }
+
   /* --------------------------------------------------------------- export/import */
 
   function exportRatings() {
@@ -695,6 +786,7 @@
     els.refreshStatus.addEventListener('click', function () { loadStatus(); });
     els.exportButton.addEventListener('click', exportRatings);
     els.importInput.addEventListener('change', importRatings);
+    els.deleteAllData.addEventListener('click', deleteAllRatings);
 
     els.username.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') startChallenge();
