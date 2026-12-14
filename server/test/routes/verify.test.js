@@ -463,8 +463,8 @@ describe('POST /v1/verify', () => {
     const first = await bindDevice({ username, deviceId });
     expect(first.verifyResponse.status).toBe(200);
 
-    // Revoke via a second device of the same user (same keypair: pubkey
-    // continuity - a fresh keypair would now 409 pubkey_mismatch).
+    // Revoke via a second device of the same user (same keypair reused
+    // here; a fresh keypair would also attach on token proof alone).
     const second = await bindDevice({ username, deviceId: nextDeviceId('rebind2'), keyPair: first.keyPair });
     const revokeRes = await signedFetch({
       method: 'DELETE',
@@ -739,7 +739,7 @@ describe('POST /v1/verify', () => {
     expect(originalRow.username_key).toBeNull();
   });
 
-  it('undetected rename: a fresh keypair cannot squat an active user (409 pubkey_mismatch), claimNewAccount forks a new user', async () => {
+  it('undetected rename: a fresh keypair attaches to the active user (accepted squat window), claimNewAccount still forks', async () => {
     const name = nextUsername('squatwin');
     const victim = await bindDevice({ username: name, canonical: name });
     expect(victim.verifyResponse.status).toBe(200);
@@ -755,14 +755,15 @@ describe('POST /v1/verify', () => {
     expect(pushed.status).toBe(200);
 
     // No rename detection has run: the server still believes this row holds
-    // the name (the squat window). A new holder of the name presenting a
-    // fresh keypair and device must not attach to the victim.
+    // the name (the squat window). Token proof alone attaches the fresh
+    // device: the accepted window gives the SAME userId/publicId and a
+    // second device row - indistinguishable from a legitimate second
+    // browser/machine presenting its own keypair.
     const squatter = await bindDevice({ username: name, canonical: name });
-    expect(squatter.verifyResponse.status).toBe(409);
-    expect((await squatter.verifyResponse.json()).error).toBe('pubkey_mismatch');
+    expect(squatter.verifyResponse.status).toBe(200);
+    expect(squatter.userId).toBe(victim.userId);
+    expect(squatter.publicId).toBe(victim.publicId);
 
-    // Victim untouched: still verified, no squatter device attached, and
-    // /v1/me plus the anonymous read tier carry the same publicId.
     const victimRow = await testEnv.DB
       .prepare('SELECT username_key, public_id FROM users WHERE id = ?')
       .bind(victim.userId)
@@ -770,10 +771,10 @@ describe('POST /v1/verify', () => {
     expect(victimRow.username_key).toBe(name.toLowerCase());
     expect(victimRow.public_id).toBe(victim.publicId);
     const squatterDevice = await testEnv.DB
-      .prepare('SELECT 1 FROM devices WHERE device_id = ?')
+      .prepare('SELECT user_id FROM devices WHERE device_id = ?')
       .bind(squatter.deviceId)
       .first();
-    expect(squatterDevice).toBeFalsy();
+    expect(squatterDevice.user_id).toBe(victim.userId);
 
     const me = await signedFetch({
       method: 'GET',
@@ -793,8 +794,8 @@ describe('POST /v1/verify', () => {
     expect(anonData.publicId).toBe(victim.publicId);
     expect(anonData.ratings.map((r) => r.gameId)).toEqual(['7901']);
 
-    // Explicit claim (P3): the old row is unverified and the claimant gets
-    // a genuinely new, empty identity - never the victim's corpus.
+    // Explicit claimNewAccount: the old row is unverified and the claimant
+    // gets a genuinely new, empty identity - never the victim's corpus.
     const claimant = await bindDevice({ username: name, canonical: name, claimNewAccount: true });
     expect(claimant.verifyResponse.status).toBe(200);
     expect(claimant.userId).not.toBe(victim.userId);
@@ -816,6 +817,73 @@ describe('POST /v1/verify', () => {
       .bind(claimant.userId)
       .first();
     expect(newRatings.n).toBe(0);
+  });
+
+  it('second device: two fresh keypairs attach to one user and sync both ways (LWW merge across devices)', async () => {
+    const username = nextUsername('twodev');
+    const dev1 = await bindDevice({ username, canonical: username });
+    expect(dev1.verifyResponse.status).toBe(200);
+    // Second browser/machine: fresh deviceId AND fresh keypair.
+    const dev2 = await bindDevice({ username, canonical: username });
+    expect(dev2.verifyResponse.status).toBe(200);
+    expect(dev2.userId).toBe(dev1.userId);
+    expect(dev2.publicId).toBe(dev1.publicId);
+
+    const devices = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM devices WHERE user_id = ?')
+      .bind(dev1.userId)
+      .first();
+    expect(devices.n).toBe(2);
+
+    // Device 1 pushes; device 2 pulls it back.
+    const push1 = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: { ratings: [{ gameId: '8001', stars: 4.5, updatedAt: Date.now() }] },
+      deviceId: dev1.deviceId,
+      keyPair: dev1.keyPair,
+    });
+    expect(push1.status).toBe(200);
+
+    const pull2 = await signedFetch({
+      method: 'GET',
+      pathAndQuery: '/v1/ratings',
+      body: null,
+      deviceId: dev2.deviceId,
+      keyPair: dev2.keyPair,
+    });
+    expect(pull2.status).toBe(200);
+    const pulled2 = await pull2.json();
+    const fromDev1 = pulled2.ratings.find((r) => r.gameId === '8001');
+    expect(fromDev1).toBeTruthy();
+    expect(fromDev1.stars).toBe(4.5);
+    expect(fromDev1.deviceId).toBe(dev1.deviceId);
+
+    // Device 2 pushes another rating; device 1 pulls it back.
+    const push2 = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: { ratings: [{ gameId: '8002', stars: 3.25, updatedAt: Date.now() }] },
+      deviceId: dev2.deviceId,
+      keyPair: dev2.keyPair,
+    });
+    expect(push2.status).toBe(200);
+
+    const pull1 = await signedFetch({
+      method: 'GET',
+      pathAndQuery: '/v1/ratings',
+      body: null,
+      deviceId: dev1.deviceId,
+      keyPair: dev1.keyPair,
+    });
+    expect(pull1.status).toBe(200);
+    const pulled1 = await pull1.json();
+    const fromDev2 = pulled1.ratings.find((r) => r.gameId === '8002');
+    expect(fromDev2).toBeTruthy();
+    expect(fromDev2.stars).toBe(3.25);
+    expect(fromDev2.deviceId).toBe(dev2.deviceId);
+    // And device 1's own rating is still there.
+    expect(pulled1.ratings.map((r) => r.gameId).sort()).toEqual(['8001', '8002']);
   });
 
   it('rate-limits /v1/verify per IP in addition to the signature gate', async () => {

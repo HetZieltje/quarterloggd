@@ -146,7 +146,7 @@ describe('security cases (section 11)', () => {
     const second = await bindDevice({
       username,
       deviceId: nextDeviceId('rv2'),
-      keyPair: first.keyPair, // same keypair: pubkey continuity
+      keyPair: first.keyPair, // same keypair reused here
     });
 
     const revoke = await signedFetch({

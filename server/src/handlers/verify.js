@@ -156,47 +156,6 @@ function newPublicId() {
 }
 
 /**
- * Pubkey continuity for attaching a NEW device to an existing user: does
- * the challenge key match a device already registered for userId?
- * Returns { hasDevices, hasActiveDevices, matched, matchedActive }.
- * Runs only after the token is proven, never in precheckBinding, so it
- * cannot become a registration oracle.
- */
-export async function checkUserPubkeyContinuity(db, userId, challengePubkeyJwk) {
-  const rows = await db
-    .prepare('SELECT pubkey_jwk, revoked_at FROM devices WHERE user_id = ?')
-    .bind(userId)
-    .all();
-  const devices = rows && Array.isArray(rows.results) ? rows.results : [];
-  let hasActiveDevices = false;
-  let matched = false;
-  let matchedActive = false;
-  for (const d of devices) {
-    const isActive = d.revoked_at == null;
-    if (isActive) hasActiveDevices = true;
-    if (deviceKeyMatches(d.pubkey_jwk, challengePubkeyJwk)) {
-      matched = true;
-      if (isActive) matchedActive = true;
-    }
-  }
-  return {
-    hasDevices: devices.length > 0,
-    hasActiveDevices,
-    matched,
-    matchedActive,
-  };
-}
-
-/** Policy P3/R1: an active-device match, or a match against a solely
- *  revoked device set (disconnect-then-reconnect in the same browser). */
-function pubkeyContinuityOk(continuity) {
-  return Boolean(
-    continuity &&
-      (continuity.matchedActive || (!continuity.hasActiveDevices && continuity.matched)),
-  );
-}
-
-/**
  * Verdict tail (shared with verify-pow): takes a POSITIVE verdict
  * (canonicalUsername from the fetched page) and performs the username_changed
  * check, atomic single-use consumption, rename recovery, user upsert and
@@ -207,14 +166,6 @@ export async function finalizeBinding(opts) {
   let { existingUser } = opts;
   let { canonicalUsername } = opts;
   const claimNewAccount = opts.claimNewAccount === true;
-  let pubkeyJwk = opts.pubkeyJwk || null;
-  if (!pubkeyJwk && challenge && challenge.pubkey_jwk) {
-    try {
-      pubkeyJwk = JSON.parse(challenge.pubkey_jwk);
-    } catch {
-      pubkeyJwk = null;
-    }
-  }
 
   // Token found. Canonical display case comes from the fetched page.
   canonicalUsername =
@@ -250,24 +201,22 @@ export async function finalizeBinding(opts) {
     });
   }
 
-  // Pubkey continuity (P3): attaching a brand-new deviceId to an active
-  // user requires the challenge key to match a device already registered
-  // for that user (R1 lets a solely-revoked set reconnect). A mismatch
-  // never attaches: 409 pubkey_mismatch by default, or, only with the
-  // explicit claimNewAccount flag, unverify the old row (its devices and
-  // corpus stay) and continue as a genuinely new user below.
-  if (existingUser && !existingDevice) {
-    const continuity = await checkUserPubkeyContinuity(db, existingUser.id, pubkeyJwk);
-    if (!pubkeyContinuityOk(continuity)) {
-      if (!claimNewAccount) {
-        return jsonError('pubkey_mismatch', request, env, 409);
-      }
-      await db
-        .prepare('UPDATE users SET username_key = NULL WHERE id = ? AND username_key = ?')
-        .bind(existingUser.id, usernameKey)
-        .run();
-      existingUser = null;
-    }
+  // Token proof alone attaches a brand-new device to an active user. The
+  // token proven on the pinned profile is the only ownership signal the
+  // server has: a second browser/machine presents a fresh keypair and is
+  // cryptographically indistinguishable from a squatter holding a
+  // renamed-away username, so multi-device sync takes the attach (the
+  // device upsert below INSERTs the new row onto existingUser). The user
+  // accepted that squat window on 2026-12-14; the upgrade path is a
+  // Device-1-signed authorize endpoint once the user_id registry lands. Only an explicit
+  // claimNewAccount forks a genuinely fresh account: unverify the old row
+  // (its devices and corpus stay) and fall through to the new-user insert.
+  if (existingUser && !existingDevice && claimNewAccount) {
+    await db
+      .prepare('UPDATE users SET username_key = NULL WHERE id = ? AND username_key = ?')
+      .bind(existingUser.id, usernameKey)
+      .run();
+    existingUser = null;
   }
 
   // Rename recovery (section 5.1): the challenge name has no current holder
@@ -353,19 +302,15 @@ export async function finalizeBinding(opts) {
     } catch (err) {
       // Two concurrent verifies for the same free username: the loser hits
       // the UNIQUE constraint after its token was consumed. Re-read instead
-      // of 500ing - the winner's user row is the correct target, but only
-      // when pubkey continuity holds: never attach a loser's device to the
-      // winner without a matching pubkey.
+      // of 500ing: the loser attaches to the winner unconditionally (token
+      // proof alone, the same policy as a fresh device on an active user),
+      // so the device upsert below adds its row onto winner.id.
       if (!/UNIQUE/i.test(String(err && err.message))) throw err;
       const winner = await db
         .prepare('SELECT id, public_id FROM users WHERE username_key = ?')
         .bind(usernameKey)
         .first();
       if (!winner) return jsonError('verify_failed', request, env, 500);
-      const continuity = await checkUserPubkeyContinuity(db, winner.id, pubkeyJwk);
-      if (!pubkeyContinuityOk(continuity)) {
-        return jsonError('pubkey_mismatch', request, env, 409);
-      }
       userId = winner.id;
       publicId = winner.public_id || null;
       deviceInserted = false;
@@ -515,7 +460,8 @@ export async function handleVerify(request, env, now) {
     return jsonError('invalid_carrier', request, env, 400);
   }
   // Unsigned body field outside the verify canonical; default false. Only
-  // an explicit true may fork a pubkey-mismatch claim (policy P3).
+  // an explicit true forks a genuinely new account instead of attaching
+  // the new device to the active user.
   const claimNewAccount = body.claimNewAccount === true;
 
   const gated = await gateVerify(request, env, now, body);

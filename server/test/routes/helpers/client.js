@@ -178,7 +178,7 @@ export async function signedFetch({
  *              challenge row directly (caller must have registered the
  *              token on a fake profile beforehand, or wants it absent)
  *   keyPair    reuse a keypair (e.g. to test wrong-key verification)
- *   claimNewAccount  send the explicit P3 claim flag on verify
+ *   claimNewAccount  send the explicit claim flag on verify (fork a new user)
  *   expiresAt  override for seeded challenges (expiry tests)
  *   usedAt     override for seeded challenges (used-token tests)
  */
