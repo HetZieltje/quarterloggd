@@ -773,9 +773,89 @@
     // timestamp. A local-mode edit also stamps meta (handleEdit does it in
     // every mode), so meta alone must never mean "already backed up": only an
     // existing QUEUE entry does.
+    // Post-migration re-queue sweep (2.6.1): local-mode edits after the
+    // one-shot migration stamp meta (syncedAt null) but queue nothing, and
+    // the pull's since-watermark never returns the older server record, so
+    // mergeRecord never re-queues them - the edit would sit forever. This
+    // pure-local sweep (no fetch) queues anything not already queued whose
+    // meta shows it was never pushed. A present meta is the tombstone
+    // discriminator: an absent star WITH meta and syncedAt null is an
+    // intentional local-mode clear; without meta it is ambiguous ("never
+    // rated" vs a failed read) and must not become a tombstone. Runs in
+    // migrateIfNeeded's skip branch because that already runs on every
+    // refreshMode/enableSync re-enable, exactly when queued work is wanted.
+    async function requeueUnpushed(account) {
+      const settings = await store.getSettings();
+      if (settings.storageMode !== 'sync') return { skipped: 'migrated' };
+      const epoch = syncEpoch;
+      let requeued = 0;
+      const result = await store.withAccountLock(account, async function () {
+        if (syncEpoch !== epoch) return null;
+        const devRecord = await store.getDevice(account);
+        if (syncEpoch !== epoch) return null;
+        const local = await store.listStars(account);
+        if (syncEpoch !== epoch) return null;
+        const metas = await store.listMeta(account);
+        if (syncEpoch !== epoch) return null;
+        const queue = await store.getQueue(account);
+        if (syncEpoch !== epoch) return null;
+        const games = {};
+        Object.keys(local).forEach(function (g) { games[g] = true; });
+        Object.keys(metas).forEach(function (g) { games[g] = true; });
+        for (const gameId of Object.keys(games)) {
+          if (syncEpoch !== epoch) return null;
+          if (queue[gameId]) continue; // already queued (mergeRecord's rule)
+          const meta = metas[gameId] || null;
+          // Pushed already: drain stamps syncedAt on acceptance and
+          // mergeRecord's apply stamps it too. Local-mode edits reset it
+          // to null, which is exactly the re-queue signal.
+          if (meta && Number.isFinite(meta.syncedAt) && meta.syncedAt > 0) continue;
+          const hasLocal = Object.prototype.hasOwnProperty.call(local, gameId);
+          let stars;
+          if (hasLocal) {
+            stars = validStars(local[gameId]);
+            if (stars === null) continue;
+          } else {
+            if (!meta) continue; // absent value without meta: never queue 0
+            stars = 0; // intentional local-mode clear -> tombstone
+          }
+          const stamp = meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0
+            ? meta.updatedAt
+            : now();
+          const deviceId = meta && meta.deviceId ? meta.deviceId
+            : (devRecord ? devRecord.deviceId : null);
+          // Upsert BEFORE any meta stamp (block-never-drop, like
+          // handleEdit): on queue_full nothing is stamped, syncedAt stays
+          // null, and the next pass retries this game.
+          const res = await store.upsertQueue(account, gameId, {
+            stars: stars,
+            updatedAt: stamp,
+            deviceId: deviceId,
+          }, QUEUE_CAP);
+          if (!res.ok) return false;
+          queue[gameId] = true;
+          requeued++;
+          if (!meta || stamp !== meta.updatedAt) {
+            await store.setMeta(account, gameId, {
+              updatedAt: stamp, deviceId: deviceId, syncedAt: null,
+            });
+          }
+          if (syncEpoch !== epoch) return null;
+        }
+        return true;
+      });
+      if (result === null) return { ok: false, skipped: 'disabled' };
+      if (!result) {
+        await store.setLastError('queue_full');
+        return { ok: false, reason: 'queue_full' };
+      }
+      if (requeued) scheduleDrain(0);
+      return { skipped: 'migrated', requeued: requeued };
+    }
+
     async function migrateIfNeeded(account) {
       if (!account) return { skipped: 'no_account' };
-      if (await store.isMigrated(account)) return { skipped: 'migrated' };
+      if (await store.isMigrated(account)) return requeueUnpushed(account);
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') return { skipped: 'local' };
       const devRecord = await store.getDevice(account);
@@ -976,6 +1056,32 @@
               }
             });
             const removed = await store.removeQueueEntries(dev.account, done);
+            // Stamp syncedAt for accepted entries whose meta still matches
+            // the pushed snapshot: this is the discriminator the
+            // post-migration re-queue sweep (requeueUnpushed) relies on to
+            // avoid re-pushing on every pass. A newer local edit (meta
+            // moved on, or a fresh queue entry queued) keeps syncedAt
+            // null and stays queued for the next drain. Best-effort: if
+            // sync is disabled mid-stamp the next sweep re-queues once
+            // (an idempotent re-push of the same value).
+            for (const item of done) {
+              if (syncEpoch !== epoch) break;
+              const gameId = item.gameId;
+              const entry = item.entry;
+              await store.withAccountLock(dev.account, async function () {
+                const metaNow = await store.getMeta(dev.account, gameId);
+                if (!metaNow || metaNow.updatedAt !== entry.updatedAt) return;
+                const qNow = await store.getQueue(dev.account);
+                const cur = qNow[gameId];
+                if (cur && cur.updatedAt === entry.updatedAt &&
+                    cur.stars === entry.stars) return; // not actually removed
+                await store.setMeta(dev.account, gameId, {
+                  updatedAt: metaNow.updatedAt,
+                  deviceId: metaNow.deviceId || null,
+                  syncedAt: now(),
+                });
+              });
+            }
             if (retries.length) await store.updateQueueEntries(dev.account, retries);
             if (reasons.size) {
               await store.setLastError('push_rejected: ' + Array.from(reasons).join(', '));

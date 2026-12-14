@@ -442,7 +442,7 @@ test('enableSync does not repeat the full pull right after migration', async fun
   assert.equal(ratingsGets, 2);
 });
 
-test('migration is server-wins, queues local-only values, and runs once', async function () {
+test('migration is server-wins, queues local-only values, and skips the pull once migrated', async function () {
   const serverRecords = [{ gameId: '111', stars: 4.25, updatedAt: 500, deviceId: 'srv' }];
   const rig = createRig({
     fetch: async function () { return { status: 200, body: { ratings: serverRecords } }; },
@@ -466,10 +466,121 @@ test('migration is server-wins, queues local-only values, and runs once', async 
   assert.equal(queue['111'], undefined);
   assert.equal(await rig.store.isMigrated('acct'), true);
 
+  // 2.6.1 contract change: the skip path no longer returns bare. It skips
+  // the pull/merge (zero fetches, unchanged) but runs the local-only
+  // re-queue sweep; here nothing is unpushed-but-unqueued, so requeued 0
+  // and the already-queued 222 entry is untouched.
   const callsBefore = rig.fetchFn.calls.length;
   const second = await rig.engine.migrateIfNeeded('acct');
-  assert.deepEqual(second, { skipped: 'migrated' });
+  assert.deepEqual(second, { skipped: 'migrated', requeued: 0 });
   assert.equal(rig.fetchFn.calls.length, callsBefore);
+  assert.deepEqual((await rig.store.getQueue('acct'))['222'],
+    { stars: 2.75, updatedAt: rig.clock.now, deviceId: 'd1' });
+});
+
+const STARS222 = 'bgd_qs_stars_acct_222';
+
+async function migratedRig(serverRecords) {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') return { status: 200, body: { accepted: 1, rejected: [] } };
+      return { status: 200, body: { ratings: serverRecords } };
+    },
+  });
+  await rig.seed({ 'bgd_qs_stars_acct_111': 3.5, [STARS222]: 2.75 });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  const res = await rig.engine.migrateIfNeeded('acct');
+  assert.equal(res.ok, true);
+  await rig.engine.drain(); // pushes 222; stamps syncedAt on acceptance
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  return rig;
+}
+
+test('post-migration: a local-mode edit is re-queued by the skip-path sweep and pushed', async function () {
+  const rig = await migratedRig([{ gameId: '111', stars: 4.25, updatedAt: 500, deviceId: 'srv' }]);
+  assert.ok((await rig.store.getMeta('acct', '222')).syncedAt > 0, 'drain stamped syncedAt');
+
+  // Switch to local and edit: meta stamped (syncedAt null), nothing queued.
+  rig.clock.now += 1000;
+  await rig.store.updateSettings({ storageMode: 'local' });
+  await rig.seed({ [STARS222]: 4.5 });
+  await rig.engine.handleStorageChanged({ [STARS222]: { oldValue: 2.75, newValue: 4.5 } });
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  const meta = await rig.store.getMeta('acct', '222');
+  assert.equal(meta.syncedAt, null);
+  assert.equal(meta.updatedAt, rig.clock.now);
+
+  // Back to sync: the older server record for 111's sibling never re-enters
+  // via pull (since-watermark), so the sweep is what re-queues 222 - with
+  // the meta stamp, and with zero fetches.
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  const callsBefore = rig.fetchFn.calls.length;
+  const res = await rig.engine.migrateIfNeeded('acct');
+  assert.deepEqual(res, { skipped: 'migrated', requeued: 1 });
+  assert.equal(rig.fetchFn.calls.length, callsBefore);
+  assert.deepEqual((await rig.store.getQueue('acct'))['222'],
+    { stars: 4.5, updatedAt: meta.updatedAt, deviceId: 'd1' });
+
+  await rig.engine.drain();
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  const pushed = JSON.parse(postCalls(rig).pop().body);
+  assert.deepEqual(pushed.ratings, [{ gameId: '222', stars: 4.5, updatedAt: meta.updatedAt, deviceId: 'd1' }]);
+  assert.ok((await rig.store.getMeta('acct', '222')).syncedAt > 0);
+
+  // Already pushed and syncedAt-stamped: the sweep must not re-queue it.
+  const again = await rig.engine.migrateIfNeeded('acct');
+  assert.deepEqual(again, { skipped: 'migrated', requeued: 0 });
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+});
+
+test('post-migration: a local-mode clear re-queues as a tombstone on re-enable', async function () {
+  const rig = await migratedRig([]);
+  rig.clock.now += 1000;
+  await rig.store.updateSettings({ storageMode: 'local' });
+  await new Promise(function (resolve) { rig.chrome.storage.local.remove([STARS222], resolve); });
+  await rig.engine.handleStorageChanged({ [STARS222]: { oldValue: 2.75 } });
+  assert.equal(await rig.store.getStars('acct', '222'), undefined);
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  const meta = await rig.store.getMeta('acct', '222');
+  assert.equal(meta.syncedAt, null);
+
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  const res = await rig.engine.migrateIfNeeded('acct');
+  assert.deepEqual(res, { skipped: 'migrated', requeued: 1 });
+  assert.deepEqual((await rig.store.getQueue('acct'))['222'],
+    { stars: 0, updatedAt: meta.updatedAt, deviceId: 'd1' });
+
+  await rig.engine.drain();
+  const pushed = JSON.parse(postCalls(rig).pop().body);
+  assert.deepEqual(pushed.ratings, [{ gameId: '222', stars: 0, updatedAt: meta.updatedAt, deviceId: 'd1' }],
+    'the tombstone reaches the server instead of leaving the server copy alive');
+});
+
+test('post-migration sweep: queue_full stamps nothing and retries on the next pass', async function () {
+  const rig = await migratedRig([]);
+  const full = {};
+  for (let i = 0; i < QS2Sync.QUEUE_CAP; i++) full[String(100000 + i)] = { stars: 1, updatedAt: 1, deviceId: 'd1' };
+  await rig.seed({ [rig.QS2Store.queueKey('acct')]: full });
+
+  rig.clock.now += 1000;
+  await rig.store.updateSettings({ storageMode: 'local' });
+  await rig.seed({ [STARS222]: 4 });
+  await rig.engine.handleStorageChanged({ [STARS222]: { oldValue: 2.75, newValue: 4 } });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+
+  const res = await rig.engine.migrateIfNeeded('acct');
+  assert.deepEqual(res, { ok: false, reason: 'queue_full' });
+  assert.equal((await rig.store.getQueue('acct'))['222'], undefined);
+  assert.equal((await rig.store.getMeta('acct', '222')).syncedAt, null,
+    'nothing stamped on queue_full, so the next pass retries');
+  assert.equal((await rig.store.getSettings()).lastError, 'queue_full');
+
+  await rig.seed({ [rig.QS2Store.queueKey('acct')]: {} }); // space freed
+  const retry = await rig.engine.migrateIfNeeded('acct');
+  assert.deepEqual(retry, { skipped: 'migrated', requeued: 1 });
+  assert.equal((await rig.store.getQueue('acct'))['222'].stars, 4);
 });
 
 test('cross-seam: migrated server-absent ratings pass the server validator', async function () {

@@ -1,5 +1,20 @@
 ## v2 - unreleased
 
+### Fixed
+
+- (2.6.1) Ratings edited or cleared while in local mode after an account's
+  first sync migration now reach the server again. The migration used to run
+  exactly once per account, and the pull's since-watermark never returned the
+  older server record for a locally-edited game, so nothing ever re-queued
+  the edit: re-enabling sync silently dropped local-mode changes (and
+  clears left the server copy alive forever). The migrated skip path now
+  runs a local-only re-queue sweep - no fetch - that queues any rating
+  whose meta shows it was never pushed, tombstones included, with the same
+  block-never-drop queue-full semantics as a live edit. The same one-shot
+  class is fixed in the content script: a Turbo navigation now re-arms the
+  unscoped-key migration gate, so keys written before the account scope
+  re-resolves still migrate instead of stranding.
+
 ### Added
 
 - (2.6) The scope registry now drives every storage and sync decision - the

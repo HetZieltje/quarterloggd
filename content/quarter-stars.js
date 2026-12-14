@@ -3798,6 +3798,11 @@
     lastSessionReport = null; // v2.4.0: re-report the pair after a navigation
     accountScope = ''; // v1.8.2: a Turbo navigation may land on another account/context
     scopeAtLastScan = ''; // v1.11.1: re-detect the scope on the next scan
+    // 2.6.1: accountScope is '' again, so widgets reconciled before identity
+    // re-resolves write UNSCOPED keys; the one-shot migration gate must
+    // re-arm with the scope, or those keys strand for this document's life
+    // (the same one-shot class as the engine's migrated skip).
+    migrationAttemptedWithAccount = false;
     interactionEpoch++;
     // Caches keyed to the previous document/account generation: a restored
     // Turbo snapshot brings back markup, not observations.
