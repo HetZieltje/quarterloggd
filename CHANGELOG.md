@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- (2.6.7) The extensions page no longer shows a manifest warning. A note
+  explaining the sync-server and site origins had been written as a manifest
+  key, which Chrome flagged as unrecognized on every load; the note now lives
+  in the test mirror's build script, where it belongs. Nothing about rating
+  behaviour changed.
+
 - (2.6.6) A rating you click no longer gets lost when you click another game's
   rating before the first one finished saving. Rating two games back-to-back
   used to cancel the first game's save — its star could snap back and the

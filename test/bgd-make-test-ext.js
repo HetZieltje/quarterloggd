@@ -2,6 +2,12 @@
 // so the harness page can be loaded headlessly. Shipping manifest stays clean.
 // Builds from the checkout this script lives in (QS_SRC_DIR overrides), so it
 // works identically in the main checkout and in worktrees.
+// host_permissions rationale (kept out of manifest.json: a "//..." note written
+// as a manifest key made Chrome warn "Unrecognized manifest key" on every
+// load): https://qs-sync.qs-sync.workers.dev is the production sync server;
+// backloggd.com + www.backloggd.com let the service worker run the Anubis-free
+// Read A pre-poll (the list search) cross-origin. The local dev API origin
+// (http://localhost:8787) is added below, mirror-only.
 const fs = require('fs');
 const path = require('path');
 
