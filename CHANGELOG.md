@@ -2,6 +2,11 @@
 
 ### Fixed
 
+- (2.6.2) The export/import account picker box no longer shows dead space
+  below the last checkbox: the last picker row's bottom margin used to stack
+  with the fieldset's own bottom padding, making the box look half-empty
+  under a short account list.
+
 - (2.6.1) Ratings edited or cleared while in local mode after an account's
   first sync migration now reach the server again. The migration used to run
   exactly once per account, and the pull's since-watermark never returned the
