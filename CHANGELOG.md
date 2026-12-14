@@ -2,6 +2,14 @@
 
 ### Fixed
 
+- (2.6.4) The partial-star fill now reads the exact quarter. 2.6.3 cut the pink
+  row at the nearest whole pixel column, which could miss the target by up to a
+  full column (a .75 fill showing ~74% of the star instead of 75%). The cut now
+  sits between pixels — the browser blends the edge — at the position measured
+  from the star's own ink plus a correction for how the page hints and places
+  the glyph at subpixel offsets, so .75 shows 75% and .25 shows 25% on the
+  tooltip, the listing rows and the widget alike.
+
 - (2.6.3) The hover tooltip on a profile sorted by "when added" showed the
   wrong partial-star fill (a .75 read like ~.9, a .25 like ~.05). Two causes,
   both fixed. First, the tooltip kept the site's floored percentage when the

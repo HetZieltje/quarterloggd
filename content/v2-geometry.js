@@ -173,6 +173,32 @@
     }
     return bestE - rowLeft;
   }
+  // Page-exact edge shift for the partial star (2.6.4). The canvas curve
+  // under-reads the page glyph's trailing ink, and the page glyph's hinted
+  // raster lands subpixel-shifted by the star's subpixel phase, so the
+  // canvas-computed boundary misses the page-exact one by a fraction of a
+  // column. Measured live against the rendered site glyph (fill sweeps at
+  // quarter fractions across stars 0/1/3, 2026-12-14): the shift is a smooth
+  // function of the fraction and of phase = frac(starLeft). Calibrated at
+  // 12.8px; scales linearly with glyph size.
+  function edgeCorrectionForFrac(frac, phase, size) {
+    const base = -0.007 + 0.472 * frac - 0.144 * frac * frac;
+    const slope = 0.143 - 0.084 * frac;
+    return (base + slope * phase) * (size / 12.8);
+  }
+  // The page-exact fractional clip edge for the partial star (2.6.4), as a
+  // page-x boundary: the canvas curve's ideal offset plus the measured page
+  // correction. clip-path antialiases this fractional edge, so unlike the old
+  // width-clip it needs no integer snapping. Only the fractional case is
+  // corrected — a whole-star boundary sits exactly on the star edge, where the
+  // correction would be meaningless. starLeft is the partial star's glyph
+  // origin; its subpixel phase (frac of starLeft) drives the phase term.
+  function pageEdgeForFrac(curve, frac, starLeft, cellWidth, size) {
+    const ideal = clipOffsetForFrac(curve, frac, cellWidth);
+    if (!(frac > 0 && frac < 1)) return starLeft + ideal;
+    const phase = starLeft - Math.floor(starLeft);
+    return starLeft + ideal + edgeCorrectionForFrac(frac, phase, size);
+  }
   // Public entry for both paint paths (static rows and the interactive widget):
   // area-corrected clip offset for the star glyph of `el`, falling back to the
   // plain width fraction when the glyph cannot be measured.
@@ -235,39 +261,58 @@
     // as ~0.6px (~6%), 50% as ~31%, 75% as ~56%.
     const tr = top.getBoundingClientRect();
     const borderR = parseFloat(getComputedStyle(top).borderRightWidth) || 0;
-    // Area-corrected clip (2.6.3): the star ink is a star shape, so a plain
-    // frac*width clip over-reads high fractions and under-reads low ones. Clip
-    // at the integer device-pixel boundary whose visible glyph area is closest
-    // to frac (the paint clip snaps column-by-column, so the boundary must land
-    // on the pixel grid, not at the ideal subpixel offset). Falls back to the
-    // plain fraction when the glyph cannot be measured.
-    let x;
-    if (v <= 0) x = 0;
-    else if (frac > 0 && frac < 1) {
-      let curve = null;
+    // Page-exact fractional clip (2.6.4). The partial star's boundary is a
+    // FRACTIONAL page-x — the canvas curve's ideal offset plus the measured
+    // page correction (edgeCorrectionForFrac) — and clip-path antialiases that
+    // edge instead of snapping it to the column grid the way the old width-clip
+    // did (2.6.3 snapped to the nearest integer boundary, missing the target
+    // area by up to a whole column). The row's width is pinned to the FULL glyph
+    // extent so the overflow clip never cuts before the fractional edge: the
+    // clip-path is the only clip. Whole-star and zero ratings keep the integer
+    // width-clip — their boundary sits exactly on a star edge, where there is no
+    // ink to feather. Falls back to the plain width fraction when the glyph
+    // cannot be measured.
+    let widthPx, clipPx;
+    if (v <= 0) {
+      widthPx = '0px';
+      clipPx = '';
+    } else if (frac > 0 && frac < 1) {
+      let curve = null, size = 0;
       try {
         const info = glyphInfoFor(baseSpans[k]);
         curve = info && glyphAreaCurve(info);
+        size = info ? info.size : 0;
       } catch (e) { curve = null; }
-      x = curve
-        ? clipWidthForFrac(curve, frac, rects[k].left, rects[k].width, tr.left) + borderR
-        : rects[k].left + frac * rects[k].width - tr.left + borderR;
+      if (curve) {
+        const edge = pageEdgeForFrac(curve, frac, rects[k].left, rects[k].width, size);
+        const fullW = rects[rects.length - 1].right - tr.left + borderR;
+        widthPx = Math.max(0, fullW).toFixed(2) + 'px';
+        clipPx = 'inset(0px ' + Math.max(0, tr.left + fullW - edge).toFixed(4) + 'px 0px 0px)';
+      } else {
+        widthPx = Math.max(0, rects[k].left + frac * rects[k].width - tr.left + borderR).toFixed(2) + 'px';
+        clipPx = '';
+      }
     } else {
       // frac === 0 (whole stars): boundary at the partial star's left edge;
       // frac >= 1 (all five): boundary at its right edge.
       const off = frac >= 1 ? rects[k].width : 0;
-      x = rects[k].left + off - tr.left + borderR;
+      widthPx = Math.max(0, rects[k].left + off - tr.left + borderR).toFixed(2) + 'px';
+      clipPx = '';
     }
-    const px = Math.max(0, x).toFixed(2) + 'px';
-    if (top.style.width === px) return true; // already exact: no write, no mutation record
-    top.style.width = px;
+    // Compare-before-write on BOTH properties: an unchanged value performs no
+    // CSSOM write, so the style observer that feeds mutations back into this
+    // helper settles instead of re-entering forever. The clip-path is recorded
+    // through setStyle so restoreStaticRow puts the site's (empty) clip back.
+    if (top.style.width !== widthPx) top.style.width = widthPx;
+    if ((top.style.clipPath || '') !== clipPx) setStyle(top, 'clipPath', clipPx);
     return true;
   }
 
   // Undo the inline styles fixStaticRow wrote (box-sizing, pinned span widths,
-  // flex-shrink) back to whatever the site had. The caller restores the clip
-  // width itself (it is a percentage it preserved separately). Idempotent:
-  // a row with nothing recorded performs no writes.
+  // flex-shrink, and the 2.6.4 fractional clip-path) back to whatever the site
+  // had. The caller restores the clip width itself (it is a percentage it
+  // preserved separately). Idempotent: a row with nothing recorded performs no
+  // writes.
   function restoreStaticRow(rowEl) {
     if (!rowEl) return;
     const top = rowEl.querySelector('.stars-top');
@@ -317,6 +362,7 @@
     fixStaticRow: fixStaticRow, restoreStaticRow: restoreStaticRow, rowGameId: rowGameId,
     clipOffsetForEl: clipOffsetForEl, clipOffsetForFrac: clipOffsetForFrac,
     clipWidthForFrac: clipWidthForFrac, curveAreaLeft: curveAreaLeft,
+    pageEdgeForFrac: pageEdgeForFrac, edgeCorrectionForFrac: edgeCorrectionForFrac,
     glyphInfoFor: glyphInfoFor, glyphAreaCurve: glyphAreaCurve
   };
 })();

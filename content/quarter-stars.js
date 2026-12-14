@@ -687,27 +687,36 @@
       let pct = 0;
       if (stars >= pos) pct = 1;
       else if (stars > pos - 1) pct = stars - (pos - 1);
-      // Area-corrected partial fill (2.6.3): the star ink is a star shape, so a
-      // plain pct*width clip over-reads high fractions and under-reads low ones.
-      // Same glyph calibration as the static rows (v2-geometry.js): pick the
-      // integer device-pixel boundary whose visible glyph area is closest to
-      // pct and write the width that lands the fill's clip edge on it (the
-      // fill's own left edge is the clip box origin here); falls back to the
-      // plain fraction when the geometry module is unavailable.
-      let w;
+      // Page-exact fractional partial fill (2.6.4): the star ink is a star
+      // shape, so a plain pct*width clip over-reads high fractions and
+      // under-reads low ones. Same glyph calibration as the static rows
+      // (v2-geometry.js pageEdgeForFrac): clip the fill at the page-exact
+      // fractional boundary via clip-path — which antialiases the edge instead
+      // of snapping it to the column grid the way the old width-clip did — with
+      // the fill's width pinned to the FULL base glyph so the overflow clip
+      // never cuts before the fractional edge (the fill's own left edge is the
+      // clip box origin here). Falls back to the plain fraction when the
+      // geometry module or the glyph curve is unavailable.
+      let w, clip = null;
       if (pct >= 1) w = br.width;
       else if (pct > 0) {
         const geom = window.__bgdQSGeometry;
-        if (geom && geom.clipWidthForFrac) {
-          let curve = null;
+        if (geom && geom.pageEdgeForFrac) {
+          let curve = null, info = null;
           try {
-            const info = geom.glyphInfoFor ? geom.glyphInfoFor(m.base) : null;
+            info = geom.glyphInfoFor ? geom.glyphInfoFor(m.base) : null;
             curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
           } catch (e) { curve = null; }
-          w = curve ? geom.clipWidthForFrac(curve, pct, br.left, br.width, br.left) : br.width * pct;
+          if (curve) {
+            const edge = geom.pageEdgeForFrac(curve, pct, br.left, br.width, info.size);
+            w = br.width; // full base width; the clip-path does the fractional cut
+            clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
+          } else w = br.width * pct;
         } else w = br.width * pct;
       } else w = 0;
       fill.style.width = w + 'px';
+      const wantClip = clip || 'none';
+      if (fill.style.clipPath !== wantClip) fill.style.clipPath = wantClip;
       fill.style.visibility = w > 0 ? 'visible' : 'hidden';
       // native hover-on-checked color (#fc6399) while previewing inside the
       // current rating; otherwise the theme's checked color
@@ -2114,6 +2123,10 @@
       const cur = parseFloat(ref.getAttribute('data-rating'));
       const top = row.querySelector('.stars-top');
       if (top && Number.isFinite(cur) && cur > 0) top.style.width = (cur * 10) + '%';
+      // Undo the 2.6.4 fractional clip-path so the restored site width is the
+      // only clip again (the exact-quarter paint had pinned the width to the
+      // full glyph extent and cut with clip-path).
+      if (top && top.style.clipPath) top.style.clipPath = '';
     });
   }
   window.__bgdQS2RefixTips = refixOpenTips;
