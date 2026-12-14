@@ -1184,30 +1184,6 @@ test('F4 T13/W1: shuffled insertion order converges to the identical dump', asyn
     return rig.chrome.storage.local._dump();
   };
   assert.deepEqual(await build(true), await build(false));
-  // W1: when the mirrored worktree copy carries the registry, both modules
-  // must produce the identical dump from the identical seed.
-  const fs = require('node:fs');
-  const otherPath = 'C:\\Users\\examplename\\.vibe\\worktrees\\backloggd-quarter-stars-0289492f9b3c\\v2-wave3\\background\\v2-store.js';
-  if (fs.existsSync(otherPath)) {
-    const Other = require(otherPath);
-    if (Other && typeof Other.createStore === 'function' && Other.REGISTRY_V === 1) {
-      const fakes = require('./fakes.js');
-      const runWith = async function (Mod) {
-        const chrome = fakes.createFakeChrome();
-        const store = Mod.createStore({ chrome: chrome, now: function () { return 1000000; } });
-        await new Promise(function (res) {
-          chrome.storage.local.set({
-            'bgd_qs_stars_Alice_1': 4,
-            [Mod.devKey('Alice')]: { userId: 7, username: 'Alice', deviceId: 'd1', serverUrl: 'http://localhost:8787', boundAt: 5000 },
-            [Mod.ACTIVE_KEY]: 'Alice',
-          }, res);
-        });
-        await store.ensureScopeRegistry();
-        return chrome.storage.local._dump();
-      };
-      assert.deepEqual(await runWith(Other), await runWith(S), 'both worktrees converge identically');
-    }
-  }
 });
 
 /* ---------------- export/import/rollback pins (F4 E1-E3, R1, R2) ---------------- */
