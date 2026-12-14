@@ -182,8 +182,8 @@
   // function of the fraction and of phase = frac(starLeft). Calibrated at
   // 12.8px; scales linearly with glyph size.
   function edgeCorrectionForFrac(frac, phase, size) {
-    const base = -0.007 + 0.472 * frac - 0.144 * frac * frac;
-    const slope = 0.143 - 0.084 * frac;
+    const base = -0.0288 + 0.5893 * frac - 0.26236 * frac * frac;
+    const slope = 0.14958 - 0.02522 * frac;
     return (base + slope * phase) * (size / 12.8);
   }
   // The page-exact fractional clip edge for the partial star (2.6.4), as a

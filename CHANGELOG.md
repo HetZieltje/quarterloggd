@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- (2.6.5) The exact-quarter fill is tighter. The correction that places the
+  fill edge was refit against all nine calibration points, cutting the worst
+  edge miss from 0.06 to 0.035 of a pixel column. The live pixel proof now
+  reads 74.7% of the star for a .75 fill and 24.3% for .25 (2.6.4 measured
+  74.3% and 24.1%).
+
 - (2.6.4) The partial-star fill now reads the exact quarter. 2.6.3 cut the pink
   row at the nearest whole pixel column, which could miss the target by up to a
   full column (a .75 fill showing ~74% of the star instead of 75%). The cut now
