@@ -32,6 +32,10 @@
   // captured an older epoch (storage reads in initGame, revalidation timers)
   // must not overwrite state the user changed meanwhile.
   let interactionEpoch = 0;
+  // Bumped only at Turbo/account-scope boundaries. Submit/clear write gates use
+  // this epoch: an unrelated game's click may invalidate stale reads, but must
+  // not discard an in-flight mutation's stars/game_log_id persistence.
+  let writeBoundaryEpoch = 0;
 
   /* ---------------- storage ---------------- */
   // F10 hardening (v1.3.14, audit Race#7): storageGet returns a DISCRIMINATED
@@ -792,11 +796,12 @@
     await ensureScopeReady();
     if (s.busy) return;
     interactionEpoch++;
-    // Race v1.3.15 (NEW-1): capture the epoch this op belongs to. resetTurboCaches()
-    // bumps interactionEpoch on navigation but does NOT advance per-game opSeq, so
-    // the op check alone would let a pre-navigation request commit/revert onto the
-    // next page. Both checks are required after every await.
-    const epoch = interactionEpoch;
+    // Race v1.3.15 (NEW-1): capture the document/account boundary this op belongs
+    // to. resetTurboCaches() bumps writeBoundaryEpoch on navigation but does NOT
+    // advance per-game opSeq, so the op check alone would let a pre-navigation
+    // request commit/revert onto the next page. Both checks are required after
+    // every await; unrelated interactions bump only interactionEpoch.
+    const epoch = writeBoundaryEpoch;
     const op = nextOp(gameId); // F1: claim ownership of this game's rating state
     s.busy = true;
     const prevStars = s.stars;
@@ -860,7 +865,7 @@
       // overwrite its state/storage/rows with this stale captured value. Release
       // busy here — nothing else would (the superseding modal click never set it).
       // Race NEW-1: also drop work that crossed a Turbo navigation (epoch bump).
-      if (op !== s.opSeq || epoch !== interactionEpoch) {
+      if (op !== s.opSeq || epoch !== writeBoundaryEpoch) {
         console.log(LOG, 'submit for', gameId, 'superseded mid-flight; dropping stale write');
         return; // finally releases busy
       }
@@ -900,7 +905,7 @@
       // accepted submit must not overwrite a NEWER persisted value.
       if (serverAccepted && !committed) {
         committed = true;
-        if (op === s.opSeq && epoch === interactionEpoch) {
+        if (op === s.opSeq && epoch === writeBoundaryEpoch) {
           try {
             storageSet(starsKey(gameId), stars);
             staticRowStars.set(gameId, stars);
@@ -913,7 +918,7 @@
       // scan/repaint heals the DOM.
       // v1.3.26 (surface NEW-1d): also only while the display still holds this
       // op's optimistic value — a concurrent initGame restore must win.
-      if (!committed && !serverAccepted && op === s.opSeq && epoch === interactionEpoch) {
+      if (!committed && !serverAccepted && op === s.opSeq && epoch === writeBoundaryEpoch) {
         try {
           if (Number(s.stars) === stars) {
             setStateStars(gameId, prevStars);
@@ -940,7 +945,7 @@
     const s = state.get(gameId);
     if (!s || s.busy) return;
     interactionEpoch++;
-    const epoch = interactionEpoch; // Race v1.3.15 (NEW-1): navigation invalidation
+    const epoch = writeBoundaryEpoch; // Race v1.3.15 (NEW-1): navigation/scope invalidation
     const op = nextOp(gameId); // F1: claim ownership (supersedes stale async work)
     if (s.logId == null || !/^\d+$/.test(String(s.logId))) {
       // Race v1.3.15 (NEW-4): a failed log-key read in initGame can leave us with no
@@ -951,7 +956,7 @@
       // path re-asserts it and the finally releases it).
       s.busy = true;
       const logRes = await storageGet(logKey(gameId));
-      if (op !== s.opSeq || epoch !== interactionEpoch) { s.busy = false; return; } // superseded or navigated
+      if (op !== s.opSeq || epoch !== writeBoundaryEpoch) { s.busy = false; return; } // superseded or navigated
       // Race v1.3.16 (NEW-F2): adoptSiteLogId may have restored s.logId while this
       // read was in flight (it claims no op/epoch). Re-evaluate the CURRENT id
       // first; only a still-unusable id may take the local-only fallback.
@@ -1047,7 +1052,7 @@
       // (The server-side delete already happened; we cannot unsend it, but local
       // state must not clobber the newer value.)
       // Race NEW-1: also drop work that crossed a Turbo navigation (epoch bump).
-      if (op !== s.opSeq || epoch !== interactionEpoch) {
+      if (op !== s.opSeq || epoch !== writeBoundaryEpoch) {
         const supersededByOp = op !== s.opSeq; // a newer per-game action owns state
         console.log(LOG, 'clear for', gameId, 'superseded mid-flight; keeping newer state');
         // v1.3.21 (surface NF-2): the server proved this id gone; leaving it as
@@ -1200,7 +1205,7 @@
       renderAll(gameId);
     } catch (err) {
       console.error(LOG, 'clear failed:', err);
-      if (!committed && op === s.opSeq && epoch === interactionEpoch) {
+      if (!committed && op === s.opSeq && epoch === writeBoundaryEpoch) {
         // revert only while this op still owns the game (F1), no navigation
         // invalidated it (Race NEW-1), and the server did not already commit.
         // v1.3.26 (surface NEW-1a): only while the display still holds this op's
@@ -1213,7 +1218,7 @@
         } catch (err2) {
           console.error(LOG, 'clear revert render failed:', err2);
         }
-      } else if (!committed && op === s.opSeq && epoch !== interactionEpoch) {
+      } else if (!committed && op === s.opSeq && epoch !== writeBoundaryEpoch) {
         // v1.3.24 (surface NEW-1 / race NEW-C): epoch-only supersession with a
         // REJECTED request (no response: server outcome unknown). v1.3.23 only
         // reconciled resolved responses; here the optimistic zero would stick.
@@ -3603,9 +3608,10 @@
         // v2.6 alias adoption): log ids and op sequences belong to the previous
         // account - a later clear could DELETE its log and the 404 path then
         // zeroed the new account's rating. Stars re-reconcile from the new
-        // scope's storage below. The epoch bump makes in-flight work from the
-        // old scope treat itself as superseded, exactly like Turbo.
+        // scope's storage below. The boundary epoch bump makes in-flight work
+        // from the old scope treat itself as superseded, exactly like Turbo.
         interactionEpoch++;
+        writeBoundaryEpoch++;
         resetScopeCaches();
         migrationAttemptedWithAccount = false; // still-unscoped keys may migrate
         state.forEach(s => { s.logId = null; s.opSeq = 0; });
@@ -3865,6 +3871,7 @@
     // (the same one-shot class as the engine's migrated skip).
     migrationAttemptedWithAccount = false;
     interactionEpoch++;
+    writeBoundaryEpoch++;
     // Caches keyed to the previous document/account generation: a restored
     // Turbo snapshot brings back markup, not observations.
     initSeq.clear();

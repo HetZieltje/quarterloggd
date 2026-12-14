@@ -2,6 +2,14 @@
 
 ### Fixed
 
+- (2.6.6) A rating you click no longer gets lost when you click another game's
+  rating before the first one finished saving. Rating two games back-to-back
+  used to cancel the first game's save — its star could snap back and the
+  rating never reach storage — because every click cancelled every in-flight
+  save, not just the same game's newer save. Each save now runs to completion
+  on its own; only switching account or navigating away still cancels an
+  in-flight save, exactly as before.
+
 - (2.6.5) The exact-quarter fill is tighter. The correction that places the
   fill edge was refit against all nine calibration points, cutting the worst
   edge miss from 0.06 to 0.035 of a pixel column. The live pixel proof now
