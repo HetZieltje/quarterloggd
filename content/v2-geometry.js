@@ -47,6 +47,147 @@
     if (el.style[prop] !== value) el.style[prop] = value;
   }
 
+  // Star-glyph area calibration (2.6.3): the visible star is a font glyph whose
+  // ink is a star shape, not a rectangle. Clipping the pink row at a plain width
+  // fraction therefore over-reads high fractions and under-reads low ones
+  // (user-reported: .75 reads ~.9, .25 ~.05 on the when-added tooltip; measured
+  // on the live site glyph a plain 0.75-width clip shows ~88% of the coverage).
+  // Measure the glyph's cumulative coverage-area-vs-x curve once per
+  // (font, size, char) on an offscreen canvas and clip at the boundary whose
+  // visible area equals the rating fraction, so the ink that shows matches the
+  // value. The canvas draws the glyph at origin ox; the page renders the same
+  // glyph with its origin at the cell's content edge, so canvas column c maps
+  // to page offset (c - ox) from that edge — the boundary is measured from ox,
+  // NOT from the ink's first column (the left side bearing would be swallowed).
+  const glyphCurveCache = {};
+  // The star glyph lives either in the element's text (widget .qs-base spans)
+  // or in its ::before content (static-row .star spans). Read whichever exists.
+  function glyphInfoFor(el) {
+    if (!el) return null;
+    const cs = getComputedStyle(el);
+    const txt = (el.textContent || '').trim();
+    if (txt) {
+      return { char: txt.charAt(0), family: cs.fontFamily, size: parseFloat(cs.fontSize) || 12, weight: cs.fontWeight || '400' };
+    }
+    const b = getComputedStyle(el, '::before');
+    const content = (b.content || '').replace(/^["']|["']$/g, '');
+    if (!content) return null;
+    return {
+      char: content,
+      family: b.fontFamily || cs.fontFamily,
+      size: parseFloat(b.fontSize || cs.fontSize) || 12,
+      weight: b.fontWeight || cs.fontWeight || '400'
+    };
+  }
+  // Scale 1, the exact page size: the page paints the glyph hinted at this size,
+  // and an 8x raster describes a smoother, narrower star than the page actually
+  // shows (measured 2026-12-14 against the rendered site glyph: the 8x curve
+  // over-read the middle region by ~11 points of area, and its ideal offsets
+  // landed ~0.4px short of the hinted ink). Rasterizing at the page size
+  // captures the hinted distribution the eye compares against; coverage-
+  // weighting each pixel (alpha/255) makes the area sum independent of the
+  // surface colour the glyph is painted over.
+  function glyphAreaCurve(info) {
+    const key = info.family + '|' + info.size + '|' + info.weight + '|' + info.char;
+    // Re-measure when the font set settles: a curve rasterized while the page's
+    // webfont was still loading describes the fallback glyph, and the next paint
+    // after the swap must see the real one (healRecentRows re-runs fixStaticRow).
+    const status = (document.fonts && document.fonts.status) || 'n/a';
+    const hit = glyphCurveCache[key];
+    if (hit && hit.status === status) return hit;
+    const size = info.size;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(size * 3);
+    canvas.height = canvas.width;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.font = info.weight + ' ' + size + 'px ' + info.family;
+    if (ctx.font.indexOf(size + 'px') === -1) return null; // font string rejected: plain fraction
+    ctx.textBaseline = 'alphabetic';
+    const ox = size * 0.6, oy = size * 1.6;
+    ctx.fillText(info.char, ox, oy);
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const col = new Array(canvas.width).fill(0);
+    let total = 0;
+    for (let x = 0; x < canvas.width; x++) {
+      let w = 0;
+      for (let y = 0; y < canvas.height; y++) w += data[(y * canvas.width + x) * 4 + 3] / 255;
+      col[x] = w;
+      total += w;
+    }
+    if (!total) return null;
+    const cum = new Array(canvas.width).fill(0);
+    let run = 0;
+    for (let x = 0; x < canvas.width; x++) { run += col[x]; cum[x] = run / total; }
+    const curve = { cum: cum, ox: ox, scale: 1, status: status };
+    glyphCurveCache[key] = curve;
+    return curve;
+  }
+  // Page-px offset from the glyph's origin (the cell's content edge) to the clip
+  // boundary whose visible coverage area equals frac. The curve is piecewise
+  // linear between column edges, so the inverse interpolates inside the column
+  // that crosses frac — the ideal offset is subpixel.
+  function clipOffsetForFrac(curve, frac, cellWidth) {
+    const cum = curve.cum, ox = curve.ox;
+    for (let x = 0; x < cum.length; x++) {
+      if (cum[x] >= frac) {
+        const prev = x > 0 ? cum[x - 1] : 0;
+        const span = cum[x] - prev;
+        const f = span > 0 ? (frac - prev) / span : 0;
+        return Math.max(0, Math.min(cellWidth, (x - ox) + f));
+      }
+    }
+    return cellWidth;
+  }
+  // Coverage area of the glyph left of page offset v (piecewise-linear inside
+  // the column containing v). v is measured from the glyph origin.
+  function curveAreaLeft(curve, v) {
+    const cum = curve.cum, ox = curve.ox;
+    let a = 0;
+    for (let x = 0; x < cum.length; x++) {
+      const ov = v - (x - ox);
+      if (ov <= 0) break;
+      const colCov = cum[x] - (x > 0 ? cum[x - 1] : 0);
+      a += (ov >= 1 ? 1 : ov) * colCov;
+    }
+    return a;
+  }
+  // The paint clip snaps to the device pixel grid: a column is painted when the
+  // clip edge passes its centre, so the effective boundary is an integer page-x
+  // (verified live 2026-12-14: the transition lands at every half-pixel centre).
+  // The ideal subpixel boundary therefore rounds to the nearest visible column
+  // set, which can miss the target area by up to a whole column (~10% for the
+  // site star). Pick the integer boundary whose visible glyph area is closest to
+  // frac and return the width that lands the clip edge exactly on it:
+  // width = boundary - the clip box's left edge. starLeft is the partial star's
+  // glyph origin (its cell's content edge), cellWidth the cell width.
+  function clipWidthForFrac(curve, frac, starLeft, cellWidth, rowLeft) {
+    const ideal = clipOffsetForFrac(curve, frac, cellWidth);
+    const base = starLeft + ideal;
+    let bestE = null, bestErr = Infinity;
+    for (let e = Math.floor(base) - 1; e <= Math.floor(base) + 2; e++) {
+      const vis = e - starLeft;
+      if (vis <= 0) continue;
+      const err = Math.abs(curveAreaLeft(curve, vis) - frac);
+      if (err < bestErr) { bestErr = err; bestE = e; }
+    }
+    return bestE - rowLeft;
+  }
+  // Public entry for both paint paths (static rows and the interactive widget):
+  // area-corrected clip offset for the star glyph of `el`, falling back to the
+  // plain width fraction when the glyph cannot be measured.
+  function clipOffsetForEl(el, frac, cellWidth) {
+    if (!(frac > 0)) return 0;
+    if (frac >= 1) return cellWidth;
+    let curve = null;
+    try {
+      const info = glyphInfoFor(el);
+      curve = info && glyphAreaCurve(info);
+    } catch (e) { curve = null; }
+    if (!curve) return frac * cellWidth;
+    return clipOffsetForFrac(curve, frac, cellWidth);
+  }
+
   // Idempotent: unchanged geometry performs no writes (no mutation churn).
   function fixStaticRow(rowEl, stars) {
     const v = Number(stars);
@@ -94,7 +235,29 @@
     // as ~0.6px (~6%), 50% as ~31%, 75% as ~56%.
     const tr = top.getBoundingClientRect();
     const borderR = parseFloat(getComputedStyle(top).borderRightWidth) || 0;
-    const x = v <= 0 ? 0 : rects[k].left + frac * rects[k].width - tr.left + borderR;
+    // Area-corrected clip (2.6.3): the star ink is a star shape, so a plain
+    // frac*width clip over-reads high fractions and under-reads low ones. Clip
+    // at the integer device-pixel boundary whose visible glyph area is closest
+    // to frac (the paint clip snaps column-by-column, so the boundary must land
+    // on the pixel grid, not at the ideal subpixel offset). Falls back to the
+    // plain fraction when the glyph cannot be measured.
+    let x;
+    if (v <= 0) x = 0;
+    else if (frac > 0 && frac < 1) {
+      let curve = null;
+      try {
+        const info = glyphInfoFor(baseSpans[k]);
+        curve = info && glyphAreaCurve(info);
+      } catch (e) { curve = null; }
+      x = curve
+        ? clipWidthForFrac(curve, frac, rects[k].left, rects[k].width, tr.left) + borderR
+        : rects[k].left + frac * rects[k].width - tr.left + borderR;
+    } else {
+      // frac === 0 (whole stars): boundary at the partial star's left edge;
+      // frac >= 1 (all five): boundary at its right edge.
+      const off = frac >= 1 ? rects[k].width : 0;
+      x = rects[k].left + off - tr.left + borderR;
+    }
     const px = Math.max(0, x).toFixed(2) + 'px';
     if (top.style.width === px) return true; // already exact: no write, no mutation record
     top.style.width = px;
@@ -150,5 +313,10 @@
     return null;
   }
 
-  window.__bgdQSGeometry = { fixStaticRow: fixStaticRow, restoreStaticRow: restoreStaticRow, rowGameId: rowGameId };
+  window.__bgdQSGeometry = {
+    fixStaticRow: fixStaticRow, restoreStaticRow: restoreStaticRow, rowGameId: rowGameId,
+    clipOffsetForEl: clipOffsetForEl, clipOffsetForFrac: clipOffsetForFrac,
+    clipWidthForFrac: clipWidthForFrac, curveAreaLeft: curveAreaLeft,
+    glyphInfoFor: glyphInfoFor, glyphAreaCurve: glyphAreaCurve
+  };
 })();

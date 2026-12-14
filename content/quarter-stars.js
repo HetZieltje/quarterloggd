@@ -667,6 +667,7 @@
       const fill = label.querySelector('.qs-fill');
       if (!base || !fill) return;
       measured.push({
+        base: base,
         fill: fill,
         pos: i + 1,
         br: base.getBoundingClientRect(),
@@ -686,7 +687,26 @@
       let pct = 0;
       if (stars >= pos) pct = 1;
       else if (stars > pos - 1) pct = stars - (pos - 1);
-      const w = br.width * pct;
+      // Area-corrected partial fill (2.6.3): the star ink is a star shape, so a
+      // plain pct*width clip over-reads high fractions and under-reads low ones.
+      // Same glyph calibration as the static rows (v2-geometry.js): pick the
+      // integer device-pixel boundary whose visible glyph area is closest to
+      // pct and write the width that lands the fill's clip edge on it (the
+      // fill's own left edge is the clip box origin here); falls back to the
+      // plain fraction when the geometry module is unavailable.
+      let w;
+      if (pct >= 1) w = br.width;
+      else if (pct > 0) {
+        const geom = window.__bgdQSGeometry;
+        if (geom && geom.clipWidthForFrac) {
+          let curve = null;
+          try {
+            const info = geom.glyphInfoFor ? geom.glyphInfoFor(m.base) : null;
+            curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
+          } catch (e) { curve = null; }
+          w = curve ? geom.clipWidthForFrac(curve, pct, br.left, br.width, br.left) : br.width * pct;
+        } else w = br.width * pct;
+      } else w = 0;
       fill.style.width = w + 'px';
       fill.style.visibility = w > 0 ? 'visible' : 'hidden';
       // native hover-on-checked color (#fc6399) while previewing inside the
@@ -1983,7 +2003,18 @@
   // (setContent can land after our first pass). Reference lookup: tippy sets
   // aria-describedby on the reference pointing at the popper id; we invert that.
   function tipRefOf(box) {
-    const id = box.id;
+    // The site's tippy puts the popper id on the [data-tippy-root] wrapper and
+    // points the reference's aria-describedby at it; the .tippy-box itself
+    // carries no id there (verified live 2026-12-14: root id "tippy-1", box
+    // idless). Prefer the box's own id (the test fixtures set it on the box),
+    // then fall back to the containing root's id — without the fallback the
+    // whole tooltip repaint path is dead on the real site and the popper keeps
+    // the site's raw over-reading percentage.
+    let id = box.id;
+    if (!id) {
+      const root = box.closest('[data-tippy-root]');
+      if (root && root.id) id = root.id;
+    }
     if (!id) return null;
     return [...document.querySelectorAll('[aria-describedby]')]
       .find(el => el.getAttribute('aria-describedby') === String(id)) || null;
@@ -2006,21 +2037,34 @@
     // must be a valid quarter before anything is painted.
     const ref = tipRefOf(box);
     if (!ref) return false;
+    const gid = ref.getAttribute('game_id');
+    const row = box.querySelector('.star-ratings-static');
+    if (!row) return false;
     if (!isOwnProfileSurface()) {
       const v = parseFloat(ref.dataset.qsLocalWritten);
       const cur = parseFloat(ref.getAttribute('data-rating'));
-      const gid = ref.getAttribute('game_id');
       const client = window.__bgdQS2Client;
       const map = client && typeof client.fetched === 'function' ? client.fetched() : null;
+      // The when-added sorted view can leave the reference card unpatched (no
+      // qsLocalWritten mark) while the fetched map still holds the exact value;
+      // the tooltip must not keep the site's floored percentage there. Prefer
+      // the authoritative map value so the popper repaints pixel-exact.
+      const mapStars = map && gid != null ? map.get(gid) : null;
+      if (Number.isFinite(mapStars) && mapStars >= 0.5 && mapStars <= 5) {
+        return bgdFixStaticRow(row, mapStars);
+      }
       if (!Number.isFinite(v) || !Number.isFinite(cur) || v !== cur) return false;
       if (!map || map.get(gid) !== v / 2) return false;
       const stars = v / 2;
       if (!(stars >= 0.5 && stars <= 5)) return false; // clampQuarter contract
-      return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
+      return bgdFixStaticRow(row, stars);
     }
-    const stars = tipStarsOf(ref);
+    // Own surface: prefer the stored exact quarter over the card's floored
+    // data-rating so the when-added sorted tooltip stays exact too.
+    const stored = gid != null ? staticRowStars.get(gid) : null;
+    const stars = (Number.isFinite(stored) && stored >= 0.5 && stored <= 5) ? stored : tipStarsOf(ref);
     if (stars == null) return false; // unrated card: keep stock rendering
-    return bgdFixStaticRow(box.querySelector('.star-ratings-static'), stars);
+    return bgdFixStaticRow(row, stars);
   }
   // One shared observer for every popper (a fresh MutationObserver per box kept
   // hundreds alive on listing pages). A WeakSet marks watched boxes without an
@@ -2059,7 +2103,11 @@
     const tipId = ref.getAttribute('aria-describedby');
     if (!tipId) return;
     document.querySelectorAll('.tippy-box').forEach(box => {
-      if (box.id !== tipId) return;
+      // The reference points at the popper root's id on the real site (the box
+      // itself carries none); match either the box's id or its root's id.
+      const root = box.closest('[data-tippy-root]');
+      const boxId = box.id || (root && root.id) || null;
+      if (boxId !== tipId) return;
       const row = box.querySelector('.star-ratings-static');
       if (!row) return;
       if (!siteLook && fixTipPopper(box)) return; // gate passed: exact quarter

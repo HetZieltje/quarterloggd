@@ -2,6 +2,23 @@
 
 ### Fixed
 
+- (2.6.3) The hover tooltip on a profile sorted by "when added" showed the
+  wrong partial-star fill (a .75 read like ~.9, a .25 like ~.05). Two causes,
+  both fixed. First, the tooltip kept the site's floored percentage when the
+  reference card was not patched, and its lookup for the reference card was
+  dead on the real site (the site puts the popper id on the root wrapper, not
+  the tooltip box): the tooltip now repaints pixel-exact from the
+  authoritative value - the fetched map on a foreign profile, the stored
+  quarter on your own - and finds the reference through either id. Second,
+  the fill clipped the star at a plain width fraction even though the star's
+  ink is a star shape, not a rectangle, so high fractions over-read and low
+  ones under-read: the clip now sits at the boundary whose visible ink area
+  equals the rating, measured from the glyph's own shape at the size the page
+  renders it and snapped to the pixel grid the browser actually paints (a
+  .75 fill now shows ~75% of the star's ink instead of ~88%). The interactive
+  widget's partial fill gets the same correction, and the fix holds on both
+  own and other users' pages through the shared row painter.
+
 - (2.6.2) The export/import account picker box no longer shows dead space
   below the last checkbox: the last picker row's bottom margin used to stack
   with the fieldset's own bottom padding, making the box look half-empty
