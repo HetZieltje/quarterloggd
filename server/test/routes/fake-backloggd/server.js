@@ -1,4 +1,4 @@
-// Plain-node fake Backloggd profile server (V2-ARCHITECTURE.md section 11:
+// Plain-node fake Backloggd profile server (ARCHITECTURE.md section 11:
 // "a fake Backloggd profile page server for the verification fetcher").
 //
 // Serves fixture profiles under /u/<username>/ plus the alternate surfaces

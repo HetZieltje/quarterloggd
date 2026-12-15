@@ -1,4 +1,4 @@
-// Verify-challenge tokens.
+// Verify-challenge tokens (ARCHITECTURE.md section 5.1 step 2).
 //
 // Token format: "BQDQS-XXXXXXXX" where the 8 chars are Crockford base32
 // (40 bits of entropy). Crockford base32 excludes I, L, O and U.

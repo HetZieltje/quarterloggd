@@ -1,5 +1,5 @@
 // Route tests: POST /v1/verify and the profile fetcher failure ladder
-//.
+// (ARCHITECTURE.md 5.1 steps 3-5, 7, 11).
 import { describe, it, expect, beforeEach } from 'vitest';
 
 import {

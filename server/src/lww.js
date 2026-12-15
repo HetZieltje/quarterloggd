@@ -1,4 +1,4 @@
-// Clamped last-writer-wins merge semantics.
+// Clamped last-writer-wins merge semantics (ARCHITECTURE.md section 7).
 //
 // Push LWW: per (user, game) keep the greater updatedAt, clamped to server
 // receive time (min(updatedAt, now)); ties broken by lexicographically

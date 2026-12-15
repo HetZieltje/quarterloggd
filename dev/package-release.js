@@ -58,7 +58,7 @@ function walkFiles(absDir) {
   return out;
 }
 
-// The exact set of repo-relative paths that ship, e.g. "content/v2-client.js".
+// The exact set of repo-relative paths that ship, e.g. "content/foreign.js".
 function collectShipped() {
   const shipped = new Set();
   for (const file of [...ROOT_FILES, ...EXTRA_FILES]) {

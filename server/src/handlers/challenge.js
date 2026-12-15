@@ -1,4 +1,4 @@
-// POST /v1/challenge.
+// POST /v1/challenge (ARCHITECTURE.md section 5.1 step 2, section 7).
 //
 // Unauthenticated, rate-limited endpoint:
 //   { username, pubkeyJwk } -> { token, expiresAt }

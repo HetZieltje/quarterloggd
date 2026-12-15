@@ -1,4 +1,4 @@
-// Route tests: POST /v1/challenge.
+// Route tests: POST /v1/challenge (ARCHITECTURE.md 5.1 step 2, 7).
 import { describe, it, expect, beforeEach } from 'vitest';
 
 import {

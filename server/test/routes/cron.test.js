@@ -1,4 +1,4 @@
-// Route tests: the daily cron purge.
+// Route tests: the daily cron purge (ARCHITECTURE.md sections 5.3, 9).
 // Expired challenges, used challenge rows older than 24 h, nonces older than
 // 15 min, and stale rate-limit windows are purged; fresh rows survive.
 import { describe, it, expect, beforeEach } from 'vitest';

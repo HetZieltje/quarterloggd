@@ -1,5 +1,5 @@
 // Canonical request strings and ECDSA P-256 / SHA-256 signing helpers
-//.
+// (ARCHITECTURE.md sections 5.1 and 5.2).
 //
 // Pure logic only: WebCrypto + string handling, no worker-only APIs, so the
 // same module runs under node:test and inside workerd.
@@ -38,7 +38,7 @@ export function bodyToBytes(body) {
 }
 
 /**
- * Normalize an origin exactly as the client does (background/v2-identity.js):
+ * Normalize an origin exactly as the client does (background/identity.js):
  * reduce to the bare origin via new URL(s).origin, guarded against an opaque
  * 'null' origin, falling back to a trailing-slash strip for unparseable
  * strings. Both sides must produce the identical seventh canonical line for

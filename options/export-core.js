@@ -1,9 +1,9 @@
-/* Quarterloggd V2 - export/import core.
+/* Quarterloggd - export/import core.
  *
  * Pure, dependency-free module shared by the options page (classic script,
  * exposes `self.BGDQSExport`) and Node unit tests (`require()`).
  *
- * File format:
+ * File format (ARCHITECTURE.md section 8):
  *
  *   {
  *     format: 'bgd-qs-ratings',

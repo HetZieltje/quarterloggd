@@ -1,4 +1,4 @@
-// Worker entry point.
+// Worker entry point (ARCHITECTURE.md sections 9 and 10 Phase A).
 //
 // fetch:    the router (all /v1 endpoints).
 // scheduled: the daily cron stub - purges expired challenges, used challenge

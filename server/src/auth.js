@@ -1,4 +1,4 @@
-// Signed-request auth middleware.
+// Signed-request auth middleware (ARCHITECTURE.md section 5.2).
 //
 // Headers:
 //   X-QS-Device: <deviceId>

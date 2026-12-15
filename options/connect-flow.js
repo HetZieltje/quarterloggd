@@ -1,4 +1,4 @@
-/* Quarterloggd V2 - connect-flow core (release 2.3.0 "two-reader verify").
+/* Quarterloggd - connect-flow core (release 2.3.0 "two-reader verify").
  *
  * Pure, dependency-free module shared by the toolbar popup (classic script,
  * exposes `self.BGDQSConnectFlow`) and Node unit tests (`require()`), the
@@ -6,7 +6,7 @@
  * owns the connect RUN and the user-facing wording for it:
  *
  *  - runList(token): the primary list-title carrier. Delegated to
- *    background/v2-connect.js (QS2Connect) when present: pre-poll the
+ *    background/connect.js (QS2Connect) when present: pre-poll the
  *    Anubis-free turbo search (qs2_pollList), verify (Read A,
  *    qs2_verify {carrier:'list_title'}), then the relayed Read B
  *    (qs2_verifyPowBegin -> qs2_verifyPowSolve -> qs2_verifyPowComplete).
@@ -175,7 +175,7 @@
    *
    * deps:
    *   send(message)     -> Promise<response>   (popup's chrome wrapper)
-   *   connectApi        -> background/v2-connect.js module or null (degraded)
+   *   connectApi        -> background/connect.js module or null (degraded)
    *   onStatus(stage, info)                  live status callbacks
    *   setTimeout/clearTimeout/now            injectable for tests
    *   powAttemptMax / powRetryMinMs          override the module defaults
@@ -252,7 +252,7 @@
       };
     }
 
-    // The relayed read (v2-connect.js Phase 2, carrier-parameterized): begin
+    // The relayed read (connect.js Phase 2, carrier-parameterized): begin
     // -> solve -> complete, re-beginning on anubis_blocked (retry-after 5s),
     // at most attemptMax times. Every await is followed by an alive() check:
     // a cancelled run stops before its next message.
@@ -336,7 +336,7 @@
       return { ok: false, error: 'anubis_blocked' };
     }
 
-    /* Primary flow: the list-title carrier (see background/v2-connect.js). */
+    /* Primary flow: the list-title carrier (see background/connect.js). */
     async function runListOnce(my, token, opts) {
       if (!send) return { ok: false, error: 'connect_unavailable' };
       active = true;

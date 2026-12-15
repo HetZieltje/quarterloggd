@@ -1,5 +1,5 @@
 // Route tests: GET /v1/users/{username}/ratings - the anonymous read tier
-// plus CORS allowlist behaviour.
+// (ARCHITECTURE.md 5.4, 7, 11) plus CORS allowlist behaviour.
 import { describe, it, expect, beforeEach } from 'vitest';
 
 import {

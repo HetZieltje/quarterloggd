@@ -1,4 +1,4 @@
-/* Quarterloggd V2 - page-layer error copy (shared by options and popup).
+/* Quarterloggd - page-layer error copy (shared by options and popup).
  *
  * Pure, dependency-free module in the same split as options/connect-flow.js:
  * a classic script exposing `self.BGDQSErrors` on the page, and a CommonJS

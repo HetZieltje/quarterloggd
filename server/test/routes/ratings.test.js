@@ -1,4 +1,4 @@
-// Route tests: GET/POST/DELETE /v1/ratings*.
+// Route tests: GET/POST/DELETE /v1/ratings* (ARCHITECTURE.md 7, 11).
 // Clamped LWW, tombstones, caps, cursor pagination, since semantics,
 // owner scoping.
 import { describe, it, expect, beforeEach } from 'vitest';

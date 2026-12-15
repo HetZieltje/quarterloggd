@@ -1,4 +1,4 @@
-// Route tests: signed-request auth middleware.
+// Route tests: signed-request auth middleware (ARCHITECTURE.md 5.2).
 // Covers header validation, device lookup, signature check, clock window,
 // nonce replay + purge, and per-device rate limits.
 import { describe, it, expect, beforeEach } from 'vitest';

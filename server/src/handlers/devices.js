@@ -1,4 +1,4 @@
-// DELETE /v1/devices/{deviceId}.
+// DELETE /v1/devices/{deviceId} (ARCHITECTURE.md sections 5.1 and 7).
 //
 // Any bound device can revoke another: revocation takes effect immediately
 // (the auth middleware checks revoked_at on every request). Owner-scoped:

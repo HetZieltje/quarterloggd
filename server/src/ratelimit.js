@@ -1,4 +1,4 @@
-// D1-backed rate-limit counters.
+// D1-backed rate-limit counters (ARCHITECTURE.md sections 5.2, 7, 9).
 //
 // Fixed-window counters keyed by bucket in the rate_counters table, plus a
 // membership table for "N distinct usernames per hour" limits. Counters are

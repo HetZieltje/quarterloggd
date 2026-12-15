@@ -1,4 +1,4 @@
-// The required security cases:
+// The required security cases (ARCHITECTURE.md section 11):
 //   replay, forged signature, expired token, wrong key, revoked device,
 //   future-stamped push clamped, token reuse, double-verify race,
 //   challenge for another username, share-off cross-user read denial,

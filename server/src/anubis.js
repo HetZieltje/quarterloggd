@@ -1,4 +1,4 @@
-// Anubis proof-of-work relay.
+// Anubis proof-of-work relay (ARCHITECTURE.md 5.1; release 2.3.0).
 //
 // backloggd.com fronts all /u/* pages with Anubis (v1.28.2): a bare fetch gets
 // a challenge page, and the clearance is minted by solving a sha256 PoW and

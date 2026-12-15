@@ -3,7 +3,7 @@
   "version": "2.5.1",
   "private": true,
   "type": "module",
-  "description": "Quarterloggd V2 companion sync server (Cloudflare Worker + D1).",
+  "description": "Quarterloggd companion sync server (Cloudflare Worker + D1).",
   "engines": {
     "node": ">=20"
   },

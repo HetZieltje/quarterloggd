@@ -1,4 +1,4 @@
-// Router.
+// Router (ARCHITECTURE.md sections 7 and 9).
 //
 //   POST   /v1/challenge                  unauthenticated (rate-limited)
 //   POST   /v1/verify                     signed-proved by challenge keypair

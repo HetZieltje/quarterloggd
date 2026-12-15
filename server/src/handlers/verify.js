@@ -1,4 +1,4 @@
-// POST /v1/verify.
+// POST /v1/verify (ARCHITECTURE.md section 5.1 steps 3-5, section 7).
 //
 //   { token, deviceId, signature, carrier?, claimNewAccount? }
 //     -> { userId, publicId, username }

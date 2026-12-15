@@ -115,5 +115,5 @@ options).
   unreachable, rate-limited, or entries are being rejected. The queue is capped at 5000
   pending games and never drops entries (`queue_full`).
 - **Server unreachable**: Last error shows the failure; the extension backs off and
-  retries, and profile pages simply look like plain V1 meanwhile. Default server:
+  retries, and profile pages simply look native meanwhile. Default server:
   `https://qs-sync.qs-sync.workers.dev`.

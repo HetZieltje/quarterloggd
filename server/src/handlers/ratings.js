@@ -1,4 +1,4 @@
-// GET/POST/DELETE /v1/ratings*.
+// GET/POST/DELETE /v1/ratings* (ARCHITECTURE.md section 7).
 //
 // All three are signed and owner-scoped. Push semantics:
 //   - clamped LWW: keep the greater updatedAt clamped to server receive time

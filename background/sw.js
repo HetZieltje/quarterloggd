@@ -1,5 +1,5 @@
-// V2 service worker: top-level listeners and the options/status message
-// router.
+// Service worker: top-level listeners and the options/status message
+// router (ARCHITECTURE.md sections 4, 5.1 and 8).
 //
 // The router protocol is binding for the options page (built by another agent):
 //   qs2_getSettings, qs2_setSettings {patch}, qs2_getStatus,
@@ -41,14 +41,14 @@
   const powApi = deps.pow || globalThis.QS2Pow || null;
   const connectApi = deps.connect || globalThis.QS2Connect || null;
   // Device disconnect/revoke and parked-removal retries live in
-  // v2-devices.js, built by createDevices(deps) with this router's own
+  // devices.js, built by createDevices(deps) with this router's own
   // store/engine references (the same injection shape as QS2Connect above):
   // the bootstrap passes the importScripts handler set as deps.devices,
   // and under Node the module is reached through require.
   const devices = (function () {
     if (deps.devices && typeof deps.devices.disconnect === 'function') return deps.devices;
     const mod = deps.devicesModule || globalThis.QS2Devices ||
-      (typeof require === 'function' ? require('./v2-devices.js') : null);
+      (typeof require === 'function' ? require('./devices.js') : null);
     return mod && typeof mod.createDevices === 'function'
       ? mod.createDevices({ store: store, engine: engine, apiError: apiError })
       : null;
@@ -550,7 +550,7 @@
     }
   }
 
-  // disconnect/revokeDevice delegate to v2-devices.js (see the wiring at
+  // disconnect/revokeDevice delegate to devices.js (see the wiring at
   // the top of this factory); the wrappers keep the message switch and the
   // bind path calling the same names they always did.
   async function disconnect() {
@@ -1099,7 +1099,7 @@
     }
   }
 
-  // Parked-removal finishing delegates to v2-devices.js as well: the bind
+  // Parked-removal finishing delegates to devices.js as well: the bind
   // path calls finishParksForIdentity by this name, and the retry /
   // forget message cases call theirs.
   async function finishParksForIdentity(userId, serverUrl, signer, skipDeviceId) {
@@ -1207,8 +1207,8 @@
 // factory above instead).
 if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     chrome.runtime && chrome.runtime.onMessage) {
-  importScripts('v2-debug.js', 'v2-keys.js', 'v2-store.js', 'v2-identity.js', 'v2-sync.js',
-    'v2-pow.js', 'v2-connect.js', 'v2-devices.js');
+  importScripts('debug.js', 'keys.js', 'store.js', 'identity.js', 'sync.js',
+    'pow.js', 'connect.js', 'devices.js');
   const store = QS2Store.createStore({ chrome: chrome });
   const identity = QS2Identity.createIdentity({ chrome: chrome });
   const engine = QS2Sync.createEngine({ store: store, identity: identity, chrome: chrome });

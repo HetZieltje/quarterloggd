@@ -1,4 +1,4 @@
-/* Quarterloggd V2 - toolbar action popup.
+/* Quarterloggd - toolbar action popup.
  *
  * Same message protocol as the options page (see options.js header):
  * every request is { type, ...payload }, every response { ok, ... } or
@@ -9,7 +9,7 @@
  * (qs2_startChallenge -> token). Release 2.3.0 carrier: the user creates a
  * PUBLIC list on Backloggd titled exactly with the token; this popup then
  * runs the two-reader verify (options/connect-flow.js + background/
- * v2-connect.js): pre-poll the Anubis-free turbo search (qs2_pollList),
+ * connect.js): pre-poll the Anubis-free turbo search (qs2_pollList),
  * verify (Read A, qs2_verify with carrier 'list_title'), and - when the
  * direct read is bot-blocked - the relayed PoW read (qs2_verifyPowBegin /
  * qs2_verifyPowSolve / qs2_verifyPowComplete). Pasting the token in the bio
@@ -478,7 +478,7 @@
     run.failCode = '';
     els.retry.classList.add('hidden');
     if (run.controller.degraded()) {
-      // Build mismatch (background/v2-connect.js not loaded): say why the
+      // Build mismatch (background/connect.js not loaded): say why the
       // automatic polling/relay is unavailable instead of failing silently.
       els.autoFail.textContent = 'Automatic list checking is unavailable in this '
         + 'build (reload the extension). Create the list, then use the check below.';
@@ -947,7 +947,7 @@
   function init() {
     els.version.textContent = manifestVersion();
 
-    // The connect run controller: QS2Connect (background/v2-connect.js) drives
+    // The connect run controller: QS2Connect (background/connect.js) drives
     // the two-reader verify when this build ships it; without it the controller
     // degrades to a single direct verify (the UI says so). If even the flow
     // module itself is missing, a minimal inline fallback keeps the popup

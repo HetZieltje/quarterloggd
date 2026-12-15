@@ -1,4 +1,4 @@
-// Input validation for the HTTP API.
+// Input validation for the HTTP API (ARCHITECTURE.md sections 5.1 and 7).
 //
 // Pure logic only; shared by node:test units and the worker.
 

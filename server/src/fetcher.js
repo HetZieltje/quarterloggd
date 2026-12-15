@@ -1,4 +1,4 @@
-// Backloggd profile fetcher.
+// Backloggd profile fetcher (ARCHITECTURE.md sections 5.1 and 9).
 //
 // Failure ladder when the profile fetch is blocked (anti-bot):
 //   retries with backoff using a normal browser UA

@@ -1,6 +1,6 @@
 # Privacy
 
-Scope: the V2 sync companion server (`server/`) and the extension's V2 storage
+Scope: the sync companion server (`server/`) and the extension's sync storage
 (`background/`). Local mode is the default; nothing is uploaded unless you connect.
 
 ## What the server stores

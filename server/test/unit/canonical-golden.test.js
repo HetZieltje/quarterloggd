@@ -1,4 +1,4 @@
-// Golden vectors: the client (background/v2-identity.js) and the server
+// Golden vectors: the client (background/identity.js) and the server
 // (src/canonical.js) must produce IDENTICAL canonical strings for the same
 // inputs. This file imports both implementations so the pairing is asserted
 // directly, including the cases that previously diverged: a path-carrying
@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import QS2Identity from '../../../background/v2-identity.js';
+import QS2Identity from '../../../background/identity.js';
 import {
   buildRequestCanonical,
   buildVerifyCanonical,

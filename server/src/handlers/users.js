@@ -1,5 +1,5 @@
 // GET /v1/users/{username}/ratings - the anonymous read tier
-//.
+// (ARCHITECTURE.md sections 5.4, 7).
 //
 // Allowed anonymously (CORS restricted to the extension origins and
 // backloggd.com; no credentials) with strict limits: 30 reads/hour and 10

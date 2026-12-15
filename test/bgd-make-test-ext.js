@@ -18,8 +18,8 @@ fs.rmSync(DST, { recursive: true, force: true });
 fs.mkdirSync(DST, { recursive: true });
 fs.cpSync(path.join(SRC, 'content'), path.join(DST, 'content'), { recursive: true });
 fs.cpSync(path.join(SRC, 'icons'), path.join(DST, 'icons'), { recursive: true });
-// V2 files referenced by the manifest must exist or Chrome refuses the unpacked load.
-// Guarded so the script also works when run against pre-V2 builds.
+// Background/options files referenced by the manifest must exist or Chrome refuses the unpacked load.
+// Guarded so the script also works when those folders are absent.
 for (const p of ['background', 'options']) {
   if (fs.existsSync(path.join(SRC, p))) fs.cpSync(path.join(SRC, p), path.join(DST, p), { recursive: true });
 }
@@ -30,7 +30,7 @@ for (const p of ['options.html', 'options.js', 'popup.html', 'popup.js']) {
 const manifest = JSON.parse(fs.readFileSync(path.join(SRC, 'manifest.json'), 'utf8'));
 for (const cs of manifest.content_scripts || []) {
   // The harness page (http://127.0.0.1:8765) needs BOTH worlds injected: the
-  // MAIN-world bridge (window.__bgdQS, driven by the V1 suite) AND the
+  // MAIN-world bridge (window.__bgdQS, driven by the content suite) AND the
   // isolated-world content scripts. file:// is not used by any test, so it is
   // not added - the bridge never lands on file pages.
   cs.matches = [...new Set([...(cs.matches || []), 'http://127.0.0.1/*', 'http://localhost/*'])];

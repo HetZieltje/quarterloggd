@@ -1,5 +1,5 @@
 // Route tests: GET/PATCH /v1/me, DELETE /v1/devices/{id}, DELETE /v1/account
-//.
+// (ARCHITECTURE.md 5.1 recovery/rotation, 5.3, 5.4, 7).
 import { describe, it, expect, beforeEach } from 'vitest';
 
 import {

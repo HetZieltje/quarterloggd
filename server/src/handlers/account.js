@@ -1,4 +1,4 @@
-// DELETE /v1/account.
+// DELETE /v1/account (ARCHITECTURE.md sections 5.3, 5.4, 7).
 //
 // Hard-deletes all rows for the user immediately: ratings, devices, the user
 // row, plus that user's challenges and nonces (5.3: used challenge rows are

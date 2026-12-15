@@ -1,0 +1,370 @@
+'use strict';
+
+// Fixture-backed NORMAL-PATH coverage for the real content layer
+// (content/client.js + content/own-profile.js, booted together in order).
+// render-safety.test.js / dead-context.test.js cover error containment only;
+// this file boots the real IIFE (no mocks of its functions) against a faithful
+// fake DOM/chrome and asserts what the script DOES on its happy paths:
+//  1. a real .star-rating-field.rating-log radio fixture is upgraded, a pointer
+//     click captures a quarter rating, persists it and repaints the UI;
+//     plus the fallback radio-group container and the rating-filter picker;
+//  2. chrome.storage.onChanged invalidates and repaints/refreshes a rating;
+//  3. a controllable MutationObserver discovers widgets inserted after boot
+//     and the documented teardown removes modal/filter clones on removal.
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { test } = require('./harness.js');
+const {
+  createRig, ratingField, gamePageMeta, csrfToken, setStarRects,
+} = require('./content-fixtures.js');
+
+const CLIENT_SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'content', 'client.js'), 'utf8');
+const OWN_SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'content', 'own-profile.js'), 'utf8');
+// Boot order matters (geometry stub is pre-installed by the rig): the shared
+// client first (surface detection + registry), then the own-profile surface.
+const SRC = CLIENT_SRC + '\n;\n' + OWN_SRC;
+
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+function okRateResponse(logId) {
+  return {
+    status: 200,
+    ok: true,
+    clone() { return { json: () => Promise.resolve({ game_log_id: logId || '9001', game_log_status: 'played' }) }; },
+  };
+}
+
+// Common game-page fixture: csrf meta, #game-page-meta, one native widget with
+// a checked 4-star (site value 8) radio, and the site's post-rate parity nodes.
+async function bootGamePage(seed) {
+  const rig = createRig({
+    storage: seed || {},
+    location: { hostname: 'test.local', pathname: '/games/42', href: 'http://test.local/games/42' },
+  });
+  csrfToken(rig.doc, 'csrf-42');
+  gamePageMeta(rig.doc, 42);
+  const wrap = rig.doc.createElement('div');
+  rig.doc.body.appendChild(wrap);
+  const field = ratingField(rig.doc, { gameId: 42, checkedValue: 8, parent: wrap, logId: '9001' });
+
+  const played = rig.doc.createElement('div');
+  played.className = 'played-btn-container';
+  played.setAttribute('game_id', '42');
+  played.appendChild(rig.doc.createElement('button'));
+  wrap.appendChild(played);
+  const logBtn = rig.doc.createElement('div');
+  logBtn.className = 'log-editor-btn btn-main';
+  logBtn.setAttribute('game_id', '42');
+  const fresh = rig.doc.createElement('div');
+  fresh.className = 'log-editor-btn-new';
+  const edit = rig.doc.createElement('div');
+  edit.className = 'log-editor-btn-edit d-none';
+  logBtn.append(fresh, edit);
+  wrap.appendChild(logBtn);
+
+  rig.setFetch((url) => {
+    if (String(url).indexOf('/rate/42') === 0) return Promise.resolve(okRateResponse('9001'));
+    if (String(url).indexOf('/delete-rating/') === 0) return Promise.resolve({ status: 200, ok: true });
+    return Promise.resolve({ status: 200, ok: true });
+  });
+  rig.boot(SRC);
+  await rig.settle();
+  return { rig, field, wrap, played, logBtn, fresh, edit, clone: field.nextElementSibling };
+}
+
+/* ------------------------------------------------------------------ *
+ * 1) Normal rating-field/radio + click capture flow
+ * ------------------------------------------------------------------ */
+
+test('game-page .star-rating-field.rating-log is upgraded from its checked radio and renders quarter stars', async () => {
+  const { rig, field, clone } = await bootGamePage();
+  const dbg = rig.debug();
+
+  assert.equal(field.dataset.qsUpgraded, '1');
+  assert.equal(field.style.display, 'none');
+  assert.ok(clone && clone.classList.contains('qs-field'), 'clone inserted as next sibling');
+  assert.equal(clone.dataset.gameId, '42');
+  assert.equal(clone.querySelectorAll('.qs-star').length, 5);
+  assert.ok(clone.querySelectorAll('.qs-star').every(s => s.querySelector('.qs-base') && s.querySelector('.qs-fill')));
+  // Native radio value 8 (site 0-10 scale) seeds 4 stars, with no stored value.
+  assert.equal(dbg.state.get('42').stars, 4);
+  assert.equal(clone.dataset.qsStars, '4');
+  // The native widget's ::before glyph and colors are mirrored, not invented.
+  assert.equal(clone.style.getPropertyValue('--qs-font'), 'FontAwesome');
+  assert.equal(clone.querySelector('.qs-base').textContent, '\uF005');
+});
+
+test('a native-style click on the cloned quarter bar captures 3.75 stars, persists it and repaints the UI', async () => {
+  const { rig, field, clone, played, logBtn, fresh, edit } = await bootGamePage();
+  setStarRects(clone); // five 20px glyph boxes: star 4 spans x=60..80
+
+  clone.querySelector('.qs-stars').fire('click', { clientX: 70 }); // 50% into star 4 => 3.75
+  await rig.settle();
+
+  const post = rig.fetchCalls.find(c => c.url === '/rate/42');
+  assert.ok(post, 'POST /rate/42 issued');
+  assert.equal(post.init.method, 'POST');
+  assert.equal(post.init.body, 'rating=7.5'); // 3.75 stars on the site's 0-10 scale
+  assert.equal(post.init.headers['X-CSRF-Token'], 'csrf-42');
+
+  const s = rig.debug().state.get('42');
+  assert.equal(s.stars, 3.75);
+  assert.equal(s.logId, '9001');
+  assert.equal(s.busy, false);
+  assert.equal(rig.storage.data.get('bgd_qs_stars_42'), 3.75);
+  assert.equal(rig.storage.data.get('bgd_qs_log_42'), '9001');
+
+  assert.equal(clone.dataset.qsStars, '3.75');
+  assert.equal(clone.dataset.qsLog, '9001');
+  // Fractional fill: star 4 is 75% filled, star 5 empty; committed (not preview).
+  const fills = clone.querySelectorAll('.qs-fill');
+  assert.equal(fills[3].style.width, '15px');
+  assert.equal(fills[4].style.width, '0px');
+  assert.equal(fills[4].style.visibility, 'hidden');
+  assert.equal(clone.hasAttribute('data-qs-preview'), false);
+  assert.equal(clone.querySelector('.qs-cancel').classList.contains('d-none'), false);
+
+  // Site-parity post-rate DOM updates (the native success handler's T()/A()).
+  assert.ok(played.classList.contains('btn-play-fill'));
+  assert.equal(played.querySelector('button').getAttribute('play_type'), 'played');
+  assert.ok(logBtn.classList.contains('btn-general'));
+  assert.equal(logBtn.classList.contains('btn-main'), false);
+  assert.ok(fresh.classList.contains('d-none'));
+  assert.equal(edit.classList.contains('d-none'), false);
+  assert.ok(rig.logs.some(l => l.indexOf('POST /rate/42 rating=7.5') >= 0));
+});
+
+test('clicking the native-style × clear button deletes the log and clears capture/storage/UI', async () => {
+  const { rig, clone } = await bootGamePage({ bgd_qs_stars_42: 4, bgd_qs_log_42: '9001' });
+
+  assert.equal(rig.debug().state.get('42').logId, '9001'); // restored from storage by initGame
+  clone.querySelector('.qs-cancel').fire('click', { preventDefault() {} });
+  await rig.settle();
+
+  const del = rig.fetchCalls.find(c => c.url === '/delete-rating/9001');
+  assert.ok(del, 'DELETE /delete-rating/9001 issued');
+  assert.equal(del.init.method, 'DELETE');
+  const s = rig.debug().state.get('42');
+  assert.equal(s.stars, 0);
+  assert.equal(s.logId, null);
+  assert.equal(s.busy, false);
+  assert.equal(rig.storage.data.has('bgd_qs_stars_42'), false);
+  assert.equal(rig.storage.data.has('bgd_qs_log_42'), false);
+  assert.equal(clone.dataset.qsStars, '0');
+  assert.equal(clone.dataset.qsLog, '');
+  assert.ok(clone.querySelector('.qs-cancel').classList.contains('d-none'));
+});
+
+test('a fallback rating radio group (no .star-rating-field wrapper) is still upgraded', async () => {
+  const rig = createRig({ location: { hostname: 'test.local', pathname: '/games/55', href: 'http://test.local/games/55' } });
+  gamePageMeta(rig.doc, 55);
+  const block = rig.doc.createElement('div');
+  block.className = 'rating-block';
+  rig.doc.body.appendChild(block);
+  ratingField(rig.doc, { gameId: 55, checkedValue: 8, parent: block, cancel: false });
+  rig.boot(SRC);
+  await rig.settle();
+
+  const clone = block.querySelector('.qs-field');
+  assert.ok(clone, 'fallback container got a live clone');
+  assert.equal(clone.dataset.gameId, '55');
+  assert.equal(rig.debug().state.get('55').stars, 4);
+  assert.equal(clone.dataset.qsStars, '4');
+});
+
+test('the site rating-filter picker is upgraded and a quarter click records the exact intent', async () => {
+  const rig = createRig({ location: { hostname: 'test.local', pathname: '/search', href: 'http://test.local/search' } });
+  const wrap = rig.doc.createElement('div');
+  rig.doc.body.appendChild(wrap);
+  const cancel = rig.doc.createElement('button');
+  cancel.className = 'cancel-rating';
+  wrap.appendChild(cancel);
+  const field = ratingField(rig.doc, {
+    gameId: 0, name: 'filters[rating]', className: 'star-rating-field rating-filter',
+    checkedValue: 8, values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], parent: wrap, cancel: false,
+  });
+  const radios = field.querySelectorAll('input[name="filters[rating]"]');
+  let changes = 0;
+  radios.forEach(r => r.addEventListener('change', () => { changes++; }));
+  rig.boot(SRC);
+  await rig.settle();
+
+  const clone = field.nextElementSibling;
+  assert.ok(clone && clone.dataset.qsFilterWidget === '1', 'filter picker got a quarter clone');
+  assert.equal(clone.dataset.qsStars, '4'); // checked site bin 8 => 4 stars
+  setStarRects(clone);
+
+  clone.querySelector('.qs-stars').fire('click', { clientX: 70 }); // 3.75 stars
+  await rig.settle();
+
+  assert.equal(rig.debug().state.get('__filter__').stars, 3.75);
+  assert.equal(clone.dataset.qsStars, '3.75');
+  const intent = JSON.parse(rig.sessionStorage.getItem('bgd_qs_filter_intent'));
+  assert.equal(intent.value, 3.75);
+  assert.equal(intent.bin, 7);
+  assert.equal(radios.find(r => r.value === '7').checked, true, 'native bin radio checked');
+  assert.equal(changes, 1, 'change event dispatched to the site');
+});
+
+/* ------------------------------------------------------------------ *
+ * 2) chrome.storage.onChanged -> repaint / refresh
+ * ------------------------------------------------------------------ */
+
+test('a bgd_qs_stars_ storage change repaints static rows and refreshes the native sort', async () => {
+  const rig = createRig({
+    storage: { bgd_qs_stars_42: 2, bgd_qs_stars_43: 4 },
+    location: {
+      hostname: 'test.local',
+      pathname: '/u/TestUser/games/by/user-rating/',
+      href: 'http://test.local/u/TestUser/games/by/user-rating/',
+    },
+  });
+  const grid = rig.doc.createElement('div');
+  grid.id = 'user_games';
+  rig.doc.body.appendChild(grid);
+  const cols = {};
+  [
+    ['42', '4'], ['43', '8'], ['44', '6'],
+  ].forEach(([gid, rating]) => {
+    const col = rig.doc.createElement('div');
+    col.className = 'col-cus-user-games';
+    const card = rig.doc.createElement('div');
+    card.className = 'user-rating';
+    card.setAttribute('game_id', gid);
+    card.setAttribute('data-rating', rating);
+    const row = rig.doc.createElement('div');
+    row.className = 'star-ratings-static';
+    row._gameId = gid;
+    row.appendChild(rig.doc.createElement('div')).className = 'stars-top';
+    card.appendChild(row);
+    col.appendChild(card);
+    grid.appendChild(col);
+    cols[gid] = col;
+  });
+  rig.boot(SRC);
+  await rig.settle();
+
+  // Server-floored order (desc): 43(4★), 44(3★), 42(2★).
+  assert.equal(cols['43'].style.order, '0');
+  assert.equal(cols['44'].style.order, '1');
+  assert.equal(cols['42'].style.order, '2');
+  assert.ok(rig.geometryCalls.some(c => c.row._gameId === '42' && c.stars === 2));
+
+  // A realistic external rating change: 42 goes from 2 to 4.5 stars.
+  const before = rig.geometryCalls.length;
+  rig.chrome.storage.local.set({ bgd_qs_stars_42: 4.5 });
+  await rig.settle();
+
+  assert.ok(
+    rig.geometryCalls.slice(before).some(c => c.row._gameId === '42' && c.stars === 4.5),
+    'the changed rating is repainted on its static row',
+  );
+  assert.equal(cols['42'].style.order, '0', 'sort refreshed from the new exact value');
+  assert.equal(cols['43'].style.order, '1');
+  assert.equal(cols['44'].style.order, '2');
+});
+
+/* ------------------------------------------------------------------ *
+ * 3) Controllable MutationObserver: discover inserted widgets / teardown
+ * ------------------------------------------------------------------ */
+
+test('observer discovers a rating widget inserted after boot, renders it, and tears modal/filter clones down on removal', async () => {
+  const rig = createRig({ location: { hostname: 'test.local', pathname: '/games/77', href: 'http://test.local/games/77' } });
+  gamePageMeta(rig.doc, 77);
+  rig.boot(SRC);
+  await rig.settle();
+  assert.equal(rig.doc.querySelectorAll('.qs-field').length, 0, 'nothing upgraded at boot');
+
+  // Insert a supported .star-rating-field widget AFTER boot, then deliver a
+  // childList record to the same observers the real script registered.
+  const field = ratingField(rig.doc, { gameId: 77, checkedValue: 6, parent: rig.doc.body, logId: '7777' });
+  rig.emitAdded(field);
+  await wait(140); // scan(fromObserver) is debounced by SCAN_MIN_GAP_MS
+  await rig.settle();
+
+  assert.equal(field.dataset.qsUpgraded, '1');
+  const clone = field.nextElementSibling;
+  assert.ok(clone && clone.classList.contains('qs-field'), 'inserted widget discovered and cloned');
+  assert.equal(clone.dataset.qsStars, '3');
+  assert.equal(rig.debug().state.get('77').stars, 3);
+
+  // A log-modal rating widget inserted later is discovered too.
+  const modal = rig.doc.createElement('div');
+  modal.id = 'modal-rating';
+  const mRadio = rig.doc.createElement('input');
+  mRadio.type = 'radio';
+  mRadio.name = 'rating_modal';
+  mRadio.value = '8';
+  mRadio.checked = true;
+  const mOther = rig.doc.createElement('input');
+  mOther.type = 'radio';
+  mOther.name = 'rating_modal';
+  mOther.value = '2';
+  mOther.checked = false;
+  modal.append(mRadio, mOther);
+  rig.doc.body.appendChild(modal);
+  rig.emitAdded(modal);
+  await wait(140);
+  await rig.settle();
+
+  const mClone = rig.doc.querySelector('.qs-field[data-qs-modal="1"]');
+  assert.ok(mClone, 'modal widget discovered and rendered');
+  assert.equal(modal.style.display, 'none');
+  assert.ok(modal.querySelector('input[data-qs-mirror]'), 'native carrier radio tagged in place');
+  assert.ok(rig.debug().state.get('77'), 'state retained for the game across widget surfaces');
+
+  // Remove the modal field: the real script promises clone teardown.
+  modal.remove();
+  const probe = rig.doc.createElement('div');
+  probe.className = 'star-rating-field';
+  rig.doc.body.appendChild(probe);
+  rig.emitAdded(probe);
+  await wait(140);
+  await rig.settle();
+  assert.equal(rig.doc.querySelectorAll('.qs-field[data-qs-modal="1"]').length, 0, 'orphan modal clone removed');
+  assert.ok(rig.debug().state.get('77'), 'widget teardown does not erase captured rating state');
+});
+
+test('an observer-driven scan replaces a dead (Turbo-restored) clone and keeps the captured rating', async () => {
+  const { rig, field, clone } = await bootGamePage();
+
+  // A restored snapshot brings back the markup but not the live listeners.
+  clone.__qsLive = false;
+  const probe = rig.doc.createElement('div');
+  probe.className = 'star-rating-field';
+  rig.doc.body.appendChild(probe);
+  rig.emitAdded(probe);
+  await wait(140);
+  await rig.settle();
+
+  const rebuilt = field.nextElementSibling;
+  assert.notEqual(rebuilt, clone, 'dead clone replaced, not reused');
+  assert.equal(clone.isConnected, false, 'dead clone removed');
+  assert.ok(rebuilt && rebuilt.classList.contains('qs-field') && rebuilt.__qsLive, 'fresh live clone rendered');
+  assert.equal(rebuilt.dataset.qsStars, '4');
+  assert.equal(rig.debug().state.get('42').stars, 4, 'rebuild preserves captured state');
+});
+
+test('removing the rating-filter picker drops its clone on the next observer-driven scan', async () => {
+  const rig = createRig({ location: { hostname: 'test.local', pathname: '/search', href: 'http://test.local/search' } });
+  const wrap = rig.doc.createElement('div');
+  rig.doc.body.appendChild(wrap);
+  const field = ratingField(rig.doc, {
+    gameId: 0, name: 'filters[rating]', className: 'star-rating-field rating-filter',
+    checkedValue: 6, values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], parent: wrap, cancel: false,
+  });
+  rig.boot(SRC);
+  await rig.settle();
+  assert.equal(rig.doc.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').length, 1);
+
+  field.remove();
+  const probe = rig.doc.createElement('div');
+  probe.className = 'star-rating-field';
+  rig.doc.body.appendChild(probe);
+  rig.emitAdded(probe);
+  await wait(140);
+  await rig.settle();
+  assert.equal(rig.doc.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').length, 0, 'orphan filter clone removed');
+});

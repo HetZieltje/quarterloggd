@@ -174,7 +174,7 @@
   // stamp is a one-shot DOM attribute that the content script removes.
   // TIMING LIMIT: this runs at document_idle in MAIN. A site bundle that
   // captured fetch at parse time bypasses the wrap below - nothing a
-  // document_idle script can undo. Fallback is the quarter-stars.js submit
+  // document_idle script can undo. Fallback is the own-profile.js submit
   // listener. Full coverage needs run_at document_start (manifest, not owned here).
   (function () {
     if (window.__bgdQSLogObserver) return;

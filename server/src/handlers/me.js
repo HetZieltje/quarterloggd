@@ -1,4 +1,4 @@
-// GET /v1/me and PATCH /v1/me.
+// GET /v1/me and PATCH /v1/me (ARCHITECTURE.md section 7).
 // Both are signed and owner-scoped: there is no way to address another user
 // through them.
 
