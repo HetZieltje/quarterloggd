@@ -170,7 +170,8 @@ function bootOptions(opts) {
     }
     switch (msg.type) {
       case 'qs2_getSettings': return { ok: true, settings: fixtures.settings };
-      case 'qs2_getStatus': return fixtures.statusResponse || { ok: true, status: fixtures.status };
+      case 'qs2_getStatus':
+      case 'qs2_checkSync': return fixtures.statusResponse || { ok: true, status: fixtures.status };
       case 'qs2_listExportScopes': return { ok: true, scopes: fixtures.exportScopes || [] };
       case 'qs2_setSettings': {
         if (fixtures.setSettingsResponse) return fixtures.setSettingsResponse;
@@ -410,13 +411,21 @@ test('options getStatus failure resets the tiles instead of showing stale state'
   assert.match(els['device-list'].textContent, /No browsers connected yet/);
 });
 
-test('options Refresh button re-asks for status', async function () {
+test('options Refresh button runs a real sync check and shows busy feedback', async function () {
   const ctx = bootOptions({});
   await flush();
-  const before = callsOf(ctx.chrome, 'qs2_getStatus').length;
-  ctx.els['refresh-status'].click();
+  const btn = ctx.els['refresh-status'];
+  const before = callsOf(ctx.chrome, 'qs2_checkSync').length;
+  btn.click();
+  // The button marks itself busy the instant it is clicked, before the check resolves.
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, 'Checking…');
   await flush();
-  assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, before + 1);
+  // The click asks the service worker for a real check, not a local re-read.
+  assert.equal(callsOf(ctx.chrome, 'qs2_checkSync').length, before + 1);
+  // Once the check resolves the button is restored and re-enabled.
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, 'Check sync status again');
 });
 
 /* -------------------------------------------------------- options: settings */

@@ -820,9 +820,9 @@
     });
   }
 
-  function loadStatus() {
+  function loadStatus(msgType) {
     var gen = ++statusGen;
-    return send({ type: 'qs2_getStatus' }).then(function (response) {
+    return send({ type: msgType || 'qs2_getStatus' }).then(function (response) {
       if (gen !== statusGen) return; // a newer refresh owns the page
       if (!response.ok) {
         state.status = null;
@@ -858,6 +858,14 @@
       if (status.pending && status.pending.token) adoptPendingChallenge(status);
       else retractPendingChallenge();
     });
+  }
+
+  // "Check sync status again" runs a real server check, so the button must show
+  // it is working: disable + relabel while the pull runs, restore when it ends.
+  var REFRESH_LABEL = 'Check sync status again';
+  function setRefreshBusy(busy) {
+    els.refreshStatus.disabled = busy;
+    els.refreshStatus.textContent = busy ? 'Checking…' : REFRESH_LABEL;
   }
 
   // Drop a dead challenge from the page: no stored pending challenge (verified
@@ -1392,7 +1400,11 @@
     els.startChallenge.addEventListener('click', startChallenge);
     els.verifyChallenge.addEventListener('click', verifyChallenge);
     els.disconnect.addEventListener('click', disconnect);
-    els.refreshStatus.addEventListener('click', function () { loadStatus(); });
+    els.refreshStatus.addEventListener('click', function () {
+      setRefreshBusy(true);
+      var done = function () { setRefreshBusy(false); };
+      loadStatus('qs2_checkSync').then(done, done);
+    });
     els.exportButton.addEventListener('click', exportRatings);
     els.importInput.addEventListener('change', importRatings);
     els.importConfirm.addEventListener('click', confirmImport);

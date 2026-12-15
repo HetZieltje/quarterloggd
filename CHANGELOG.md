@@ -35,6 +35,15 @@
 
 ### Fixed
 
+- (2.7.5) The "Check sync status again" button now does what its name says.
+  Pressing it asks the sync server for the latest ratings on your account,
+  sends up anything waiting on this browser, merges the two sets (per game the
+  newer edit wins) and refreshes the status lines; while that runs the button
+  reads "Checking…" and cannot be pressed a second time. Previously it only
+  re-displayed what this browser already knew, so a click looked dead whenever
+  nothing had changed. The other places that refresh the status still do the
+  cheap local re-read.
+
 - (2.7.4) The quarter rating filter now hides what it should: searching for an
   exact quarter such as .25 or .75 no longer leaves the half-star .5 and .0
   games on screen. A game whose exact quarter is not known is compared against

@@ -165,6 +165,15 @@
     return { ok: true, status: status };
   }
 
+  async function checkSync() {
+    // "Check sync status again": a real read-side check. engine.pull() fetches
+    // the latest server state and self-guards (local mode, signed out, or
+    // unbound all skip safely), so "Last synced" and the ratings reflect the
+    // server; then return the fresh status exactly like qs2_getStatus does.
+    try { await engine.pull(); } catch (_) { /* pull failures surface via status.lastError */ }
+    return await getStatus();
+  }
+
   async function startChallenge(msg) { dbg('connect.start', { username: msg && msg.username });
     const username = msg && msg.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_username' };
@@ -1267,6 +1276,7 @@
         case 'qs2_getSettings': return await getSettings();
         case 'qs2_setSettings': return await setSettings(msg);
         case 'qs2_getStatus': return await getStatus();
+        case 'qs2_checkSync': return await checkSync();
         case 'bgd_qs2_session': return await sessionReport(msg, sender);
         case 'qs2_startChallenge': return await startChallenge(msg);
         case 'qs2_verify': return await verify(msg);
