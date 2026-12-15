@@ -27,9 +27,13 @@
   window.__bgdQS2ClientLoaded = true;
 
   const LOG = '[BQD]';
-  const EXT_VERSION = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest)
-    ? chrome.runtime.getManifest().version
-    : 'dev';
+  // v2.6.8 gap 1: getManifest can throw once the execution context is dead.
+  let EXT_VERSION = 'dev';
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest) {
+      EXT_VERSION = chrome.runtime.getManifest().version;
+    }
+  } catch (_) { /* dead context: keep 'dev' */ }
   // The page-user charset check lives in ONE place: quarter-stars.js's
   // pageUser() (v2.5.1; that script loads first and profileUsername delegates
   // to it). Same shape the read tier validates for game ids (section 7).
@@ -170,7 +174,7 @@
       const done = v => { if (!settled) { settled = true; resolve(v); } };
       try {
         chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username }, resp => {
-          if (chrome.runtime.lastError) { done(null); return; }
+          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { done(null); return; }
           done(resp && typeof resp === 'object' ? resp : null);
         });
       } catch (_) { done(null); }
@@ -1031,6 +1035,10 @@
     // legend back to the site's 1-star minimum).
     undoGraph();
   }
+  // v2.6.8 gap 1: guard the registration so a dead context (chrome undefined
+  // or addListener throwing) does not kill the script at execution.
+  try {
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[SETTINGS_KEY]) return;
     const prev = changes[SETTINGS_KEY].oldValue;
@@ -1060,6 +1068,8 @@
       load(); // toggled back on: re-read, re-paint, re-publish
     }
   });
+  }
+  } catch (_) { /* dead context: no storage listener this page */ }
   // Lazy-rendered rows (pagination / infinite scroll) arrive as childList
   // additions; re-paint only when a real static row actually appeared. The
   // site's re-render pass can also replace the clip layer itself — a fresh
@@ -1182,5 +1192,10 @@
   };
 
   console.log(LOG, 'v2-client loaded v' + EXT_VERSION + ' on', location.pathname);
-  load();
+  // v2.6.8 gap 1: the boot load() must not throw/reject uncaught on a dead
+  // context; load() degrades to V1 itself, this only contains the auto-call.
+  try {
+    const bootP = load();
+    if (bootP && typeof bootP.catch === 'function') bootP.catch(() => {});
+  } catch (_) { /* dead context: page stays at V1 */ }
 })();

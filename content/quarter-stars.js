@@ -15,9 +15,13 @@
   window.__bgdQSLoaded = true;
 
   const LOG = '[BQD]';
-  const EXT_VERSION = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest)
-    ? chrome.runtime.getManifest().version
-    : 'dev';
+  // v2.6.8 gap 1: getManifest can throw once the execution context is dead.
+  let EXT_VERSION = 'dev';
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getManifest) {
+      EXT_VERSION = chrome.runtime.getManifest().version;
+    }
+  } catch (_) { /* dead context: keep 'dev' */ }
   // Stamp the version on <html> so the MAIN-world bridge (and the user's
   // console) can read it synchronously: document.documentElement.dataset.bgdQsVersion
   document.documentElement.dataset.bgdQsVersion = EXT_VERSION;
@@ -52,7 +56,7 @@
   const storageGet = key => new Promise(res => {
     try {
       chrome.storage.local.get([key], items => {
-        if (chrome.runtime && chrome.runtime.lastError) {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
           console.warn(LOG, 'storageGet failed:', chrome.runtime.lastError.message);
           res({ ok: false });
           return;
@@ -70,7 +74,7 @@
   const storageSet = (key, val) => new Promise(res => {
     try {
       chrome.storage.local.set({ [key]: val }, () => {
-        if (chrome.runtime && chrome.runtime.lastError) {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
           console.warn(LOG, 'storageSet failed:', chrome.runtime.lastError.message);
           res(false);
           return;
@@ -82,7 +86,7 @@
   const storageRemove = key => new Promise(res => {
     try {
       chrome.storage.local.remove([key], () => {
-        if (chrome.runtime && chrome.runtime.lastError) {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
           console.warn(LOG, 'storageRemove failed:', chrome.runtime.lastError.message);
           res(false);
           return;
@@ -218,33 +222,36 @@
   function migrateUnscopedStorage(done) {
     const acct = accountKey();
     if (!acct) { done(); return; }
-    chrome.storage.local.get(null, items => {
-      if (chrome.runtime && chrome.runtime.lastError) { done(); return; }
-      const moves = {};
-      const stale = []; // unscoped keys whose scoped copy exists after this pass
-      Object.keys(items || {}).forEach(k => {
-        const m = /^bgd_qs_(stars|log)_(\d+)$/.exec(k);
-        if (!m) return;
-        const scoped = 'bgd_qs_' + m[1] + '_' + acct + '_' + m[2];
-        if (!(scoped in items)) moves[scoped] = items[k];
-        stale.push(k);
+    // v2.6.8 gap 1: the batch read is a direct chrome.* call; contain the sync
+    // call so a dead context does not throw out of the IIFE.
+    try {
+      chrome.storage.local.get(null, items => {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { done(); return; }
+        const moves = {};
+        const stale = []; // unscoped keys whose scoped copy exists after this pass
+        Object.keys(items || {}).forEach(k => {
+          const m = /^bgd_qs_(stars|log)_(\d+)$/.exec(k);
+          if (!m) return;
+          const scoped = 'bgd_qs_' + m[1] + '_' + acct + '_' + m[2];
+          if (!(scoped in items)) moves[scoped] = items[k];
+          stale.push(k);
+        });
+        // An empty moves is NOT a no-op when stale is non-empty: the scoped copy
+        // already landed (a prior partial migration), so the unscoped keys must
+        // still be removed - otherwise they linger and re-migrate forever.
+        if (!Object.keys(moves).length) {
+          if (!stale.length) { done(); return; }
+          try { chrome.storage.local.remove(stale, () => { done(); }); } catch (_) { done(); }
+          return;
+        }
+        try {
+          chrome.storage.local.set(moves, () => {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { done(); return; }
+            try { chrome.storage.local.remove(stale, () => { done(); }); } catch (_) { done(); }
+          });
+        } catch (_) { done(); }
       });
-      // An empty moves is NOT a no-op when stale is non-empty: the scoped copy
-      // already landed (a prior partial migration), so the unscoped keys must
-      // still be removed - otherwise they linger and re-migrate forever.
-      if (!Object.keys(moves).length) {
-        if (!stale.length) { done(); return; }
-        chrome.storage.local.remove(stale, () => { done(); });
-        return;
-      }
-      chrome.storage.local.set(moves, () => {
-        if (chrome.runtime && chrome.runtime.lastError) { done(); return; }
-        chrome.storage.local.remove(
-          stale,
-          () => { done(); }
-        );
-      });
-    });
+    } catch (_) { done(); /* storage unavailable: no migration this pass */ }
   }
 
   /* ---------------- page helpers ---------------- */
@@ -1978,7 +1985,7 @@
         if (epoch !== interactionEpoch) { setTimeout(scan, 0); return; }
         // Race#7: a failed batch read must not cache nulls (would mark games as
         // "no stored value" and suppress repaint). Leave them unknown; retry next scan.
-        if (chrome.runtime && chrome.runtime.lastError) {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
           console.warn(LOG, 'upgradeProfileCards batch read failed:', chrome.runtime.lastError.message);
           return;
         }
@@ -2162,13 +2169,17 @@
   // Cloud connect wizard. Best effort: no response payload means the popup
   // leaves the field empty. Runs in the isolated world only, so nothing on
   // the page can spoof the answer into extension chrome.
-  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
-    chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
-      if (msg && msg.type === 'bgd_qs_get_username') {
-        try { sendResponse({ username: selfUsername() || null }); } catch (_) { /* noop */ }
-      }
-    });
-  }
+  // v2.6.8 gap 1: addListener itself can throw on a dead context despite the
+  // existence check above it, so contain the registration too.
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+      chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+        if (msg && msg.type === 'bgd_qs_get_username') {
+          try { sendResponse({ username: selfUsername() || null }); } catch (_) { /* noop */ }
+        }
+      });
+    }
+  } catch (_) { /* dead context: no username listener this page */ }
 
   function selfUsername() {
     if (selfUsernameCache !== undefined) return selfUsernameCache;
@@ -2317,7 +2328,7 @@
         // Race#7: a failed batch read must NOT cache nulls — that would mark the
         // games as "no stored value" and suppress repaint until an unrelated
         // mutation. Leave them unknown so the next scan retries.
-        if (chrome.runtime && chrome.runtime.lastError) {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
           console.warn(LOG, 'fixStaticRows batch read failed:', chrome.runtime.lastError.message);
           return;
         }
@@ -2436,7 +2447,12 @@
   let exactKey = '';
   let sortReqSeq = 0; // v1.6.2: monotonic request id for the async exact-value read
   // A local rating change must re-resolve AND re-apply the order.
-  if (chrome.storage && chrome.storage.onChanged) {
+  // v2.6.8 gap 1: the storage.onChanged registration is a direct chrome.*
+  // access; guard it so a dead context does not throw at script execution.
+  // v2.6.8 gap 1: addListener can throw on a dead context despite the
+  // existence check, so contain both registrations below.
+  try {
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
       if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) {
@@ -2465,6 +2481,7 @@
       applyScopeAlias();
     });
   }
+  } catch (_) { /* dead context: no storage listener this page */ }
 
   function collectionScope() {
     return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);
@@ -2639,21 +2656,25 @@
     // for an old page; a newer request owns it).
     const req = ++sortReqSeq;
     const ids = cols.map(gidOfCol).filter(Boolean);
-    chrome.storage.local.get(ids.map(starsKey), items => {
-      if (req !== sortReqSeq) return; // a newer read was issued
-      if (!collectionScope()) return; // navigated away
-      if (chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
-      exactKey = key;
-      exactStars.clear();
-      cols.forEach(col => {
-        const gid = gidOfCol(col);
-        if (gid == null) return;
-        const lv = validStoredStars(items ? items[starsKey(gid)] : null);
-        const sv = serverStarsOf(col);
-        exactStars.set(gid, lv != null ? lv : (sv > 0 ? sv : null));
+    // v2.6.8 gap 1: the batch read is a direct chrome.* call; contain the sync
+    // call so a dead context does not throw out of the IIFE.
+    try {
+      chrome.storage.local.get(ids.map(starsKey), items => {
+        if (req !== sortReqSeq) return; // a newer read was issued
+        if (!collectionScope()) return; // navigated away
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return; // retry on a later scan
+        exactKey = key;
+        exactStars.clear();
+        cols.forEach(col => {
+          const gid = gidOfCol(col);
+          if (gid == null) return;
+          const lv = validStoredStars(items ? items[starsKey(gid)] : null);
+          const sv = serverStarsOf(col);
+          exactStars.set(gid, lv != null ? lv : (sv > 0 ? sv : null));
+        });
+        apply();
       });
-      apply();
-    });
+    } catch (_) { /* storage unavailable: no exact values this pass */ }
   }
 
   /* ---------------- native rating-page refinement (v1.9.0) ---------------- */  // The site's rating filter is server-side and exact on the FLOORED value, and
@@ -3214,11 +3235,15 @@
       // listener re-run this refine when the map lands.
       populate(null);
     } else {
-      chrome.storage.local.get(ids.map(starsKey), items => {
-        if (req !== filterReqSeq || !collectionScope()) return;
-        if (chrome.runtime && chrome.runtime.lastError) { restore(); return; } // show, don't blank
-        populate(items);
-      });
+      // v2.6.8 gap 1: the batch read is a direct chrome.* call; contain the
+      // sync call so a dead context does not throw out of the IIFE.
+      try {
+        chrome.storage.local.get(ids.map(starsKey), items => {
+          if (req !== filterReqSeq || !collectionScope()) return;
+          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { restore(); return; } // show, don't blank
+          populate(items);
+        });
+      } catch (_) { /* storage unavailable: no exact filter values this pass */ }
     }
     // v1.9.5: a column hidden earlier that morphed OUT of #user_games must not
     // stay hidden forever - restore anything hidden that is not in this grid.
@@ -3325,237 +3350,241 @@
     if (personalRatingsDone) return;
     if (!personalColumns().length) return;
     const epoch = interactionEpoch; // v1.8.1: a Turbo navigation invalidates this read
-    chrome.storage.local.get(null, items => {
-      if (epoch !== interactionEpoch) return; // navigated away
-      if (chrome.runtime && chrome.runtime.lastError) return; // retry later
-      personalRatingsDone = true;
-      const own = personalColumns(); // v1.7.6: fresh list, not the captured one
-      // v1.8.1: only THIS account's keys (v1.7.3 scoped them; reading every
-      // bgd_qs_stars_* key mixed other accounts' values into this histogram).
-      const scope = accountKey();
-      const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
-      const exact = Object.keys(items || {})
-        .filter(k => k.startsWith(prefix))
-        .filter(k => scope || /^bgd_qs_stars_\d+$/.test(k)) // harness: legacy numeric only
-        .map(k => validStoredStars(items[k]))
-        .filter(v => v != null);
-      // Quarter counts (index 1..20 = 0.25★..5★). Server counts are exact
-      // half-stars, i.e. even quarter positions; exact local values move one
-      // count to their nearest quarter.
-      const qc = new Array(21).fill(0);
-      let parsedCols = 0;
-      own.forEach(col => {
-        const a = col.querySelector('a[href]');
-        const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
-        const n = m ? parseInt(m[1], 10) : 0;
-        const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
-        const c = cm ? parseInt(cm[1], 10) : 0;
-        if (cm) parsedCols++;
-        if (n >= 1 && n <= 10) qc[2 * n] += c;
-      });
-      exact.forEach(v => {
-        const sq = 2 * Math.floor(v * 2); // where the server counted it
-        const tq = Math.round(v * 4); // nearest quarter
-        if (sq >= 1 && sq <= 20 && tq >= 1 && tq <= 20 && tq !== sq && qc[sq] > 0) {
-          qc[sq]--; qc[tq]++;
-        }
-      });
-      if (!parsedCols) {
-        // Tooltip format changed/unknown: every count is 0, max would become 1
-        // and every native bar would be flattened to 1%. Leave the site's own
-        // histogram untouched instead.
-        if (!personalRatingsWarned) {
-          personalRatingsWarned = true;
-          console.warn(LOG, 'personal ratings histogram: no parseable counts - leaving native bars untouched');
-        }
-        return;
-      }
-      // v1.13.37: scale by the largest DISPLAYED quarter count, i.e. after the
-      // moves above. The peak quarter bar then fills the widget exactly like
-      // the native single-bar histogram; scaling by the pre-split column max
-      // (v1.13.36 and earlier) left the split peak at a fraction of the height
-      // and a band of dead space above the bars. No bar can overflow: max is
-      // taken over the same qc the bars below read.
-      const max = Math.max(1, ...qc.slice(1));
-      own.forEach(col => {
-        const a = col.querySelector('a[href]');
-        const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
-        const n = m ? parseInt(m[1], 10) : 0;
-        if (n < 1 || n > 10) return;
-        a.__qsQc = qc; // v1.8.2: current snapshot for the hover handler
-        a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
-        let bars = [...a.querySelectorAll('.bar-h')];
-        // An anchor with ZERO native bars used to end up with exactly one after
-        // this block, and the geometry writes below then threw on bars[1].
-        while (bars.length < 2) {
-          const b2 = document.createElement('div');
-          b2.className = 'bar-h empty';
-          a.appendChild(b2);
-          bars = [...a.querySelectorAll('.bar-h')];
-        }
-        // The lowest column holds only ONE real quarter (0.5): its lower slot
-        // (0.25) is never a rating. Put the 0.5 bar on the LEFT half so it sits
-        // flush at the column's left edge like stock's first bar, and leave the
-        // dead 0.25 slot on the right - the user caught the empty space to the
-        // LEFT of the 0.5 bar while it sat on the right half.
-        const qis = n === 1 ? [2, 1] : [2 * n - 1, 2 * n];
-        qis.forEach((qi, idx) => {
-          const bar = bars[idx];
-          if (!bar) return;
-          const c = qc[qi] || 0;
-          bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
-          bar.classList.toggle('empty', c === 0);
+    // v2.6.8 gap 1: the batch read is a direct chrome.* call; contain the
+    // sync call so a dead context does not throw out of the IIFE.
+    try {
+      chrome.storage.local.get(null, items => {
+        if (epoch !== interactionEpoch) return; // navigated away
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return; // retry later
+        personalRatingsDone = true;
+        const own = personalColumns(); // v1.7.6: fresh list, not the captured one
+        // v1.8.1: only THIS account's keys (v1.7.3 scoped them; reading every
+        // bgd_qs_stars_* key mixed other accounts' values into this histogram).
+        const scope = accountKey();
+        const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
+        const exact = Object.keys(items || {})
+          .filter(k => k.startsWith(prefix))
+          .filter(k => scope || /^bgd_qs_stars_\d+$/.test(k)) // harness: legacy numeric only
+          .map(k => validStoredStars(items[k]))
+          .filter(v => v != null);
+        // Quarter counts (index 1..20 = 0.25★..5★). Server counts are exact
+        // half-stars, i.e. even quarter positions; exact local values move one
+        // count to their nearest quarter.
+        const qc = new Array(21).fill(0);
+        let parsedCols = 0;
+        own.forEach(col => {
+          const a = col.querySelector('a[href]');
+          const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+          const n = m ? parseInt(m[1], 10) : 0;
+          const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
+          const c = cm ? parseInt(cm[1], 10) : 0;
+          if (cm) parsedCols++;
+          if (n >= 1 && n <= 10) qc[2 * n] += c;
         });
-        // Side-by-side geometry (same rule as the V2 client's graph pass): the
-        // site's .bar-h is absolutely positioned at the full column width, so
-        // two bars left at the native shape stack and the column reads as one
-        // bar. Split the column in half. Every column - the lowest included -
-        // uses this same geometry so all bars are the same width.
-        if (!bars[1]) return; // defensive: the creation above guarantees two
-        bars[0].style.display = '';
-        // Seam pacing (restored): each quarter bar keeps 70% of its half-slot,
-        // centered (35% wide, 7.5% inset), so adjacent quarters and columns
-        // keep an even gap instead of butt-joining into one block.
-        bars[0].style.width = '35%';
-        bars[0].style.left = '7.5%';
-        bars[1].style.width = '35%';
-        bars[1].style.left = '57.5%';
-        // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
-        // slot is never a rating). Its dead half used to reserve a whole
-        // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
-        // showed three bars with a hole between them (the user caught the open
-        // space on the axis for no reason). The lowest column now shrinks to
-        // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar fills
-        // the whole half-slot at exactly the same pixel width as every other
-        // quarter bar, flush at the chart's left edge, and the dead slot stops
-        // reserving space - 0.5, 0.75 and 1.0 read as three contiguous bars
-        // with the normal seams between them.
-        if (n === 1) {
-          col.classList.add('qs-half-col');
-          bars[0].style.width = '70%';
-          bars[0].style.left = '15%';
-          bars[1].style.width = '0';
-        } else {
-          col.classList.remove('qs-half-col');
+        exact.forEach(v => {
+          const sq = 2 * Math.floor(v * 2); // where the server counted it
+          const tq = Math.round(v * 4); // nearest quarter
+          if (sq >= 1 && sq <= 20 && tq >= 1 && tq <= 20 && tq !== sq && qc[sq] > 0) {
+            qc[sq]--; qc[tq]++;
+          }
+        });
+        if (!parsedCols) {
+          // Tooltip format changed/unknown: every count is 0, max would become 1
+          // and every native bar would be flattened to 1%. Leave the site's own
+          // histogram untouched instead.
+          if (!personalRatingsWarned) {
+            personalRatingsWarned = true;
+            console.warn(LOG, 'personal ratings histogram: no parseable counts - leaving native bars untouched');
+          }
+          return;
         }
-        // v1.7.5 (user diagnosis): the hitbox is the FULL-HEIGHT anchor, like
-        // the native bars, not the painted bar height. The pointer's x position
-        // picks the quarter (left half = lower, right half = upper), so hovering
-        // anywhere in the column always matches a bar and stale text cannot stick.
-        if (!a.__qsTipWired) {
-          // v1.9.3: a node PROPERTY, not a data attribute: Turbo's page cache
-          // restores attributes but not listeners, so an attribute guard would
-          // leave restored anchors permanently unwired.
-          a.__qsTipWired = true;
-          a.addEventListener('mousemove', ev => {
-            const rect = a.getBoundingClientRect();
-            if (rect.width <= 0) return;
-            // The site can re-render the anchor's bars/href after this wiring ran:
-            // always read the CURRENT column bin and bar nodes, never the closure's.
-            const mNow = /rating:(\d+)/.exec(a.getAttribute('href') || '');
-            const nNow = mNow ? parseInt(mNow[1], 10) : 0;
-            const barsNow = [...a.querySelectorAll('.bar-h')];
-            if (!nNow || !barsNow[0] || !barsNow[1]) return;
-            const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * nNow : 2 * nNow - 1;
-            // v1.8.1: 0.25 is no longer a rating - the lowest slot reads 0.5.
-            const qi = Math.max(2, qiRaw);
-            // v2.5.10: the hover colour follows the pointer's x (which half of the
-            // column) at ANY y - stock lights the bar from the column hover, not
-            // just over the painted rectangle. This full-height mousemove already
-            // picks the quarter from x; drive the colour from the same spot so a
-            // short bar lights up anywhere in its half-column.
-            // The lowest column's single 0.5 bar lives on the LEFT half, so any
-            // pointer x in that column lights bars[0].
-            const hoverIdx = nNow === 1 ? 0 : Math.min(1, Math.max(0, qi - (2 * nNow - 1)));
-            barsNow[0].classList.toggle('qs-hover', hoverIdx === 0);
-            barsNow[1].classList.toggle('qs-hover', hoverIdx === 1);
-            // v1.8.2: read the CURRENT snapshot from the anchor - the closure's qc
-            // is stale after an in-page re-rating (storage change re-runs the pass).
-            const qcNow = a.__qsQc || qc;
-            // v1.7.6: resolve the popper robustly: the reference's own
-            // aria-describedby link first (per tippy's wiring), then any
-            // actually-visible tippy box (computed style, not an inline regex).
-            const findContent = () => {
-              for (const ref of [a, col]) {
-                const pid = ref.getAttribute('aria-describedby');
-                const popper = pid && document.getElementById(pid);
-                const c = popper && popper.querySelector('.tippy-content');
-                if (c) return c;
+        // v1.13.37: scale by the largest DISPLAYED quarter count, i.e. after the
+        // moves above. The peak quarter bar then fills the widget exactly like
+        // the native single-bar histogram; scaling by the pre-split column max
+        // (v1.13.36 and earlier) left the split peak at a fraction of the height
+        // and a band of dead space above the bars. No bar can overflow: max is
+        // taken over the same qc the bars below read.
+        const max = Math.max(1, ...qc.slice(1));
+        own.forEach(col => {
+          const a = col.querySelector('a[href]');
+          const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+          const n = m ? parseInt(m[1], 10) : 0;
+          if (n < 1 || n > 10) return;
+          a.__qsQc = qc; // v1.8.2: current snapshot for the hover handler
+          a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
+          let bars = [...a.querySelectorAll('.bar-h')];
+          // An anchor with ZERO native bars used to end up with exactly one after
+          // this block, and the geometry writes below then threw on bars[1].
+          while (bars.length < 2) {
+            const b2 = document.createElement('div');
+            b2.className = 'bar-h empty';
+            a.appendChild(b2);
+            bars = [...a.querySelectorAll('.bar-h')];
+          }
+          // The lowest column holds only ONE real quarter (0.5): its lower slot
+          // (0.25) is never a rating. Put the 0.5 bar on the LEFT half so it sits
+          // flush at the column's left edge like stock's first bar, and leave the
+          // dead 0.25 slot on the right - the user caught the empty space to the
+          // LEFT of the 0.5 bar while it sat on the right half.
+          const qis = n === 1 ? [2, 1] : [2 * n - 1, 2 * n];
+          qis.forEach((qi, idx) => {
+            const bar = bars[idx];
+            if (!bar) return;
+            const c = qc[qi] || 0;
+            bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
+            bar.classList.toggle('empty', c === 0);
+          });
+          // Side-by-side geometry (same rule as the V2 client's graph pass): the
+          // site's .bar-h is absolutely positioned at the full column width, so
+          // two bars left at the native shape stack and the column reads as one
+          // bar. Split the column in half. Every column - the lowest included -
+          // uses this same geometry so all bars are the same width.
+          if (!bars[1]) return; // defensive: the creation above guarantees two
+          bars[0].style.display = '';
+          // Seam pacing (restored): each quarter bar keeps 70% of its half-slot,
+          // centered (35% wide, 7.5% inset), so adjacent quarters and columns
+          // keep an even gap instead of butt-joining into one block.
+          bars[0].style.width = '35%';
+          bars[0].style.left = '7.5%';
+          bars[1].style.width = '35%';
+          bars[1].style.left = '57.5%';
+          // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
+          // slot is never a rating). Its dead half used to reserve a whole
+          // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
+          // showed three bars with a hole between them (the user caught the open
+          // space on the axis for no reason). The lowest column now shrinks to
+          // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar fills
+          // the whole half-slot at exactly the same pixel width as every other
+          // quarter bar, flush at the chart's left edge, and the dead slot stops
+          // reserving space - 0.5, 0.75 and 1.0 read as three contiguous bars
+          // with the normal seams between them.
+          if (n === 1) {
+            col.classList.add('qs-half-col');
+            bars[0].style.width = '70%';
+            bars[0].style.left = '15%';
+            bars[1].style.width = '0';
+          } else {
+            col.classList.remove('qs-half-col');
+          }
+          // v1.7.5 (user diagnosis): the hitbox is the FULL-HEIGHT anchor, like
+          // the native bars, not the painted bar height. The pointer's x position
+          // picks the quarter (left half = lower, right half = upper), so hovering
+          // anywhere in the column always matches a bar and stale text cannot stick.
+          if (!a.__qsTipWired) {
+            // v1.9.3: a node PROPERTY, not a data attribute: Turbo's page cache
+            // restores attributes but not listeners, so an attribute guard would
+            // leave restored anchors permanently unwired.
+            a.__qsTipWired = true;
+            a.addEventListener('mousemove', ev => {
+              const rect = a.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              // The site can re-render the anchor's bars/href after this wiring ran:
+              // always read the CURRENT column bin and bar nodes, never the closure's.
+              const mNow = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+              const nNow = mNow ? parseInt(mNow[1], 10) : 0;
+              const barsNow = [...a.querySelectorAll('.bar-h')];
+              if (!nNow || !barsNow[0] || !barsNow[1]) return;
+              const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * nNow : 2 * nNow - 1;
+              // v1.8.1: 0.25 is no longer a rating - the lowest slot reads 0.5.
+              const qi = Math.max(2, qiRaw);
+              // v2.5.10: the hover colour follows the pointer's x (which half of the
+              // column) at ANY y - stock lights the bar from the column hover, not
+              // just over the painted rectangle. This full-height mousemove already
+              // picks the quarter from x; drive the colour from the same spot so a
+              // short bar lights up anywhere in its half-column.
+              // The lowest column's single 0.5 bar lives on the LEFT half, so any
+              // pointer x in that column lights bars[0].
+              const hoverIdx = nNow === 1 ? 0 : Math.min(1, Math.max(0, qi - (2 * nNow - 1)));
+              barsNow[0].classList.toggle('qs-hover', hoverIdx === 0);
+              barsNow[1].classList.toggle('qs-hover', hoverIdx === 1);
+              // v1.8.2: read the CURRENT snapshot from the anchor - the closure's qc
+              // is stale after an in-page re-rating (storage change re-runs the pass).
+              const qcNow = a.__qsQc || qc;
+              // v1.7.6: resolve the popper robustly: the reference's own
+              // aria-describedby link first (per tippy's wiring), then any
+              // actually-visible tippy box (computed style, not an inline regex).
+              const findContent = () => {
+                for (const ref of [a, col]) {
+                  const pid = ref.getAttribute('aria-describedby');
+                  const popper = pid && document.getElementById(pid);
+                  const c = popper && popper.querySelector('.tippy-content');
+                  if (c) return c;
+                }
+                const box = [...document.querySelectorAll('.tippy-box')].find(b => {
+                  const cs = getComputedStyle(b);
+                  const root = b.parentElement;
+                  const rcs = root ? getComputedStyle(root) : null;
+                  return cs.visibility !== 'hidden' && cs.display !== 'none' &&
+                    (!rcs || (rcs.visibility !== 'hidden' && rcs.display !== 'none'));
+                });
+                return box ? box.querySelector('.tippy-content') : null;
+              };
+              const content = findContent();
+              if (!content) return;
+              const cnt = qcNow[qi] || 0;
+              const total = qcNow.reduce((x, y) => x + y, 0) || 1;
+              const stars = qi / 4;
+              const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
+              content.textContent = cnt + ' | ' + shown + ' \u2605 Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
+            });
+            // v1.9.0: a click on a quarter bar is the quarter-capable filter request.
+            // The anchor still navigates to the native /rating:N/ page; we record the
+            // intended exact value (synchronously) so that page can refine by it.
+            a.addEventListener('click', ev => {
+              // v1.13.4: keyboard activation (detail 0, clientX 0) has no pointer
+              // position - never guess a quarter from it.
+              if (ev.detail === 0) return;
+              // v1.9.2: only a plain primary click navigates this tab; modified
+              // clicks open elsewhere and must not poison this tab's intent.
+              if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+              const rect = a.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              const mNow = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+              const nNow = mNow ? parseInt(mNow[1], 10) : 0;
+              if (!nNow) return;
+              const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * nNow : 2 * nNow - 1;
+              const v = Math.max(2, qiClick) / 4;
+              // The left quarter of column n has bin n-1, but the anchor targets
+              // rating:n. Point the (existing) link at the clicked quarter's own
+              // server bin so the intent can actually match on arrival.
+              const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
+              const href = a.getAttribute('href') || '';
+              if (/rating:\d+/.test(href)) {
+                // v1.13.0: point at the clicked quarter's bin AND carry the exact
+                // quarter in the URL (?qs=), so the view survives reload/share.
+                const u = new URL(href.replace(/rating:\d+/, 'rating:' + bin), location.origin);
+                u.searchParams.set('qs', String(v));
+                const rewritten = u.pathname + u.search + u.hash; // v1.13.4: keep the fragment
+                a.setAttribute('href', rewritten);
+                setTimeout(() => {
+                  if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
+                }, 0);
               }
-              const box = [...document.querySelectorAll('.tippy-box')].find(b => {
-                const cs = getComputedStyle(b);
-                const root = b.parentElement;
-                const rcs = root ? getComputedStyle(root) : null;
-                return cs.visibility !== 'hidden' && cs.display !== 'none' &&
-                  (!rcs || (rcs.visibility !== 'hidden' && rcs.display !== 'none'));
-              });
-              return box ? box.querySelector('.tippy-content') : null;
-            };
-            const content = findContent();
-            if (!content) return;
-            const cnt = qcNow[qi] || 0;
-            const total = qcNow.reduce((x, y) => x + y, 0) || 1;
-            const stars = qi / 4;
-            const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
-            content.textContent = cnt + ' | ' + shown + ' \u2605 Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
-          });
-          // v1.9.0: a click on a quarter bar is the quarter-capable filter request.
-          // The anchor still navigates to the native /rating:N/ page; we record the
-          // intended exact value (synchronously) so that page can refine by it.
-          a.addEventListener('click', ev => {
-            // v1.13.4: keyboard activation (detail 0, clientX 0) has no pointer
-            // position - never guess a quarter from it.
-            if (ev.detail === 0) return;
-            // v1.9.2: only a plain primary click navigates this tab; modified
-            // clicks open elsewhere and must not poison this tab's intent.
-            if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-            const rect = a.getBoundingClientRect();
-            if (rect.width <= 0) return;
-            const mNow = /rating:(\d+)/.exec(a.getAttribute('href') || '');
-            const nNow = mNow ? parseInt(mNow[1], 10) : 0;
-            if (!nNow) return;
-            const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * nNow : 2 * nNow - 1;
-            const v = Math.max(2, qiClick) / 4;
-            // The left quarter of column n has bin n-1, but the anchor targets
-            // rating:n. Point the (existing) link at the clicked quarter's own
-            // server bin so the intent can actually match on arrival.
-            const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
-            const href = a.getAttribute('href') || '';
-            if (/rating:\d+/.test(href)) {
-              // v1.13.0: point at the clicked quarter's bin AND carry the exact
-              // quarter in the URL (?qs=), so the view survives reload/share.
-              const u = new URL(href.replace(/rating:\d+/, 'rating:' + bin), location.origin);
-              u.searchParams.set('qs', String(v));
-              const rewritten = u.pathname + u.search + u.hash; // v1.13.4: keep the fragment
-              a.setAttribute('href', rewritten);
-              setTimeout(() => {
-                if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
-              }, 0);
-            }
-            setFilterIntent(v); // fallback for the picker path (site builds the URL from the form)
-          });
-          // v2.5.10: clear the hover colour when the pointer leaves the column so
-          // a bar never stays lit after the mouse moves off it.
-          a.addEventListener('mouseleave', () => {
-            a.querySelectorAll('.bar-h').forEach(b => b.classList.remove('qs-hover'));
+              setFilterIntent(v); // fallback for the picker path (site builds the URL from the form)
+            });
+            // v2.5.10: clear the hover colour when the pointer leaves the column so
+            // a bar never stays lit after the mouse moves off it.
+            a.addEventListener('mouseleave', () => {
+              a.querySelectorAll('.bar-h').forEach(b => b.classList.remove('qs-hover'));
+            });
+          }
+        });
+        // v1.11.9: the axis legend must start at the real minimum (0.5★), not 1★.
+        const host = own[0] && (own[0].closest('#ratings-bars-height') || own[0].parentElement);
+        const axisRow = (() => {
+          if (!host) return null;
+          for (const sib of [host.nextElementSibling, host.previousElementSibling]) {
+            if (sib && sib.querySelector && sib.querySelector('.subtitle-text')) return sib;
+          }
+          return null;
+        })();
+        if (axisRow) {
+          [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
+            if (/^\s*1\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '0.5\u2605';
           });
         }
       });
-      // v1.11.9: the axis legend must start at the real minimum (0.5★), not 1★.
-      const host = own[0] && (own[0].closest('#ratings-bars-height') || own[0].parentElement);
-      const axisRow = (() => {
-        if (!host) return null;
-        for (const sib of [host.nextElementSibling, host.previousElementSibling]) {
-          if (sib && sib.querySelector && sib.querySelector('.subtitle-text')) return sib;
-        }
-        return null;
-      })();
-      if (axisRow) {
-        [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
-          if (/^\s*1\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '0.5\u2605';
-        });
-      }
-    });
+    } catch (_) { /* storage unavailable: leave the native histogram standing */ }
   }
 
   // v1.10.6: the active-filter chip ("Rating: 3.5 x") is the site's own element.

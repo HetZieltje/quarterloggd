@@ -2,6 +2,23 @@
 
 ### Fixed
 
+- (2.6.8) Two fixes. First, a dead extension context no longer kills the
+  content scripts: when the extension reloads or the page outlives it, the
+  direct chrome.* calls used to throw synchronously ("Extension context
+  invalidated") and take the whole script down uncaught. Every direct
+  chrome.* access now degrades gracefully in that state - storage reads
+  resolve empty, listener registration skips, the boot path no-ops - while
+  behaviour with a live context is unchanged. The log-modal batch read's
+  catch, which had been sitting at the end of the file wrapping every
+  function after it, now sits where the read is. Five new unit tests boot the
+  real scripts in a sandbox with chrome undefined and with every chrome.*
+  throwing, and assert the debug hooks still install. Second, the star rows
+  no longer sit about 1/64px off: the pinned width was rounded to two decimals
+  while the inset was derived from the unrounded width, and the layout snaps
+  to a 1/64px grid, so the two disagreed by a fraction of a column. The
+  pinned width now snaps up to the grid and the inset derives from it; the
+  pixel checks tightened from 1.5px to 0.1px to hold it.
+
 - (2.6.7) The extensions page no longer shows a manifest warning. A note
   explaining the sync-server and site origins had been written as a manifest
   key, which Chrome flagged as unrecognized on every load; the note now lives

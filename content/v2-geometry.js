@@ -286,8 +286,15 @@
       if (curve) {
         const edge = pageEdgeForFrac(curve, frac, rects[k].left, rects[k].width, size);
         const fullW = rects[rects.length - 1].right - tr.left + borderR;
-        widthPx = Math.max(0, fullW).toFixed(2) + 'px';
-        clipPx = 'inset(0px ' + Math.max(0, tr.left + fullW - edge).toFixed(4) + 'px 0px 0px)';
+        // Layout snaps widths to the 1/64px grid: a width rounded to 2dp here
+        // can render up to ~1/64px under fullW, and the inset below is measured
+        // from the box's right edge, so the painted clip edge would shift left
+        // by the shortfall. Snap the pinned width UP to the layout grid (never
+        // under the full glyph extent) and derive the inset from that snapped
+        // width, so the rendered right edge and the inset agree exactly.
+        const pinnedW = Math.max(0, Math.ceil(fullW * 64) / 64);
+        widthPx = pinnedW + 'px';
+        clipPx = 'inset(0px ' + Math.max(0, tr.left + pinnedW - edge).toFixed(4) + 'px 0px 0px)';
       } else {
         widthPx = Math.max(0, rects[k].left + frac * rects[k].width - tr.left + borderR).toFixed(2) + 'px';
         clipPx = '';
