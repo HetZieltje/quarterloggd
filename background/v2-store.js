@@ -40,6 +40,7 @@
     storageMode: 'local', // 'local' | 'sync'
     showOthers: true,
     shareEnabled: true,
+    verboseDebug: false,
     lastPullAt: 0,
     lastError: null,
     // The API origin is deploy-time configuration; localhost is the dev default
@@ -71,6 +72,7 @@
     if (raw.storageMode === 'sync' || raw.storageMode === 'local') s.storageMode = raw.storageMode;
     if (typeof raw.showOthers === 'boolean') s.showOthers = raw.showOthers;
     if (typeof raw.shareEnabled === 'boolean') s.shareEnabled = raw.shareEnabled;
+    if (typeof raw.verboseDebug === 'boolean') s.verboseDebug = raw.verboseDebug;
     if (Number.isFinite(raw.lastPullAt) && raw.lastPullAt > 0) s.lastPullAt = raw.lastPullAt;
     if (raw.lastError === null || typeof raw.lastError === 'string') s.lastError = raw.lastError;
     if (isAllowedServerUrl(raw.serverUrl)) {

@@ -54,6 +54,12 @@
     shareRatings: $('share-ratings'),
     shareRow: $('share-row'),
     settingsResult: $('settings-result'),
+    verboseDebug: $('verbose-debug'),
+    statusConnected: $('status-connected'),
+    statusSynced: $('status-synced'),
+    statusAttention: $('status-attention'),
+    copyDebug: $('copy-debug'),
+    copyDebugResult: $('copy-debug-result'),
     statusUser: $('status-user'),
     statusPull: $('status-pull'),
     statusError: $('status-error'),
@@ -103,7 +109,7 @@
   };
 
   var state = {
-    settings: { storageMode: 'local', showOthers: true, shareEnabled: true },
+    settings: { storageMode: 'local', showOthers: true, shareEnabled: true, verboseDebug: false },
     status: null
   };
 
@@ -227,11 +233,13 @@
     state.settings = {
       storageMode: settings.storageMode === 'sync' ? 'sync' : 'local',
       showOthers: settings.showOthers !== false,
-      shareEnabled: shareEnabled
+      shareEnabled: shareEnabled,
+      verboseDebug: settings.verboseDebug === true
     };
     els.storageMode.value = state.settings.storageMode;
     els.showOthers.checked = state.settings.showOthers;
     els.shareRatings.checked = state.settings.shareEnabled;
+    if (els.verboseDebug) els.verboseDebug.checked = state.settings.verboseDebug;
     syncControls();
   }
 
@@ -297,6 +305,78 @@
     }
   }
 
+
+  function timeAgo(ts) {
+    if (typeof ts !== 'number' || !ts) return 'never';
+    var secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (secs < 60) return 'just now';
+    var mins = Math.floor(secs / 60);
+    if (mins < 60) return mins + (mins === 1 ? ' minute ago' : ' minutes ago');
+    var hrs = Math.floor(mins / 60);
+    if (hrs < 24) return hrs + (hrs === 1 ? ' hour ago' : ' hours ago');
+    var days = Math.floor(hrs / 24);
+    return days + (days === 1 ? ' day ago' : ' days ago');
+  }
+
+  function renderHumanStatus(status, user, identity) {
+    if (!els.statusConnected) return;
+    var who = user || (identity && identity !== 'Signed out (sync paused)' ? identity : null);
+    els.statusConnected.textContent = who ? ('Connected as ' + who) : 'Not connected';
+    els.statusSynced.textContent = status.lastPullAt
+      ? ('Last synced: ' + timeAgo(status.lastPullAt))
+      : (who ? 'Not synced yet' : '');
+    if (status.lastError) {
+      els.statusAttention.textContent = 'Needs attention: ' + (friendly(status.lastError) || String(status.lastError));
+      els.statusAttention.classList.remove('hidden');
+    } else {
+      els.statusAttention.textContent = '';
+      els.statusAttention.classList.add('hidden');
+    }
+  }
+
+  // Copy-debug choice: ask the service worker (qs2_getDebugLog) so the text
+  // includes current state; fall back to the stored ring buffer when the
+  // worker does not answer. The stored array is whichever context (page or
+  // worker) persisted last, so the worker path is preferred.
+  function copyText(text, done) {
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', '');
+      ta.style.position = 'absolute'; ta.style.left = '-9999px';
+      document.body.appendChild(ta); ta.select();
+      var okCopy = false;
+      try { okCopy = document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta); done(okCopy);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, fallback);
+    } else fallback();
+  }
+
+  function copyDebugLog() {
+    function fromStored() {
+      return new Promise(function (resolve) {
+        try {
+          chrome.storage.local.get(['bgd_qs2_debuglog'], function (items) {
+            var ev = (items && items.bgd_qs2_debuglog) || [];
+            var lines = ['Quarterloggd debug log', 'Copied from options page', 'Events: ' + ev.length, '---'];
+            ev.forEach(function (e) { lines.push((e.t || '') + ' [' + (e.ev || 'event') + '] ' + (e.data ? JSON.stringify(e.data) : '')); });
+            resolve(lines.join('\n'));
+          });
+        } catch (e) { resolve('Quarterloggd debug log (unavailable)'); }
+      });
+    }
+    send({ type: 'qs2_getDebugLog' }).then(function (res) {
+      if (res && res.ok && typeof res.text === 'string' && res.text) return res.text;
+      return fromStored();
+    }).then(function (text) {
+      copyText(text, function (okCopy) {
+        if (okCopy) showResult(els.copyDebugResult, true, 'Debug log copied. Paste it to whoever is helping you.');
+        else showResult(els.copyDebugResult, false, 'Could not copy automatically. Turn on Verbose debugging and try again.');
+      });
+    });
+  }
+
   function renderStatus(status) {
     status = status || {};
     setKeyStorageWarning(status.keyStorage || (status.keyStorageFallback ? 'storage-fallback' : null));
@@ -341,6 +421,7 @@
     }
     if (depth === undefined && typeof status.pending === 'number') depth = status.pending;
     els.statusQueue.textContent = typeof depth === 'number' ? String(depth) : '0';
+    renderHumanStatus(status, user, identity);
     // Disconnect removes the binding that drives sync for the current
     // session, so it only applies while one is active (activeAccount set);
     // signed out, the remembered bindings stay listed and Revoke in the
@@ -1197,6 +1278,10 @@
     els.showOthers.addEventListener('change', function () {
       saveSettings({ showOthers: els.showOthers.checked });
     });
+    if (els.verboseDebug) els.verboseDebug.addEventListener('change', function () {
+      saveSettings({ verboseDebug: els.verboseDebug.checked });
+    });
+    if (els.copyDebug) els.copyDebug.addEventListener('click', copyDebugLog);
     els.shareRatings.addEventListener('change', function () {
       saveSettings({ shareEnabled: els.shareRatings.checked });
     });

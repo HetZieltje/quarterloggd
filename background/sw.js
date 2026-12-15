@@ -120,6 +120,9 @@
     if (patch.shareEnabled !== undefined && typeof patch.shareEnabled !== 'boolean') {
       return { ok: false, error: 'invalid_share_enabled' };
     }
+    if (patch.verboseDebug !== undefined && typeof patch.verboseDebug !== 'boolean') {
+      return { ok: false, error: 'invalid_verbose_debug' };
+    }
     const before = await store.getSettings();
     const settings = await store.updateSettings(patch);
     if (before.storageMode !== settings.storageMode) {
@@ -162,7 +165,7 @@
     return { ok: true, status: status };
   }
 
-  async function startChallenge(msg) {
+  async function startChallenge(msg) { dbg('connect.start', { username: msg && msg.username });
     const username = msg && msg.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_username' };
     const settings = await store.getSettings();
@@ -340,7 +343,7 @@
     return { ok: true, username: username, userId: userId, account: account };
   }
 
-  async function verify(msg) {
+  async function verify(msg) { dbg('connect.verify', {});
     const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
     const gated = await loadPendingForVerify(token);
     if (gated.error) return { ok: false, error: gated.error };
@@ -766,6 +769,7 @@
       extensionVersion: extensionVersion, accounts: groups,
     };
     const json = JSON.stringify(data, null, 2);
+    dbg('export.done', { ratings: flat ? flat.length : 0 });
     return { ok: true, data: data, json: json, text: json, ratings: flat, accounts: groups, skippedNoTimestamp: skippedNoTimestamp };
   }
 
@@ -1214,6 +1218,41 @@
     return { ok: true };
   }
 
+  function dbg(event, data) {
+    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log(event, data); } catch (_) {}
+  }
+  async function getDebugLog() {
+    const settings = await store.getSettings().catch(function () { return {}; });
+    const status = await engine.status().catch(function () { return {}; });
+    let events = [];
+    try {
+      const dbgApi = globalThis.QS2Debug;
+      if (dbgApi && dbgApi.events) events = dbgApi.events();
+      if (!events.length && chromeApi && chromeApi.storage && chromeApi.storage.local) {
+        const items = await new Promise(function (res) {
+          chromeApi.storage.local.get(['bgd_qs2_debuglog'], function (it) { res(it || {}); });
+        });
+        if (Array.isArray(items.bgd_qs2_debuglog)) events = items.bgd_qs2_debuglog;
+      }
+    } catch (_) {}
+    const lines = [
+      'Quarterloggd debug log',
+      'Version: ' + ((chromeApi && chromeApi.runtime && chromeApi.runtime.getManifest) ? (function(){try{return chromeApi.runtime.getManifest().version;}catch(_){return '?';}})() : '?'),
+      'Storage mode: ' + (settings.storageMode || '?'),
+      'Verbose debugging: ' + (settings.verboseDebug ? 'on' : 'off'),
+      'Account: ' + (status.boundUser || status.activeAccount || 'not connected'),
+      'Last synced: ' + (status.lastPullAt ? new Date(status.lastPullAt).toISOString() : 'never'),
+      'Last error: ' + (status.lastError || 'none'),
+      'Queue depth: ' + (typeof status.queueDepth === 'number' ? status.queueDepth : '?'),
+      '--- Events (last ' + events.length + ') ---'
+    ];
+    events.forEach(function (e) {
+      lines.push((e.t || '') + ' [' + (e.ev || 'event') + '] ' + (e.data ? JSON.stringify(e.data) : ''));
+    });
+    dbg('debug.copy', { events: events.length });
+    return { ok: true, text: lines.join('\n') };
+  }
+
   async function handle(msg, sender) {
     const type = msg && msg.type;
     if (!isExtensionSender(sender) && !CONTENT_SCRIPT_TYPES[type]) {
@@ -1222,6 +1261,7 @@
     // Never dispatch against a half-built registry: adoption/repair settles
     // first (fail-open - a failed repair still dispatches on legacy keys).
     await whenRegistryReady();
+    dbg('sw.message', { type: type });
     try {
       switch (type) {
         case 'qs2_getSettings': return await getSettings();
@@ -1246,6 +1286,7 @@
         case 'qs2_combineScopes': return await combineScopes(msg);
         case 'qs2_retryParkedRevoke': return await retryParkedRevoke(msg);
         case 'qs2_forgetParked': return await forgetParked(msg);
+        case 'qs2_getDebugLog': return await getDebugLog();
         default: return { ok: false, error: 'unknown_type' };
       }
     } catch (err) {
@@ -1268,7 +1309,7 @@
 // factory above instead).
 if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     chrome.runtime && chrome.runtime.onMessage) {
-  importScripts('v2-store.js', 'v2-identity.js', 'v2-sync.js',
+  importScripts('v2-debug.js', 'v2-store.js', 'v2-identity.js', 'v2-sync.js',
     'v2-pow.js', 'v2-connect.js');
   const store = QS2Store.createStore({ chrome: chrome });
   const identity = QS2Identity.createIdentity({ chrome: chrome });

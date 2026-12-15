@@ -265,3 +265,4 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .pp-note { font-size: 11px; color: var(--pp-muted); }
 
 .hidden { display: none !important; }
+#pp-copy-debug { margin: 2px 0 4px; }

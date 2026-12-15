@@ -59,6 +59,8 @@
     shareRow: $('pp-share-row'),
     share: $('pp-share'),
     showOthers: $('pp-show-others'),
+    verbose: $('pp-verbose'),
+    copyDebug: $('pp-copy-debug'),
     disconnect: $('pp-disconnect'),
     wizard: $('pp-wizard'),
     stepUser: $('pp-step-user'),
@@ -627,6 +629,8 @@
 
     els.share.checked = state.settings.shareEnabled !== false;
     els.showOthers.checked = state.settings.showOthers !== false;
+    if (els.verbose) els.verbose.checked = state.settings.verboseDebug === true;
+    if (els.copyDebug) els.copyDebug.classList.toggle('hidden', !(state.settings && state.settings.verboseDebug === true));
     // Sharing writes to the server, so it only exists in Cloud mode; the row
     // is hidden rather than greyed to keep Local uncluttered. "Show others"
     // stays visible: even a Local-only install reads other users' shared
@@ -1014,6 +1018,21 @@
       saveSetting({ shareEnabled: els.share.checked },
         els.share.checked ? 'Sharing on: others can see your ratings.' : 'Sharing off.',
         { keptLocally: true });
+    });
+    if (els.verbose) els.verbose.addEventListener('change', function () {
+      saveSetting({ verboseDebug: els.verbose.checked },
+        els.verbose.checked ? 'Verbose debugging on. Extra detail is being recorded in this browser.' : 'Verbose debugging off.');
+      if (els.copyDebug) els.copyDebug.classList.toggle('hidden', !els.verbose.checked);
+    });
+    if (els.copyDebug) els.copyDebug.addEventListener('click', function () {
+      send({ type: 'qs2_getDebugLog' }).then(function (res) {
+        var text = res && res.ok && typeof res.text === 'string' ? res.text : '';
+        function done(okCopy) { showMsg(okCopy, okCopy ? 'Debug log copied.' : 'Could not copy the debug log.'); }
+        if (!text) { done(false); return; }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+        } else done(false);
+      });
     });
     els.showOthers.addEventListener('change', function () {
       saveSetting({ showOthers: els.showOthers.checked },

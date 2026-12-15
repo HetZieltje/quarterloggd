@@ -1,5 +1,23 @@
 ## v2 - unreleased
 
+### Changed
+
+- (2.7.0) The settings page is now written for people, not developers. The
+  main view holds only what you would actually use: whether ratings stay on
+  this device or sync to the server, whether to show other people's ratings,
+  whether to share your own, a plain-language sync status ("Connected as
+  <you>", "Last synced: 2 hours ago", and a "Needs attention" line when
+  something is wrong), connecting this browser, exporting/importing a backup
+  file, and deleting local data. Everything technical — authorized devices,
+  local account records and combining them, parked devices, unfinished
+  combines, claiming a new account, the raw sync numbers, and the key-storage
+  warning — still works exactly as before but now lives under a collapsed
+  "Advanced" section at the bottom. New: "Verbose debugging" (off by
+  default, also in the popup) records extra diagnostic detail in this browser
+  only — page, rating changes, sync runs and network outcomes, never
+  passwords, cookies or your sync key — and a "Copy debug log" button under
+  Advanced copies it as plain text to send to whoever is helping you.
+
 ### Fixed
 
 - (2.6.8) Two fixes. First, a dead extension context no longer kills the

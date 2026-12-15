@@ -413,3 +413,15 @@ code {
 .page-footer p {
   margin: 0;
 }
+
+.status-line { margin: 0 0 8px; font-size: 15px; }
+.muted-line { color: var(--muted); font-size: 13px; }
+.attention {
+  padding: 9px 12px; color: var(--error); font-size: 13px;
+  background: rgba(255,138,128,0.08); border-left: 3px solid var(--error);
+  border-radius: 0 8px 8px 0;
+}
+.advanced { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--card-border); }
+.advanced > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+.advanced > summary:hover { color: var(--accent-bright); }
+.advanced-note { margin-top: 10px; }

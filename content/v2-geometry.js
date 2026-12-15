@@ -22,6 +22,7 @@
   'use strict';
   if (window.__bgdQSGeometryLoaded) return;
   window.__bgdQSGeometryLoaded = true;
+  try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('geometry.load', { url: location.href }); } catch (_) {}
 
   // Pixel-exact clip rewrite for the site's STATIC star rows (.star-ratings-static):
   // a gray base row (.stars-bottom) plus an absolutely-positioned pink clip layer

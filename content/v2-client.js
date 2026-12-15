@@ -787,6 +787,7 @@
   }
 
   async function load() {
+    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('page.load', { url: location.href, user: profileUsername() }); } catch (_) {}
     // Invalidate older in-flight loads FIRST: a turbo:load onto a non-profile
     // page returns below, but a stale in-flight response from the previous
     // profile page must still be dropped.
@@ -1076,6 +1077,7 @@
   // .stars-top carries the server width set BEFORE insertion, so no style
   // attribute ever fires and the childList observer is the only witness.
   const rowMo = new MutationObserver(records => {
+    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('observer.fire', { kind: 'row', count: records.length }); } catch (_) {}
     if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size)) return;
     if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
     let relevant = false;

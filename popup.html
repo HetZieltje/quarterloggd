@@ -29,6 +29,8 @@
       </p>
       <label class="pp-check" id="pp-share-row"><input type="checkbox" id="pp-share"> Share my ratings</label>
       <label class="pp-check"><input type="checkbox" id="pp-show-others"> Show others' ratings</label>
+      <label class="pp-check"><input type="checkbox" id="pp-verbose"> Verbose debugging</label>
+      <button id="pp-copy-debug" type="button" class="pp-link hidden">Copy debug log</button>
       <button id="pp-disconnect" type="button" class="pp-danger hidden">Disconnect this browser</button>
     </section>
 
@@ -76,6 +78,7 @@
       <span class="pp-note">Requests are signed by this device; no passwords or cookies leave the browser.</span>
     </footer>
   </main>
+  <script src="background/v2-debug.js" defer></script>
   <script src="background/v2-connect.js" defer></script>
   <script src="options/connect-flow.js" defer></script>
   <script src="popup.js" defer></script>

@@ -71,6 +71,7 @@
     const url = base + (rel.charAt(0) === '/' ? rel : '/' + rel);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(function () { controller.abort(); }, o.timeoutMs || HTTP_TIMEOUT_MS) : null;
+    const __qsT0 = Date.now();
     try {
       const res = await fetchFn(url, {
         method: o.method || 'GET',
@@ -81,6 +82,7 @@
       const text = typeof res.text === 'function' ? await res.text() : '';
       let json = null;
       try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
+      try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('network', { method: o.method || 'GET', path: rel, status: res.status, ms: Date.now() - __qsT0 }); } catch (_) {}
       return {
         status: res.status,
         ok: !!res.ok,
@@ -485,6 +487,7 @@
       if (await store.isEcho(account, key, newValue)) return;
       const stars = newValue === undefined || newValue === null ? 0 : validStars(newValue);
       if (stars === null) return;
+      try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('rating.captured', { account: account, gameId: gameId, from: oldValue, to: stars, at: now() }); } catch (_) {}
       const dev = account ? await store.getDevice(account) : null;
       const meta = {
         updatedAt: now(),
@@ -680,7 +683,7 @@
       });
     }
 
-    async function pull() {
+    async function pull() { try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.pull.start', {}); } catch (_) {}
       // Claim the guard synchronously: two entry points (alarm, session
       // report, enableSync) can interleave at every await below.
       if (pulling) return { skipped: 'busy' };
@@ -944,7 +947,7 @@
       scheduleRetry(nextBackoff(kind));
     }
 
-    async function drain() {
+    async function drain() { try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.drain.start', {}); } catch (_) {}
       if (state === 'disabled') return { skipped: 'disabled' };
       if (draining || pulling) { drainRequested = true; return { skipped: 'busy' }; }
       draining = true;

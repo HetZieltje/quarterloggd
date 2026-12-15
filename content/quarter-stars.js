@@ -812,6 +812,7 @@
     const op = nextOp(gameId); // F1: claim ownership of this game's rating state
     s.busy = true;
     const prevStars = s.stars;
+    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('rating.changed', { gameId: gameId, from: prevStars, to: stars, at: Date.now(), url: location.href }); } catch (_) {}
     // Race#9 (v1.3.19): once the server accepted the POST and we persisted the
     // result, a later RENDER error must never be reported as a failed rating
     // (the old catch reverted in-memory state even though server/storage had

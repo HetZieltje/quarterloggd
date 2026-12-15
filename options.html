@@ -41,6 +41,14 @@
         </div>
       </div>
 
+      <div class="field check">
+        <input type="checkbox" id="verbose-debug">
+        <div>
+          <label for="verbose-debug">Verbose debugging</label>
+          <p class="hint">Off by default. When on, Quarterloggd records extra diagnostic detail in this browser only, so you can copy it under Advanced and send it to a friend or support when something goes wrong. Never includes passwords, cookies, or your sync key.</p>
+        </div>
+      </div>
+
       <p class="disclosure"><strong>First-run disclosure:</strong> show-others defaults on, so a fresh install performs anonymous profile lookups. The lookups are read-only and rate-limited; uncheck the box above to stop them.</p>
       <p id="settings-result" class="result hidden" role="status"></p>
     </section>
@@ -48,6 +56,13 @@
     <section class="card" aria-labelledby="sync-title">
       <h2 id="sync-title">Sync account</h2>
 
+      <p id="status-connected" class="status-line" role="status">Not connected</p>
+      <p id="status-synced" class="status-line muted-line" role="status"></p>
+      <p id="status-attention" class="status-line attention hidden" role="status"></p>
+
+      <details class="advanced" id="advanced-details">
+        <summary>Advanced &mdash; sync details</summary>
+        <p class="hint">Most people never need this. These are the raw technical numbers behind the status above.</p>
       <dl class="status-grid">
         <div class="status-item"><dt>Sync account (this browser)</dt><dd id="status-user">-</dd></div>
         <div class="status-item"><dt>Last pull</dt><dd id="status-pull">-</dd></div>
@@ -56,10 +71,11 @@
       </dl>
 
       <p id="key-storage-warning" class="disclosure hidden" role="status"></p>
+      </details>
 
       <div id="connect-box">
         <h3 id="connect-heading">Connect this browser</h3>
-        <p class="hint">Proves you own the Backloggd account without any password. The toolbar popup is the primary flow: it gives you a one-time token and checks for it automatically while you create a public list titled with it. This page is the manual fallback: start a challenge, place the token, verify. No password or cookie is ever sent.<span id="connect-extra"></span></p>
+        <p class="hint">Easiest way: use the toolbar popup (the star icon) &mdash; it guides you step by step and checks automatically. This page is the manual backup: 1) type your Backloggd username and click Start. 2) Create a public list on Backloggd titled with the token we show you. 3) Come back and click Verify. No password is ever asked for.<span id="connect-extra"></span></p>
         <div class="row">
           <input id="username-input" type="text" placeholder="Backloggd username" maxlength="32" autocomplete="username" spellcheck="false">
           <button id="start-challenge" type="button">Start challenge</button>
@@ -81,6 +97,8 @@
       </div>
 
       <p id="connect-result" class="result hidden" role="status"></p>
+      <details class="advanced" id="advanced-details-2">
+        <summary>Advanced &mdash; devices, local accounts and account tools</summary>
       <div id="claim-box" class="hidden">
         <div class="field check">
           <input type="checkbox" id="claim-new-account">
@@ -140,6 +158,13 @@
         <h3>Unfinished combines</h3>
         <ul id="journal-list" class="device-list"></ul>
       </div>
+
+      <h3>Help with a problem</h3>
+      <p class="hint">Turn on &ldquo;Verbose debugging&rdquo; above, reproduce the problem on Backloggd, then copy this log and send it to whoever is helping you. It contains no passwords, cookies, or sync keys.</p>
+      <div class="row"><button id="copy-debug" type="button" class="secondary">Copy debug log</button></div>
+      <p id="copy-debug-result" class="result hidden" role="status"></p>
+      </details>
+      <p class="hint advanced-note">Devices, local accounts and technical details live under <strong>Advanced</strong> above.</p>
     </section>
 
     <section class="card" aria-labelledby="backup-title">
@@ -179,6 +204,7 @@
     </footer>
   </main>
 
+  <script src="background/v2-debug.js" defer></script>
   <script src="options/export-core.js" defer></script>
   <script src="options/connect-flow.js" defer></script>
   <script src="options.js" defer></script>
