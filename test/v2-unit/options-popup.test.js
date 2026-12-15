@@ -889,6 +889,43 @@ test('options parked retry failure reads as a plain sentence, never the raw code
   assert.doesNotMatch(ctx.els['combine-result'].textContent, /invalid_signature/);
 });
 
+test('options parked key-drift row names the drift and stops blaming extension drift', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      status: baseStatus({
+        parks: [{
+          deviceId: 'dev1234567890', sid: 'TestUser', attempts: 3,
+          lastError: 'invalid_signature',
+          record: { username: 'TestUser', deviceId: 'dev1234567890' },
+        }],
+      }),
+    },
+  });
+  await flush();
+  const row = ctx.els['park-list'].querySelector('li.device');
+  assert.match(row.textContent, /signing key no longer matches the server's copy of this device record/);
+  assert.match(row.textContent, /Reconnect this browser for the account to register a fresh key/);
+  assert.doesNotMatch(row.textContent, /drifted apart/);
+});
+
+test('options parked row without key drift keeps the explained error copy', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      status: baseStatus({
+        parks: [{
+          deviceId: 'dev1234567890', sid: 'TestUser', attempts: 1,
+          lastError: 'fetch_unavailable',
+          record: { username: 'TestUser', deviceId: 'dev1234567890' },
+        }],
+      }),
+    },
+  });
+  await flush();
+  const row = ctx.els['park-list'].querySelector('li.device');
+  assert.match(row.textContent, /could not reach the sync server/);
+  assert.doesNotMatch(row.textContent, /signing key no longer matches/);
+});
+
 test('options connect steps link straight to Backloggd in a new tab', function () {
   const fs = require('node:fs');
   const path = require('node:path');

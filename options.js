@@ -246,7 +246,7 @@
   // The raw code is never the headline; it stays only in the Advanced tile
   // fallback for unrecognised codes and in the diagnostic log.
   var ERROR_MESSAGES = {
-    invalid_signature: ['The server did not recognise this browser\'s signature. This usually means the extension and the sync server have drifted apart.', 'Reload the extension at chrome://extensions, or reconnect this browser below.'],
+    invalid_signature: ['The server did not recognise this browser\'s signature. Either the extension and the sync server have drifted apart, or this browser\'s signing key no longer matches the server\'s copy of this device record.', 'Reload the extension at chrome://extensions, or reconnect this browser below to register a fresh key.'],
     device_revoked: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
     revoked_device: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
     unknown_device: ['The server does not know this browser, so it refused the request.', 'Reconnect this browser below.'],
@@ -726,13 +726,25 @@
       var meta = document.createElement('span');
       meta.className = 'device-meta';
       var parkEx = park.lastError ? explainError(park.lastError) : null;
+      // invalid_signature on a parked removal means key drift, not extension
+      // drift: the server holds a public key for this device id that this
+      // browser's signing key no longer matches, so retrying cannot finish it.
+      var drifted = park.lastError === 'invalid_signature';
       meta.textContent = [
         'removing this browser did not finish',
         park.attempts ? 'tried ' + park.attempts + ' time' + (park.attempts === 1 ? '' : 's') : '',
-        parkEx ? parkEx[0] : ''
+        drifted
+          ? "this browser's signing key no longer matches the server's copy of this device record, so retrying cannot finish it"
+          : (parkEx ? parkEx[0] : '')
       ].filter(Boolean).join(' · ');
       info.appendChild(name);
       info.appendChild(meta);
+      if (drifted) {
+        var drift = document.createElement('span');
+        drift.className = 'device-meta';
+        drift.textContent = 'Reconnect this browser for the account to register a fresh key and the removal finishes; Forget drops the local record now.';
+        info.appendChild(drift);
+      }
       item.appendChild(info);
       [['Retry', 'qs2_retryParkedRevoke'], ['Forget', 'qs2_forgetParked']].forEach(function (pair) {
         var btn = document.createElement('button');

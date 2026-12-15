@@ -1398,6 +1398,12 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   }
   registryReady.then(function () { return store.listParked(); }).then(function (parks) {
     (parks || []).forEach(function (park) {
+      // A key-drifted removal can never succeed by retrying: the server holds
+      // a public key for this device id that this browser's signing key no
+      // longer matches, so every attempt burns a signed request and fails the
+      // same way. Leave it for the user to reconnect (which registers a fresh
+      // key under a new device id) or Forget.
+      if (park && park.lastError === 'invalid_signature') return;
       retryParkedRevoke(park).catch(function () {});
     });
   }).catch(function () {});

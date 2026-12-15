@@ -35,6 +35,16 @@
 
 ### Fixed
 
+- (2.7.9) A parked removal whose retry failed with invalid_signature stops
+  retrying by itself. That failure means key drift - the server holds a public
+  key for that device id which this browser's signing key no longer matches -
+  so no retry can ever finish it, and each one only burns a signed request.
+  The row now says that plainly and names the two exits: reconnect this
+  browser for the account, which registers a fresh key and finishes the
+  removal, or Forget to drop the local record now. The invalid_signature
+  headline names both causes (extension/server drift, or key drift) instead of
+  always blaming drift.
+
 - (2.7.8) Every account row under "Accounts kept on this browser" now carries
   a "Forget this account here" button: confirming drops every local record
   for that account - saved ratings, waiting changes, watermarks, the device
