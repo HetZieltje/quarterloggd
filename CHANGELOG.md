@@ -35,6 +35,19 @@
 
 ### Fixed
 
+- (2.7.7) Every connected account row under "Accounts kept on this browser"
+  now carries an "Unlink from this browser" button: confirming drops this
+  browser's device record for that account, so this browser stops syncing it
+  while its saved ratings stay here and the account stays connected on every
+  other browser. It works for accounts this browser is not signed in as,
+  because the binding is a device record, not a session. Connected rows also
+  read "connected for backup" so the button's meaning is visible. The connect
+  steps and the challenge step list link the word Backloggd straight to
+  backloggd.com in a new tab, with an explicit "Open Backloggd in a new tab"
+  line beside them, and a failed disconnect revoke now reads as a plain
+  sentence with its next step instead of the bare code
+  disconnect_revoke_failed.
+
 - (2.7.6) The "Record extra detail to help diagnose problems" checkbox stays
   checked. The storage layer's settings allowlist did not include the
   verbose-debug flag, so saving it was silently discarded and the page

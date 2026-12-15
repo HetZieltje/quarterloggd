@@ -787,7 +787,67 @@ test('options disconnect and device revoke are confirm-gated', async function ()
   assert.match(ctx.els['connect-result'].textContent, /Disconnected/);
 });
 
+test('options unlink button shows only on connected account rows and unlinks without deleting', async function () {
+  let answer = false;
+  const ctx = bootOptions({
+    fixtures: {
+      status: baseStatus({
+        boundUser: 'Alice',
+        devices: [{ deviceId: 'dev1234567890', account: 'Alice', name: 'Alice', current: true }],
+        scopes: [
+          { sid: 'Alice', usernameHint: 'Alice', deviceId: 'dev1234567890', stars: 3, queuedLive: 0 },
+          { sid: 'Bob', usernameHint: 'Bob', deviceId: null, stars: 1, queuedLive: 0 },
+        ],
+      }),
+    },
+    bootOptions: { confirm: function () { return answer; } },
+  });
+  await flush();
+  const rows = ctx.els['scope-list'].querySelectorAll('li.device');
+  assert.equal(rows.length, 2);
+  const aliceBtns = rows[0].querySelectorAll('button');
+  const bobBtns = rows[1].querySelectorAll('button');
+  assert.equal(aliceBtns.length, 1);
+  assert.equal(aliceBtns[0].textContent, 'Unlink from this browser');
+  assert.equal(bobBtns.length, 0);
+  assert.match(rows[0].textContent, /connected for backup/);
+  assert.doesNotMatch(rows[1].textContent, /connected for backup/);
+
+  aliceBtns[0].click();
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_revokeDevice').length, 0);
+  answer = true;
+  aliceBtns[0].click();
+  await flush();
+  const revokes = callsOf(ctx.chrome, 'qs2_revokeDevice');
+  assert.equal(revokes.length, 1);
+  assertDeep(
+    { deviceId: revokes[0].deviceId, account: revokes[0].account },
+    { deviceId: 'dev1234567890', account: 'Alice' });
+  assert.match(ctx.els['connect-result'].textContent, /unlinked from this browser/);
+});
+
 /* ---------------------------------------------------------- options: delete */
+
+test('options connect steps link straight to Backloggd in a new tab', function () {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const html = fs.readFileSync(path.join(__dirname, '..', '..', 'options.html'), 'utf8');
+  const links = html.match(/<a href="https:\/\/backloggd\.com" target="_blank" rel="noopener">/g) || [];
+  // Both step lists carry the link plus the explicit new-tab line in the
+  // connect box: three anchors, all opening a new tab with noopener.
+  assert.ok(links.length >= 3, 'expected at least three backloggd.com anchors, got ' + links.length);
+  assert.match(html, /Open Backloggd in a new tab/);
+});
+
+test('options explains the parked disconnect revoke failure in plain language', async function () {
+  const ctx = bootOptions({
+    fixtures: { status: baseStatus({ boundUser: 'Alice', lastError: 'disconnect_revoke_failed' }) },
+  });
+  await flush();
+  assert.match(ctx.els['status-attention'].textContent, /could not be removed from the sync account/);
+  assert.doesNotMatch(ctx.els['status-attention'].textContent, /disconnect_revoke_failed/);
+});
 
 test('options per-account and global delete rows send the right messages', async function () {
   let answer = false;

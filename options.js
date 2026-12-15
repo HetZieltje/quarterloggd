@@ -264,7 +264,8 @@
     drain_failed: ['Waiting changes could not be sent.', 'Your ratings stay saved on this browser. Check your connection, then choose "Check sync status again" above.'],
     retry_failed: ['Sync could not be retried.', 'Check your internet connection, then choose "Check sync status again" above.'],
     sync_failed: ['Sync ran into a problem.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
-    revoke_failed: ['That browser could not be removed.', 'Check your connection and try again.']
+    revoke_failed: ['That browser could not be removed.', 'Check your connection and try again.'],
+    disconnect_revoke_failed: ['This browser could not be removed from the sync account on the server.', 'The removal is parked and retried automatically; you can finish or forget it under Advanced, or check your connection and disconnect again.']
   };
   function explainError(error) {
     var code = String(error || '');
@@ -636,11 +637,27 @@
       var nQueued = typeof scope.queue === 'number' ? scope.queue
         : (typeof scope.queued === 'number' ? scope.queued : null);
       if (nQueued) parts.push(nQueued + ' waiting to be sent');
-      if (scope.bound || scope.hasDevice) parts.push('connected for backup');
+      if (scope.bound || scope.hasDevice || scope.deviceId) parts.push('connected for backup');
       meta.textContent = parts.join(' - ');
       info.appendChild(name);
       info.appendChild(meta);
       item.appendChild(info);
+      // A connected scope can be unlinked from this browser without touching
+      // its ratings: its device record for this account scope goes, so this
+      // browser stops syncing that account while the account stays connected
+      // on every other browser.
+      if (scope.deviceId) {
+        var unlink = document.createElement('button');
+        unlink.type = 'button';
+        unlink.className = 'secondary small';
+        unlink.textContent = 'Unlink from this browser';
+        unlink.setAttribute('aria-label',
+          'Unlink ' + (scopeLabel(scope) || 'this account') + ' from this browser without deleting its ratings');
+        unlink.addEventListener('click', function () {
+          unlinkScope(scope);
+        });
+        item.appendChild(unlink);
+      }
       els.scopeList.appendChild(item);
       [els.combineSrc, els.combineDst].forEach(function (select) {
         var opt = document.createElement('option');
@@ -1078,6 +1095,28 @@
         return;
       }
       showResult(els.connectResult, true, 'That browser has been removed from sync.');
+      return loadStatus();
+    });
+  }
+
+  // Unlink an account from this browser without deleting anything: the device
+  // record for that account scope goes, so this browser stops pushing and
+  // pulling it. The saved ratings stay here and the account stays connected
+  // on every other browser. Works for accounts this browser is not signed
+  // in as, because the binding is a device record, not a session.
+  function unlinkScope(scope) {
+    var label = scopeLabel(scope) || 'This account';
+    var confirmation = 'Unlink ' + label + ' from this browser? This browser stops syncing ' + label +
+      '; its saved ratings stay here and the account stays connected on your other browsers. ' +
+      'Reconnect this browser for it later if you change your mind.';
+    if (!window.confirm(confirmation)) return;
+    send({ type: 'qs2_revokeDevice', deviceId: scope.deviceId, account: scope.sid }).then(function (response) {
+      if (!response.ok) {
+        showResult(els.connectResult, false,
+          friendly(response.error) || response.error || 'Could not unlink this browser.');
+        return;
+      }
+      showResult(els.connectResult, true, label + ' has been unlinked from this browser.');
       return loadStatus();
     });
   }
