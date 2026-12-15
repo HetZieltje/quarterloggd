@@ -119,7 +119,6 @@ function popupSpec() {
     'pp-share-row': { tag: 'label' },
     'pp-share': { tag: 'input', type: 'checkbox', checked: true },
     'pp-show-others': { tag: 'input', type: 'checkbox', checked: true },
-    'pp-verbose': { tag: 'input', type: 'checkbox' },
     'pp-copy-debug': Object.assign({ tag: 'button' }, hidden),
     'pp-disconnect': Object.assign({ tag: 'button' }, hidden),
     'pp-wizard': Object.assign({}, hidden),
@@ -318,8 +317,8 @@ test('options boot applies settings and status tiles (unbound)', async function 
   assert.equal(els['status-queue'].textContent, '0');
   assert.equal(els['connect-box'].classList.contains('hidden'), false);
   assert.equal(els['disconnect'].classList.contains('hidden'), true);
-  assert.match(els['device-list'].textContent, /No devices bound/);
-  assert.match(els['scope-list'].textContent, /No local scopes/);
+  assert.match(els['device-list'].textContent, /No browsers connected yet/);
+  assert.match(els['scope-list'].textContent, /No accounts kept on this browser yet/);
   assert.equal(callsOf(ctx.chrome, 'qs2_getSettings').length, 1);
   assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, 1);
 });
@@ -348,14 +347,14 @@ test('options boot renders a connected account, attention line and key warning',
   assert.equal(els['connect-box'].classList.contains('hidden'), true);
   assert.equal(els['disconnect'].classList.contains('hidden'), false);
   assert.equal(els['key-storage-warning'].classList.contains('hidden'), false);
-  assert.match(els['key-storage-warning'].textContent, /extractable key in ordinary extension storage/);
+  assert.match(els['key-storage-warning'].textContent, /could not protect its connection as strongly/);
   // Sync mode exposes share again, with its stored preference.
   assert.equal(els['share-row'].classList.contains('hidden'), false);
   assert.equal(els['share-ratings'].disabled, false);
   assert.equal(els['share-ratings'].checked, false);
   // Device row with its revoke control.
   assert.match(els['device-list'].textContent, /Alice/);
-  assert.match(els['device-list'].textContent, /current sync key/);
+  assert.match(els['device-list'].textContent, /This browser/);
   assert.equal(els['device-list'].querySelectorAll('button').length, 1);
 });
 
@@ -403,12 +402,12 @@ test('options getStatus failure resets the tiles instead of showing stale state'
   const els = ctx.els;
   assert.equal(els['status-user'].textContent, 'Not connected');
   assert.equal(els['status-pull'].textContent, '-');
-  assert.equal(els['status-error'].textContent, 'worker_down');
+  assert.match(els['status-error'].textContent, /could not finish checking your sync status/);
   assert.equal(els['status-error'].classList.contains('error-text'), true);
   assert.equal(els['status-queue'].textContent, '-');
   assert.equal(els['connect-box'].classList.contains('hidden'), false);
   assert.equal(els['disconnect'].classList.contains('hidden'), true);
-  assert.match(els['device-list'].textContent, /No devices bound/);
+  assert.match(els['device-list'].textContent, /No browsers connected yet/);
 });
 
 test('options Refresh button re-asks for status', async function () {
@@ -459,7 +458,7 @@ test('options settings save failure shows the error and reloads the stored value
   ctx.els['show-others'].fire('change');
   await flush();
   assert.equal(ctx.els['settings-result'].classList.contains('error'), true);
-  assert.match(ctx.els['settings-result'].textContent, /save_boom/);
+  assert.match(ctx.els['settings-result'].textContent, /could not be saved/);
   // The failed save reloads settings, so the control snaps back.
   assert.equal(ctx.els['show-others'].checked, true);
 });
@@ -771,7 +770,7 @@ test('options disconnect and device revoke are confirm-gated', async function ()
   assertDeep(
     { deviceId: revokes[0].deviceId, account: revokes[0].account },
     { deviceId: 'dev1234567890', account: 'Alice' });
-  assert.match(ctx.els['connect-result'].textContent, /Device revoked/);
+  assert.match(ctx.els['connect-result'].textContent, /removed from sync/);
 
   ctx.els['disconnect'].click();
   await flush();
@@ -845,7 +844,7 @@ test('options combine selects, preview panel and stale-pair reset are wired', as
     { srcSid: previews[0].srcSid, dstSid: previews[0].dstSid },
     { srcSid: 'src1', dstSid: 'dst2' });
   assert.equal(els['combine-panel'].classList.contains('hidden'), false);
-  assert.match(els['combine-summary'].textContent, /Preview: src1 → dst2 \(2 games\)/);
+  assert.match(els['combine-summary'].textContent, /Preview: ratings move from Alice .* into Bob .* \(2 games\)/);
   assert.equal(els['combine-confirm'].disabled, true);
 
   els['combine-understand'].checked = true;
@@ -1178,7 +1177,7 @@ test('popup Enter in the username field starts the challenge', async function ()
 
 /* ---------------------------------------------------------- popup: toggles */
 
-test('popup share / show-others / verbose toggles save and announce', async function () {
+test('popup share / show-others toggles save and announce', async function () {
   const ctx = bootPopup({
     fixtures: {
       settings: baseSettings({ storageMode: 'sync' }),
@@ -1196,15 +1195,9 @@ test('popup share / show-others / verbose toggles save and announce', async func
   await flush();
   assert.match(ctx.els['pp-msg'].textContent, /Hiding others/);
 
-  ctx.els['pp-verbose'].checked = true;
-  ctx.els['pp-verbose'].fire('change');
-  await flush();
-  assert.match(ctx.els['pp-msg'].textContent, /Verbose debugging on/);
-  assert.equal(ctx.els['pp-copy-debug'].classList.contains('hidden'), false);
-
   const patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
-  assertDeep(patches.slice(-3), [
-    { shareEnabled: false }, { showOthers: false }, { verboseDebug: true },
+  assertDeep(patches.slice(-2), [
+    { shareEnabled: false }, { showOthers: false },
   ]);
 });
 

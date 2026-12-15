@@ -3,204 +3,226 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Quarterloggd - Options</title>
+  <title>Quarterloggd settings</title>
   <link rel="stylesheet" href="options/options.css">
 </head>
 <body>
   <main class="page">
     <header class="page-header">
       <h1>Quarterloggd</h1>
-      <p class="subtitle">Options <span class="version">v<span id="ext-version">?</span></span></p>
+      <p class="subtitle">Settings <span class="version">Version <span id="ext-version">?</span></span></p>
+      <p class="lede">Your exact quarter-star ratings for Backloggd, kept in this browser — and, if you choose, backed up so another of your browsers can show them too.</p>
     </header>
 
+    <section class="card" aria-labelledby="sync-title">
+      <h2 id="sync-title">Sync</h2>
+      <p id="status-connected" class="status-line" role="status">Not connected</p>
+      <p id="status-synced" class="status-line muted-line" role="status"></p>
+      <div id="status-attention" class="attention hidden" role="alert"></div>
+      <p id="key-storage-warning" class="disclosure hidden" role="status"></p>
+
+      <div id="connect-box">
+        <h3 id="connect-heading">Connect this browser</h3>
+        <p class="hint">The easiest way is the toolbar popup (the star icon) — it guides you step by step and checks for you. You can also connect here:<span id="connect-extra"></span></p>
+        <ol class="steps">
+          <li>Type your Backloggd username and choose <strong>Start</strong>. You will get a one-time code.</li>
+          <li>On Backloggd, make a <strong>public</strong> list whose title is exactly that code. You can delete the list afterwards.</li>
+          <li>Come back here and choose <strong>Verify</strong>.</li>
+        </ol>
+        <p class="hint">We never ask for your password.</p>
+        <div class="field">
+          <label for="username-input">Your Backloggd username</label>
+          <div class="row">
+            <input id="username-input" type="text" placeholder="For example, TestUser" maxlength="32" autocomplete="username" spellcheck="false">
+            <button id="start-challenge" type="button">Start</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="challenge-box" class="challenge hidden">
+        <p class="challenge-line">Your one-time code: <code id="challenge-token-display"></code></p>
+        <p id="challenge-expiry" class="hint"></p>
+        <ol class="steps">
+          <li>On Backloggd, create a <strong>public</strong> list titled exactly with this code — copy it character for character.</li>
+          <li>Leave it public until verification succeeds. You can delete it afterwards.</li>
+          <li>Choose <strong>Verify</strong> below. If the list is not visible yet, wait a moment and verify again.</li>
+        </ol>
+        <div class="field">
+          <label for="challenge-token">One-time code</label>
+          <div class="row">
+            <input id="challenge-token" type="text" placeholder="Paste the code if it is not already filled in" spellcheck="false" autocomplete="off">
+            <button id="verify-challenge" type="button">Verify</button>
+          </div>
+        </div>
+      </div>
+
+      <p id="connect-result" class="result hidden" role="status" aria-live="polite"></p>
+
+      <div id="claim-box" class="hidden">
+        <div class="field check">
+          <input type="checkbox" id="claim-new-account">
+          <div>
+            <label for="claim-new-account">Start a new account with this username</label>
+            <p class="hint">That username is already linked on the server with a different browser. Starting new leaves that account and its ratings untouched on the server — this browser simply begins a fresh account under that name.</p>
+          </div>
+        </div>
+        <div class="row"><button id="claim-confirm" type="button" disabled>Start new account</button></div>
+      </div>
+
+      <div class="row actions">
+        <button id="refresh-status" type="button" class="secondary">Check sync status again</button>
+        <button id="disconnect" type="button" class="danger hidden">Disconnect this browser</button>
+      </div>
+      <p class="hint">Disconnecting keeps the ratings saved on this browser. It only stops this browser syncing.</p>
+    </section>
+
     <section class="card" aria-labelledby="storage-title">
-      <h2 id="storage-title">Storage &amp; privacy</h2>
+      <h2 id="storage-title">How your ratings are kept, and what is shared</h2>
 
       <div class="field">
-        <label for="storage-mode">Storage mode</label>
+        <label for="storage-mode">Where to keep your ratings</label>
         <select id="storage-mode">
-          <option value="local">Local only (default)</option>
-          <option value="sync">Sync with server</option>
+          <option value="local">On this browser only</option>
+          <option value="sync">Backed up, so your other browsers stay in step</option>
         </select>
-        <p class="hint">Local keeps everything in this browser. Sync backs up your exact ratings to the Quarterloggd server (connect an account below) so they survive a browser reset.</p>
+        <p class="hint">On this browser only keeps everything here. Backing up also sends your exact ratings to the Quarterloggd server once you connect above, so they survive a browser reset and appear on your other devices.</p>
       </div>
 
       <div class="field check">
         <input type="checkbox" id="show-others" checked>
         <div>
-          <label for="show-others">Show others' ratings</label>
-          <p class="hint">On fellow Quarterloggd users' profile pages, show their exact quarter values. Read-only server lookups; works in both storage modes.</p>
+          <label for="show-others">Show other people’s exact ratings on their profiles</label>
+          <p class="hint">When you visit another Quarterloggd user’s profile, we look up their exact quarter values and show them. This works in either choice above, and only reads public information.</p>
         </div>
       </div>
 
       <div class="field check" id="share-row">
         <input type="checkbox" id="share-ratings" checked>
         <div>
-          <label for="share-ratings">Share my ratings</label>
-          <p class="hint">Sync mode only. When off, other users see nothing for your profile (your own devices still can).</p>
+          <label for="share-ratings">Let other Quarterloggd users see my exact ratings</label>
+          <p class="hint">Available when you back up your ratings. When this is off, other people see nothing on your profile — your own browsers still can.</p>
         </div>
       </div>
 
-      <div class="field check">
-        <input type="checkbox" id="verbose-debug">
-        <div>
-          <label for="verbose-debug">Verbose debugging</label>
-          <p class="hint">Off by default. When on, Quarterloggd records extra diagnostic detail in this browser only, so you can copy it under Advanced and send it to a friend or support when something goes wrong. Never includes passwords, cookies, or your sync key.</p>
-        </div>
-      </div>
-
-      <p class="disclosure"><strong>First-run disclosure:</strong> show-others defaults on, so a fresh install performs anonymous profile lookups. The lookups are read-only and rate-limited; uncheck the box above to stop them.</p>
-      <p id="settings-result" class="result hidden" role="status"></p>
-    </section>
-
-    <section class="card" aria-labelledby="sync-title">
-      <h2 id="sync-title">Sync account</h2>
-
-      <p id="status-connected" class="status-line" role="status">Not connected</p>
-      <p id="status-synced" class="status-line muted-line" role="status"></p>
-      <p id="status-attention" class="status-line attention hidden" role="status"></p>
-
-      <details class="advanced" id="advanced-details">
-        <summary>Advanced &mdash; sync details</summary>
-        <p class="hint">Most people never need this. These are the raw technical numbers behind the status above.</p>
-      <dl class="status-grid">
-        <div class="status-item"><dt>Sync account (this browser)</dt><dd id="status-user">-</dd></div>
-        <div class="status-item"><dt>Last pull</dt><dd id="status-pull">-</dd></div>
-        <div class="status-item"><dt>Last error</dt><dd id="status-error">-</dd></div>
-        <div class="status-item"><dt>Queue depth</dt><dd id="status-queue">-</dd></div>
-      </dl>
-
-      <p id="key-storage-warning" class="disclosure hidden" role="status"></p>
-      </details>
-
-      <div id="connect-box">
-        <h3 id="connect-heading">Connect this browser</h3>
-        <p class="hint">Easiest way: use the toolbar popup (the star icon) &mdash; it guides you step by step and checks automatically. This page is the manual backup: 1) type your Backloggd username and click Start. 2) Create a public list on Backloggd titled with the token we show you. 3) Come back and click Verify. No password is ever asked for.<span id="connect-extra"></span></p>
-        <div class="row">
-          <input id="username-input" type="text" placeholder="Backloggd username" maxlength="32" autocomplete="username" spellcheck="false">
-          <button id="start-challenge" type="button">Start challenge</button>
-        </div>
-      </div>
-
-      <div id="challenge-box" class="challenge hidden">
-        <p class="challenge-line">Token: <code id="challenge-token-display"></code></p>
-        <p id="challenge-expiry" class="hint"></p>
-        <ol class="steps">
-          <li>On Backloggd, create a <strong>public</strong> list titled exactly with the token (preferred), or paste the token anywhere public on your profile: your bio, a status, or a public review.</li>
-          <li>Leave it visible until verification succeeds; you can delete it afterwards.</li>
-          <li>Click Verify. The popup checks automatically and solves Backloggd's bot-wall for you when needed.</li>
-        </ol>
-        <div class="row">
-          <input id="challenge-token" type="text" placeholder="Token" spellcheck="false" autocomplete="off">
-          <button id="verify-challenge" type="button">Verify</button>
-        </div>
-      </div>
-
-      <p id="connect-result" class="result hidden" role="status"></p>
-      <details class="advanced" id="advanced-details-2">
-        <summary>Advanced &mdash; devices, local accounts and account tools</summary>
-      <div id="claim-box" class="hidden">
-        <div class="field check">
-          <input type="checkbox" id="claim-new-account">
-          <div>
-            <label for="claim-new-account">Claim as new account</label>
-            <p class="hint">That username is already linked on the server with a different sync key. Claiming starts a fresh account under that name: the old account and its ratings stay on the server, untouched.</p>
-          </div>
-        </div>
-        <div class="row"><button id="claim-confirm" type="button" disabled>Claim as new account</button></div>
-      </div>
-
-      <div class="device-header">
-        <h3>Authorized devices</h3>
-        <button id="refresh-status" type="button" class="secondary">Refresh</button>
-      </div>
-      <p class="hint">One record per connect completed in this browser install. The record marked "current sync key" is the one this browser signs with; the others are remembered accounts you can revoke.</p>
-      <ul id="device-list" class="device-list">
-        <li class="muted">No devices bound.</li>
-      </ul>
-
-      <button id="disconnect" type="button" class="danger hidden">Disconnect this browser</button>
-
-      <h3>Local scopes</h3>
-      <p class="hint">One row per local account scope on this device. Combining merges one scope into another on this browser; export first if you want a backup.</p>
-      <ul id="scope-list" class="device-list">
-        <li class="muted">No local scopes.</li>
-      </ul>
-
-      <div id="combine-box">
-        <h3>Combine local scopes</h3>
-        <div class="row">
-          <select id="combine-src" aria-label="Source local scope"></select>
-          <span aria-hidden="true">→</span>
-          <select id="combine-dst" aria-label="Destination local scope"></select>
-          <button id="combine-preview" type="button" class="secondary">Preview combine</button>
-        </div>
-        <div id="combine-panel" class="hidden">
-          <p id="combine-summary" class="hint"></p>
-          <p class="hint">Export first (below) if you want a backup file before combining.</p>
-          <div class="field check">
-            <input type="checkbox" id="combine-understand">
-            <div><label for="combine-understand">I understand</label>
-            <p class="hint">The source scope is merged into the destination on this device and then removed here.</p></div>
-          </div>
-          <div class="row"><button id="combine-confirm" type="button" class="danger" disabled>Combine scopes</button></div>
-        </div>
-        <p id="combine-result" class="result hidden" role="status"></p>
-      </div>
-
-      <div id="parks-box" class="hidden">
-        <h3>Parked devices</h3>
-        <p class="hint">Devices whose server revoke did not finish. Retry revokes them; Forget drops the local record without revoking.</p>
-        <ul id="park-list" class="device-list"></ul>
-      </div>
-
-      <div id="journals-box" class="hidden">
-        <h3>Unfinished combines</h3>
-        <ul id="journal-list" class="device-list"></ul>
-      </div>
-
-      <h3>Help with a problem</h3>
-      <p class="hint">Turn on &ldquo;Verbose debugging&rdquo; above, reproduce the problem on Backloggd, then copy this log and send it to whoever is helping you. It contains no passwords, cookies, or sync keys.</p>
-      <div class="row"><button id="copy-debug" type="button" class="secondary">Copy debug log</button></div>
-      <p id="copy-debug-result" class="result hidden" role="status"></p>
-      </details>
-      <p class="hint advanced-note">Devices, local accounts and technical details live under <strong>Advanced</strong> above.</p>
+      <p class="disclosure">When Quarterloggd is first installed, “Show other people’s exact ratings” is on, so visiting a fellow user’s profile may make a read-only lookup. Untick it above to stop that.</p>
+      <p id="settings-result" class="result hidden" role="status" aria-live="polite"></p>
     </section>
 
     <section class="card" aria-labelledby="backup-title">
-      <h2 id="backup-title">Export / import</h2>
-      <p class="hint">Exact ratings with their timestamps as JSON. Import merges newest-wins per game, so an older file never overwrites a newer rating. Log ids are never exported or imported. Works in every storage mode.</p>
+      <h2 id="backup-title">Save a backup file, or bring one back</h2>
+      <p class="hint">Exporting downloads a file with your exact ratings. Importing merges a file into this browser: if the same game has two ratings, the newer one wins, so an older file will not overwrite a newer rating. Nothing here sends anything to Backloggd.</p>
       <fieldset id="export-accounts" class="hidden">
-        <legend>Accounts to export (all checked = everything, as before)</legend>
+        <legend>Accounts to include in the backup</legend>
       </fieldset>
       <fieldset id="import-accounts" class="hidden">
         <legend>Accounts in this file</legend>
-        <p class="hint">Accounts not linked on this device are stored locally under that account and sync once connected; they are never written into another account.</p>
+        <p class="hint">Tick the accounts you want to bring back. An account this browser is not connected to is kept on this browser under its own name and will sync once you connect it — it is never mixed into another account.</p>
         <div id="import-accounts-rows"></div>
-        <div class="row"><button id="import-confirm" type="button">Import selected</button></div>
+        <div class="row"><button id="import-confirm" type="button">Import the ticked accounts</button></div>
       </fieldset>
       <div class="row">
-        <button id="export-button" type="button">Export ratings</button>
-        <label class="file-button" for="import-input">Import ratings
+        <button id="export-button" type="button">Download my ratings (export)</button>
+        <label class="file-button" for="import-input">Choose a backup file to import
           <input id="import-input" type="file" accept=".json,application/json">
         </label>
       </div>
-      <p id="export-result" class="result hidden" role="status"></p>
-      <p id="import-result" class="result hidden" role="status"></p>
+      <p id="export-result" class="result hidden" role="status" aria-live="polite"></p>
+      <p id="import-result" class="result hidden" role="status" aria-live="polite"></p>
     </section>
 
     <section class="card" aria-labelledby="delete-title">
-      <h2 id="delete-title">Delete local data</h2>
-      <p class="hint">Removes saved ratings from this browser only - the rating capture, its pending sync queue and rating timestamps, globally or for one account below. Your account stays connected: the device binding, registry, settings and the server copy are untouched, and nothing is deleted server-side. Export first (above) if you want a backup file; restoring later means importing an export or a full re-sync.</p>
+      <h2 id="delete-title">Remove ratings from this browser</h2>
+      <p class="hint">This removes saved ratings from this browser only. Your accounts stay connected, and the copy on the server is not touched. If you want a way back, download a backup file above first — afterwards you can import it, or reconnect to bring the server copy back.</p>
       <ul id="account-data-list" class="device-list">
-        <li class="muted">No saved ratings on this device.</li>
+        <li class="muted">No saved ratings on this browser yet.</li>
       </ul>
-      <p><button id="delete-all-data" type="button" class="danger">Delete all local data</button></p>
-      <p id="delete-result" class="result hidden" role="status"></p>
+      <p><button id="delete-all-data" type="button" class="danger">Remove all ratings from this browser</button></p>
+      <p id="delete-result" class="result hidden" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card" aria-labelledby="advanced-title">
+      <h2 id="advanced-title">Advanced</h2>
+      <p class="hint">Everything below is for fixing problems and tidying up. Most people never need it.</p>
+
+      <details class="advanced">
+        <summary>Technical details about sync</summary>
+        <p class="hint">The raw numbers behind the sync status at the top of this page.</p>
+        <dl class="status-grid">
+          <div class="status-item"><dt>Account on this browser</dt><dd id="status-user">-</dd></div>
+          <div class="status-item"><dt>Last time ratings were fetched</dt><dd id="status-pull">-</dd></div>
+          <div class="status-item"><dt>Last problem</dt><dd id="status-error">-</dd></div>
+          <div class="status-item"><dt>Changes waiting to be sent</dt><dd id="status-queue">-</dd></div>
+        </dl>
+      </details>
+
+      <details class="advanced">
+        <summary>Browsers and accounts on this device</summary>
+        <div class="device-header">
+          <h3>Connected browsers</h3>
+        </div>
+        <p class="hint">Each row is an account this browser has connected. “This browser” marks the connection currently in use. Removing a browser stops it syncing; it can reconnect later.</p>
+        <ul id="device-list" class="device-list">
+          <li class="muted">No browsers connected yet.</li>
+        </ul>
+
+        <h3>Accounts kept on this browser</h3>
+        <p class="hint">Ratings are kept separately for each Backloggd account you use here. If the same account ended up split in two, combining merges one into the other on this browser. Download a backup first if you want one.</p>
+        <ul id="scope-list" class="device-list">
+          <li class="muted">No accounts kept on this browser yet.</li>
+        </ul>
+
+        <div id="combine-box">
+          <h3>Combine two accounts kept here</h3>
+          <div class="row">
+            <label for="combine-src">Move ratings from</label>
+            <select id="combine-src"></select>
+            <span aria-hidden="true">into</span>
+            <label for="combine-dst">keep them under</label>
+            <select id="combine-dst"></select>
+            <button id="combine-preview" type="button" class="secondary">Preview the combine</button>
+          </div>
+          <div id="combine-panel" class="hidden">
+            <p id="combine-summary" class="hint"></p>
+            <p class="hint">Download a backup file above first if you want one before combining.</p>
+            <div class="field check">
+              <input type="checkbox" id="combine-understand">
+              <div><label for="combine-understand">I understand: the ratings move into the second account here, and the first account is removed from this browser</label></div>
+            </div>
+            <div class="row"><button id="combine-confirm" type="button" class="danger" disabled>Combine them</button></div>
+          </div>
+          <p id="combine-result" class="result hidden" role="status" aria-live="polite"></p>
+        </div>
+
+        <div id="parks-box" class="hidden">
+          <h3>Browsers that still need removing</h3>
+          <p class="hint">These browsers could not be removed from the server earlier. Retry tries again; Forget removes the record from this browser without telling the server.</p>
+          <ul id="park-list" class="device-list"></ul>
+        </div>
+
+        <div id="journals-box" class="hidden">
+          <h3>Combines that did not finish</h3>
+          <p class="hint">A combine was interrupted. Resume finishes it; Discard leaves whatever was already copied where it is.</p>
+          <ul id="journal-list" class="device-list"></ul>
+        </div>
+      </details>
+
+      <details class="advanced">
+        <summary>Help with a problem</summary>
+        <div class="field check">
+          <input type="checkbox" id="verbose-debug">
+          <div>
+            <label for="verbose-debug">Record extra detail to help diagnose problems</label>
+            <p class="hint">Off unless you turn it on. When on, Quarterloggd keeps a detailed log in this browser only, so you can copy it below and send it to whoever is helping you. It never includes passwords, cookies, or your connection details.</p>
+          </div>
+        </div>
+        <p class="hint">Turn that on, use Backloggd again for a moment so the problem happens, then copy the log.</p>
+        <div class="row"><button id="copy-debug" type="button" class="secondary">Copy the diagnostic log</button></div>
+        <p id="copy-debug-result" class="result hidden" role="status" aria-live="polite"></p>
+      </details>
     </section>
 
     <footer class="page-footer">
-      <p>Quarterloggd keeps exact ratings that Backloggd itself cannot store. Ratings are not treated as secret data; see the options above for what is shared.</p>
+      <p>Quarterloggd keeps the exact ratings Backloggd itself cannot store. Ratings are not treated as secret, and the choices above control what is shared.</p>
     </footer>
   </main>
 

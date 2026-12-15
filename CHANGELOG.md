@@ -2,6 +2,21 @@
 
 ### Changed
 
+- (2.7.3) The settings page is rebuilt from the ground up around proper
+  UI/UX design principles: a token-based visual system, one clear primary
+  path per section, everything technical behind progressive-disclosure
+  "Advanced" areas, plain language throughout, immediate feedback on every
+  action, and no dead ends in any state. Device and account rows no longer
+  show raw internal identifiers (user numbers, public-key hashes, truncated
+  device ids, timestamp counters); they read as plain sentences ("Alice —
+  this browser, last synced 2 minutes ago", "75 ratings saved on this
+  device"). Every sync error is now a plain sentence plus a concrete
+  suggested next step instead of a bare code such as invalid_signature; the
+  raw code survives only in the verbose debug log and the Advanced raw
+  numbers. The verbose-debugging toggle moves off the toolbar popup and
+  lives only on the full settings page; the popup keeps its Copy debug log
+  button, which appears once verbose debugging is on.
+
 - (2.7.0) The settings page is now written for people, not developers. The
   main view holds only what you would actually use: whether ratings stay on
   this device or sync to the server, whether to show other people's ratings,

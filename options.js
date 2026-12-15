@@ -164,6 +164,20 @@
     element.classList.add(ok ? 'ok' : 'error');
   }
 
+  // Pending feedback: disable + relabel a button while its action runs.
+  function setBusy(button, label) {
+    if (!button) return function () {};
+    var original = button.textContent;
+    button.disabled = true;
+    if (label) button.textContent = label;
+    return function () { button.disabled = false; button.textContent = original; };
+  }
+  function plainError(error, fallback) {
+    var ex = explainError(error);
+    if (ex) return ex[1] ? ex[0] + ' ' + ex[1] : ex[0];
+    return error || fallback || 'Something went wrong.';
+  }
+
   function hide(element) {
     element.textContent = '';
     element.classList.add('hidden');
@@ -228,6 +242,40 @@
     return null;
   }
 
+  // Plain-language map for sync/status errors: {what happened, what to do next}.
+  // The raw code is never the headline; it stays only in the Advanced tile
+  // fallback for unrecognised codes and in the diagnostic log.
+  var ERROR_MESSAGES = {
+    invalid_signature: ['The server did not recognise this browser\'s signature. This usually means the extension and the sync server have drifted apart.', 'Reload the extension at chrome://extensions, or reconnect this browser below.'],
+    device_revoked: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
+    revoked_device: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
+    unknown_device: ['The server does not know this browser, so it refused the request.', 'Reconnect this browser below.'],
+    save_boom: ['Your settings could not be saved.', 'Change the setting again. If it keeps failing, reload the extension at chrome://extensions.'],
+    invalid_verbose_debug: ['The diagnostic setting could not be saved.', 'Turn it off and on again, or reload the extension at chrome://extensions.'],
+    queue_full: ['Too many changes are waiting to be sent.', 'Your ratings stay saved on this browser. Leave sync on and they will send when the backlog clears.'],
+    ratings_guard: ['The server sent more ratings than expected, so this fetch stopped safely.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
+    rate_limited: ['The server is asking us to slow down for a moment.', 'Wait a minute, then choose "Check sync status again" above.'],
+    http_503: ['The sync server is temporarily unavailable.', 'Wait a moment, then choose "Check sync status again" above.'],
+    not_bound: ['This browser is not connected to a sync account yet.', 'Connect this browser above.'],
+    worker_down: ['Quarterloggd could not finish checking your sync status.', 'Choose "Check sync status again" above. If it keeps failing, reload the extension at chrome://extensions.'],
+    fetch_unavailable: ['This browser could not reach the sync server.', 'Check your internet connection, then choose "Check sync status again" above.'],
+    pull_failed: ['Your latest ratings could not be fetched.', 'Check your internet connection, then choose "Check sync status again" above.'],
+    push_failed: ['Your latest changes could not be sent.', 'Your ratings stay saved on this browser. Check your connection, then choose "Check sync status again" above.'],
+    drain_failed: ['Waiting changes could not be sent.', 'Your ratings stay saved on this browser. Check your connection, then choose "Check sync status again" above.'],
+    retry_failed: ['Sync could not be retried.', 'Check your internet connection, then choose "Check sync status again" above.'],
+    sync_failed: ['Sync ran into a problem.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
+    revoke_failed: ['That browser could not be removed.', 'Check your connection and try again.']
+  };
+  function explainError(error) {
+    var code = String(error || '');
+    if (ERROR_MESSAGES[code]) return ERROR_MESSAGES[code];
+    var flowText = friendly(code);
+    if (flowText) return [flowText, ''];
+    if (/failed to fetch|network error|fetch/i.test(code)) return ['Could not reach the sync server.', 'Check your internet connection, then choose "Check sync status again" above.'];
+    if (code.indexOf('http_') === 0) return ['The sync server returned an error.', 'Wait a moment, then choose "Check sync status again" above.'];
+    return null;
+  }
+
   /* ----------------------------------------------------------------- settings */
 
   function applySettings(settings) {
@@ -274,7 +322,7 @@
   function saveSettings(patch) {
     return send({ type: 'qs2_setSettings', patch: patch }).then(function (response) {
       if (!response.ok) {
-        showResult(els.settingsResult, false, friendly(response.error) || response.error || 'Could not save settings.');
+        showResult(els.settingsResult, false, plainError(response.error, 'Your settings could not be saved. Try again.')); 
         return loadSettings();
       }
       // The save answer is newer than any load started before it.
@@ -297,13 +345,13 @@
   function setKeyStorageWarning(kind) {
     if (!els.keyStorageWarning) return;
     if (kind === 'storage-fallback') {
-      els.keyStorageWarning.textContent = 'Warning: this browser cannot store the sync key in secure IndexedDB, so it is kept as an extractable key in ordinary extension storage. Reconnecting on a browser with non-extractable key storage is safer.';
+      els.keyStorageWarning.textContent = 'This browser could not protect its connection as strongly as usual, so please take extra care with this browser profile. Reconnecting in a browser that supports stronger protection is safer.';
       els.keyStorageWarning.classList.remove('hidden');
     } else if (kind === 'indexeddb-fallback') {
-      els.keyStorageWarning.textContent = 'Warning: this browser cannot store the sync key as a non-extractable key, so an extractable copy is kept in the extension\'s isolated key store. Reconnecting on a browser with non-extractable key storage is safer.';
+      els.keyStorageWarning.textContent = 'This browser could not protect its connection as strongly as usual, so please take extra care with this browser profile. Reconnecting in a browser that supports stronger protection is safer.';
       els.keyStorageWarning.classList.remove('hidden');
     } else if (kind === 'error') {
-      els.keyStorageWarning.textContent = 'The sync key could not be read from secure storage. Existing data was not overwritten; reconnect if sync stops working.';
+      els.keyStorageWarning.textContent = 'This browser’s connection could not be read back. Nothing was overwritten — reconnect below if sync stops working.';
       els.keyStorageWarning.classList.remove('hidden');
     } else {
       els.keyStorageWarning.classList.add('hidden');
@@ -331,7 +379,17 @@
       ? ('Last synced: ' + timeAgo(status.lastPullAt))
       : (who ? 'Not synced yet' : '');
     if (status.lastError) {
-      els.statusAttention.textContent = 'Needs attention: ' + (friendly(status.lastError) || String(status.lastError));
+      var ex = explainError(status.lastError);
+      els.statusAttention.textContent = '';
+      var head = document.createElement('span');
+      head.textContent = ex ? ('Needs attention: ' + ex[0]) : ('Needs attention: ' + String(status.lastError));
+      els.statusAttention.appendChild(head);
+      if (ex && ex[1]) {
+        var next = document.createElement('span');
+        next.className = 'next-step';
+        next.textContent = 'Next step: ' + ex[1];
+        els.statusAttention.appendChild(next);
+      }
       els.statusAttention.classList.remove('hidden');
     } else {
       els.statusAttention.textContent = '';
@@ -415,8 +473,9 @@
       : '';
     els.statusUser.textContent = identity !== null ? identity : (user || 'Not connected');
     els.statusPull.textContent = formatTime(status.lastPullAt);
+    var ex3 = status.lastError ? explainError(status.lastError) : null;
     var lastError = status.lastError
-      ? (friendly(status.lastError) || String(status.lastError))
+      ? (ex3 ? ex3[0] : String(status.lastError))
       : 'None';
     els.statusError.textContent = lastError;
     els.statusError.classList.toggle('error-text', Boolean(status.lastError));
@@ -443,7 +502,7 @@
     if (!devices.length) {
       var empty = document.createElement('li');
       empty.className = 'muted';
-      empty.textContent = 'No devices bound.';
+      empty.textContent = 'No browsers connected yet.';
       els.deviceList.appendChild(empty);
       return;
     }
@@ -458,30 +517,26 @@
       var isCurrent = Boolean(device.current || device.currentDevice ||
         (currentId && device.deviceId === currentId));
 
+      var accountName = device.username || device.name || device.account || 'An account';
       var name = document.createElement('span');
       name.className = 'device-name';
-      name.textContent = device.username || device.name || 'Device';
+      name.textContent = accountName;
       if (isCurrent) {
         var badge = document.createElement('span');
         badge.className = 'device-badge';
-        badge.textContent = 'current sync key';
+        badge.textContent = 'This browser';
         name.appendChild(badge);
       }
 
       var meta = document.createElement('span');
       meta.className = 'device-meta';
-      // Each binding is labeled with its account scope so several remembered
-      // accounts stay distinguishable. Records without a scope (older
-      // service worker) just omit the label.
-      var scope = device && typeof device.account === 'string' ? device.account : '';
-      meta.textContent = [
-        scope ? 'account ' + scope : '',
-        device.userId !== null && device.userId !== undefined ? 'user ' + device.userId : '',
-        device.publicId ? 'public ' + device.publicId : '',
-        device.parkedRevokePending ? 'revoke pending' : '',
-        shortId(device.deviceId),
-        device.lastSeenAt ? 'last seen ' + formatTime(device.lastSeenAt) : ''
-      ].filter(Boolean).join(' - ');
+      // Human meaning only: which browser this is, and when it last synced.
+      // Internal ids (user numbers, key hashes, device ids) are never shown.
+      var deviceBits = [isCurrent ? 'the browser you are using now' : 'connected from another browser'];
+      if (device.parkedRevokePending) deviceBits.push('removal still to finish');
+      if (device.lastSeenAt) deviceBits.push('last synced ' + timeAgo(device.lastSeenAt));
+      else if (device.createdAt) deviceBits.push('connected ' + timeAgo(device.createdAt));
+      meta.textContent = deviceBits.join(' · ');
 
       info.appendChild(name);
       info.appendChild(meta);
@@ -490,10 +545,9 @@
       var revoke = document.createElement('button');
       revoke.type = 'button';
       revoke.className = 'danger small';
-      revoke.textContent = 'Revoke';
-      // Every row's button reads "Revoke": name the device for screen readers.
+      revoke.textContent = 'Remove this browser';
       revoke.setAttribute('aria-label',
-        'Revoke ' + (device.name || 'device') + ' (' + shortId(device.deviceId) + ')');
+        'Remove the browser connected as ' + accountName + ' from sync');
       revoke.addEventListener('click', function () {
         revokeDevice(device, isCurrent);
       });
@@ -560,7 +614,7 @@
     if (!scopes.length) {
       var empty = document.createElement('li');
       empty.className = 'muted';
-      empty.textContent = 'No local scopes.';
+      empty.textContent = 'No accounts kept on this browser yet.';
       els.scopeList.appendChild(empty);
       return;
     }
@@ -572,20 +626,17 @@
       info.className = 'device-info';
       var name = document.createElement('span');
       name.className = 'device-name';
-      name.textContent = scopeLabel(scope) || '(local, no account)';
+      name.textContent = scopeLabel(scope) || 'Ratings with no account name yet';
       var meta = document.createElement('span');
       meta.className = 'device-meta';
       var parts = [];
-      if (scope.userId !== null && scope.userId !== undefined) parts.push('user ' + scope.userId);
-      if (scope.publicId) parts.push('public ' + scope.publicId);
-      if (typeof scope.stars === 'number') parts.push(scope.stars + ' ratings');
-      else if (typeof scope.count === 'number') parts.push(scope.count + ' ratings');
-      if (typeof scope.meta === 'number') parts.push(scope.meta + ' timestamps');
-      if (typeof scope.queue === 'number') parts.push(scope.queue + ' pending sync');
-      else if (typeof scope.queued === 'number') parts.push(scope.queued + ' pending sync');
-      if (scope.orphan) parts.push('orphan');
-      if (scope.conflict) parts.push('conflict');
-      if (scope.bound || scope.hasDevice) parts.push('connected');
+      var nRatings = typeof scope.stars === 'number' ? scope.stars
+        : (typeof scope.count === 'number' ? scope.count : null);
+      if (nRatings !== null) parts.push(nRatings + ' rating' + (nRatings === 1 ? '' : 's') + ' saved on this device');
+      var nQueued = typeof scope.queue === 'number' ? scope.queue
+        : (typeof scope.queued === 'number' ? scope.queued : null);
+      if (nQueued) parts.push(nQueued + ' waiting to be sent');
+      if (scope.bound || scope.hasDevice) parts.push('connected for backup');
       meta.textContent = parts.join(' - ');
       info.appendChild(name);
       info.appendChild(meta);
@@ -594,7 +645,10 @@
       [els.combineSrc, els.combineDst].forEach(function (select) {
         var opt = document.createElement('option');
         opt.value = sid;
-        opt.textContent = scopeLabel(scope) || sid;
+        var optLabel = scopeLabel(scope) || 'Ratings with no account name yet';
+        var optCount = typeof scope.stars === 'number' ? scope.stars : scope.count;
+        opt.textContent = optLabel + (typeof optCount === 'number'
+          ? ' (' + optCount + ' rating' + (optCount === 1 ? '' : 's') + ' on this device)' : '');
         select.appendChild(opt);
       });
     });
@@ -615,7 +669,7 @@
 
   function parkLabel(park) {
     var rec = (park && park.record) || {};
-    return rec.username || park.username || park.sid || shortId(park.deviceId || rec.deviceId);
+    return rec.username || park.username || 'A browser connected as another account';
   }
 
   function renderParks(parks) {
@@ -633,11 +687,12 @@
       name.textContent = parkLabel(park);
       var meta = document.createElement('span');
       meta.className = 'device-meta';
+      var parkEx = park.lastError ? explainError(park.lastError) : null;
       meta.textContent = [
-        park.reason || '',
-        park.attempts ? park.attempts + ' attempt' + (park.attempts === 1 ? '' : 's') : '',
-        park.lastError ? String(friendly(park.lastError) || park.lastError) : ''
-      ].filter(Boolean).join(' - ');
+        'removing this browser did not finish',
+        park.attempts ? 'tried ' + park.attempts + ' time' + (park.attempts === 1 ? '' : 's') : '',
+        parkEx ? parkEx[0] : ''
+      ].filter(Boolean).join(' · ');
       info.appendChild(name);
       info.appendChild(meta);
       item.appendChild(info);
@@ -677,10 +732,10 @@
       info.className = 'device-info';
       var name = document.createElement('span');
       name.className = 'device-name';
-      name.textContent = srcSid + (journal.dstSid ? ' → ' + journal.dstSid : '');
+      name.textContent = 'An unfinished combine' + (journal.dstSid ? ' into another account kept here' : '');
       var meta = document.createElement('span');
       meta.className = 'device-meta';
-      meta.textContent = journal.phase || '';
+      meta.textContent = 'It stopped partway through. Resume to finish it, or discard to leave things as they are.';
       info.appendChild(name);
       info.appendChild(meta);
       item.appendChild(info);
@@ -733,10 +788,16 @@
       var counts = plan.counts || plan;
       var bits = [];
       if (typeof counts.games === 'number') bits.push(counts.games + ' games');
-      if (typeof counts.conflictsNoStamp === 'number') bits.push(counts.conflictsNoStamp + ' without timestamps');
-      if (typeof counts.queueLive === 'number') bits.push(counts.queueLive + ' pending sync');
-      els.combineSummary.textContent = 'Preview: ' + srcSid + ' → ' + dstSid + (bits.length ? ' (' + bits.join(', ') + ')' : '') +
-        '. Export first if you want a backup.';
+      if (typeof counts.conflictsNoStamp === 'number') bits.push(counts.conflictsNoStamp + ' with no save date');
+      if (typeof counts.queueLive === 'number') bits.push(counts.queueLive + ' waiting to be sent');
+      function sidLabel(sid) {
+        var opts = els.combineSrc.options;
+        for (var i = 0; i < opts.length; i++) if (opts[i].value === sid) return opts[i].textContent;
+        return sid;
+      }
+      els.combineSummary.textContent = 'Preview: ratings move from ' + sidLabel(srcSid) + ' into ' + sidLabel(dstSid) +
+        (bits.length ? ' (' + bits.join(', ') + ')' : '') +
+        '. Download a backup first if you want one.';
       previewPair = { srcSid: srcSid, dstSid: dstSid };
       els.combinePanel.classList.remove('hidden');
       els.combineUnderstand.checked = false;
@@ -754,7 +815,7 @@
         return;
       }
       resetCombinePanel();
-      showResult(els.combineResult, true, 'Scopes combined.');
+      showResult(els.combineResult, true, 'Combined. The ratings now live under the second account on this browser.');
       return loadStatus();
     });
   }
@@ -767,7 +828,7 @@
         state.status = null;
         els.statusUser.textContent = 'Not connected';
         els.statusPull.textContent = '-';
-        els.statusError.textContent = response.error || 'Unavailable';
+        els.statusError.textContent = explainError(response.error) ? explainError(response.error)[0] : (response.error || 'Unavailable');
         els.statusError.classList.add('error-text');
         els.statusQueue.textContent = '-';
         els.disconnect.classList.add('hidden');
@@ -874,9 +935,9 @@
         || 'Enter a Backloggd username (letters, digits, underscore or dash, up to 32 characters).');
       return;
     }
-    els.startChallenge.disabled = true;
+    var doneStart = setBusy(els.startChallenge, 'Starting…');
     send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
-      els.startChallenge.disabled = false;
+      doneStart();
       if (!response.ok) {
         showResult(els.connectResult, false, friendly(response.error, response.retryAfterSeconds)
           || (response.error || 'Could not start the challenge.'));
@@ -900,6 +961,7 @@
   function handleVerifyResponse(response) {
     verifyInFlight = false;
     els.verifyChallenge.disabled = false;
+    els.verifyChallenge.textContent = 'Verify';
     if (!response.ok) {
       var code = response.error || 'verify_failed';
       var text = friendly(code, response.retryAfterSeconds, { carrier: 'bio', hasToken: true })
@@ -966,7 +1028,7 @@
       return;
     }
     verifyInFlight = true;
-    els.verifyChallenge.disabled = true;
+    setBusy(els.verifyChallenge, 'Checking…');
     // 2.3.0 primary carrier is the list title (Read A); the bio paste stays a
     // documented fallback. A not-visible answer may just mean the user used
     // the other carrier, so the bio read gets one chance before reporting.
@@ -998,8 +1060,8 @@
   function revokeDevice(device, isCurrent) {
     var label = device.name || shortId(device.deviceId);
     var confirmation = isCurrent
-      ? 'Revoke the current sync key? Sync pauses on this browser until you reconnect.'
-      : 'Revoke "' + label + '"? That device will have to reconnect.';
+      ? 'Stop this browser syncing? Sync pauses here until you reconnect. Ratings saved on this browser stay here.'
+      : 'Remove the browser connected as ' + label + '? That browser will stop syncing and would need to reconnect.';
     if (!window.confirm(confirmation)) return;
     send({ type: 'qs2_revokeDevice', deviceId: device.deviceId, account: device.account }).then(function (response) {
       if (!response.ok) {
@@ -1007,7 +1069,7 @@
           friendly(response.error) || response.error || 'Could not revoke the device.');
         return;
       }
-      showResult(els.connectResult, true, 'Device revoked.');
+      showResult(els.connectResult, true, 'That browser has been removed from sync.');
       return loadStatus();
     });
   }
@@ -1022,7 +1084,7 @@
     hide(els.deleteResult);
     send({ type: 'qs2_deleteAccountRatings', account: entry.account }).then(function (response) {
       if (!response.ok) {
-        showResult(els.deleteResult, false, response.error || 'Could not delete the local ratings.');
+        showResult(els.deleteResult, false, plainError(response.error, 'Those ratings could not be removed from this browser.')); 
         return;
       }
       var deleted = typeof response.deleted === 'number' ? response.deleted : 0;
@@ -1039,7 +1101,7 @@
     hide(els.deleteResult);
     send({ type: 'qs2_deleteAllRatings' }).then(function (response) {
       if (!response.ok) {
-        showResult(els.deleteResult, false, response.error || 'Could not delete the local ratings.');
+        showResult(els.deleteResult, false, plainError(response.error, 'Those ratings could not be removed from this browser.')); 
         return;
       }
       var deleted = typeof response.deleted === 'number' ? response.deleted : 0;
@@ -1155,14 +1217,14 @@
       showResult(els.exportResult, false, 'Select at least one account to export.');
       return;
     }
-    els.exportButton.disabled = true;
+    var doneExport = setBusy(els.exportButton, 'Preparing your file…');
     hide(els.exportResult);
     var message = { type: 'qs2_export' };
     if (selected) message.accounts = selected;
     send(message).then(function (response) {
-      els.exportButton.disabled = false;
+      doneExport();
       if (!response.ok) {
-        showResult(els.exportResult, false, response.error || 'Export failed.');
+        showResult(els.exportResult, false, plainError(response.error, 'Your ratings could not be exported.')); 
         return;
       }
       var text;
@@ -1223,7 +1285,7 @@
       els.importInput.value = '';
       hideImportPicker();
       if (!response.ok) {
-        showResult(els.importResult, false, response.error || 'Import failed.');
+        showResult(els.importResult, false, plainError(response.error, 'That file could not be imported.')); 
         return;
       }
       var groups = Array.isArray(parsed.value.accounts) ? parsed.value.accounts : [];
