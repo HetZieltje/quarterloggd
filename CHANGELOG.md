@@ -35,6 +35,13 @@
 
 ### Fixed
 
+- (2.7.6) The "Record extra detail to help diagnose problems" checkbox stays
+  checked. The storage layer's settings allowlist did not include the
+  verbose-debug flag, so saving it was silently discarded and the page
+  re-rendered the box from the stored value, flipping it straight back off.
+  The flag now persists like every other setting, and a storage-layer test
+  covers the save-and-read round trip.
+
 - (2.7.5) The "Check sync status again" button now does what its name says.
   Pressing it asks the sync server for the latest ratings on your account,
   sends up anything waiting on this browser, merges the two sets (per game the

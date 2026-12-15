@@ -13,9 +13,24 @@ test('settings default to local mode, showOthers/shareEnabled true', async funct
   assert.equal(settings.storageMode, 'local');
   assert.equal(settings.showOthers, true);
   assert.equal(settings.shareEnabled, true);
+  assert.equal(settings.verboseDebug, false);
   assert.equal(settings.lastPullAt, 0);
   assert.equal(settings.lastError, null);
   assert.equal(settings.serverUrl, 'https://qs-sync.qs-sync.workers.dev');
+});
+
+test('settings patch keeps the verbose-debug flag across saves and reads', async function () {
+  const rig = createRig();
+  let settings = await rig.store.updateSettings({ verboseDebug: true });
+  assert.equal(settings.verboseDebug, true);
+  // The flag must survive a fresh read from storage, not just the save echo.
+  const reloaded = await rig.store.getSettings();
+  assert.equal(reloaded.verboseDebug, true);
+  settings = await rig.store.updateSettings({ verboseDebug: false });
+  assert.equal(settings.verboseDebug, false);
+  // Non-boolean junk is dropped, leaving the stored value untouched.
+  settings = await rig.store.updateSettings({ verboseDebug: 'yes' });
+  assert.equal(settings.verboseDebug, false);
 });
 
 test('settings patch merges and rejects junk', async function () {

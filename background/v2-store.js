@@ -342,14 +342,18 @@
       });
     }
 
-    // User-facing patch: only the three options (plus serverUrl for tests /
-    // deploy-time configuration). Engine bookkeeping is not user writable.
+    // User-facing patch: only the four user-facing options (plus serverUrl for
+    // tests / deploy-time configuration). Engine bookkeeping is not user
+    // writable. Dropping a key here silently discards the save: the page
+    // re-renders from the returned settings, so a checkbox whose key is
+    // missing from clean flips itself back off the moment it is clicked.
     function updateSettings(patch) {
       const p = patch || {};
       const clean = {};
       if (p.storageMode === 'local' || p.storageMode === 'sync') clean.storageMode = p.storageMode;
       if (typeof p.showOthers === 'boolean') clean.showOthers = p.showOthers;
       if (typeof p.shareEnabled === 'boolean') clean.shareEnabled = p.shareEnabled;
+      if (typeof p.verboseDebug === 'boolean') clean.verboseDebug = p.verboseDebug;
       if (typeof p.serverUrl === 'string' && isAllowedServerUrl(p.serverUrl)) {
         clean.serverUrl = normalizeServerUrl(p.serverUrl);
       }
