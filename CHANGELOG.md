@@ -35,6 +35,17 @@
 
 ### Fixed
 
+- (2.7.8) Every account row under "Accounts kept on this browser" now carries
+  a "Forget this account here" button: confirming drops every local record
+  for that account - saved ratings, waiting changes, watermarks, the device
+  record, registry entries and parked removals - while the server copy and
+  every other account stay untouched. It is the remove control for leftover
+  rows, such as an account with zero ratings, that neither unlink nor the
+  per-account rating delete can clear. Service-worker failure result lines
+  (settings, combine, parked retry and forget, disconnect, revoke, unlink and
+  challenge start) now read as the plain headline for a known code instead of
+  printing the bare code; a bare code never appears on the page again.
+
 - (2.7.7) Every connected account row under "Accounts kept on this browser"
   now carries an "Unlink from this browser" button: confirming drops this
   browser's device record for that account, so this browser stops syncing it

@@ -277,6 +277,14 @@
     return null;
   }
 
+  // Result lines for service-worker failures: a known code reads as its plain
+  // headline, and only an unknown code ever prints bare.
+  function codeText(code, fallback) {
+    var ex = explainError(code);
+    if (ex) return ex[0];
+    return code || fallback || 'Something went wrong.';
+  }
+
   /* ----------------------------------------------------------------- settings */
 
   function applySettings(settings) {
@@ -313,7 +321,7 @@
     return send({ type: 'qs2_getSettings' }).then(function (response) {
       if (gen !== settingsGen) return; // a newer load/save owns the controls
       if (!response.ok) {
-        showResult(els.settingsResult, false, friendly(response.error) || response.error || 'Could not load settings.');
+        showResult(els.settingsResult, false, codeText(response.error, 'Could not load settings.'));
         return;
       }
       applySettings(response.settings || response);
@@ -658,6 +666,19 @@
         });
         item.appendChild(unlink);
       }
+      // Every scope row can be forgotten on this browser entirely: capture,
+      // queue, watermarks, device record, registry entries and parked removals
+      // for that account go; the server copy is untouched.
+      var forget = document.createElement('button');
+      forget.type = 'button';
+      forget.className = 'danger small';
+      forget.textContent = 'Forget this account here';
+      forget.setAttribute('aria-label',
+        'Forget ' + (scopeLabel(scope) || 'this account') + ' on this browser');
+      forget.addEventListener('click', function () {
+        forgetScope(scope);
+      });
+      item.appendChild(forget);
       els.scopeList.appendChild(item);
       [els.combineSrc, els.combineDst].forEach(function (select) {
         var opt = document.createElement('option');
@@ -724,7 +745,7 @@
           btn.disabled = true;
           send({ type: pair[1], deviceId: deviceId }).then(function (response) {
             if (!response.ok) {
-              showResult(els.combineResult, false, friendly(response.error) || response.error || 'Could not ' + pair[0].toLowerCase() + ' the parked device.');
+              showResult(els.combineResult, false, codeText(response.error, 'Could not ' + pair[0].toLowerCase() + ' the parked device.'));
               return;
             }
             showResult(els.combineResult, true, 'Parked device ' + (pair[0] === 'Retry' ? 'retried.' : 'forgotten.'));
@@ -769,7 +790,7 @@
             resume: pair[1], discard: !pair[1]
           }).then(function (response) {
             if (!response.ok) {
-              showResult(els.combineResult, false, friendly(response.error) || response.error || 'Could not ' + pair[0].toLowerCase() + ' the combine.');
+              showResult(els.combineResult, false, codeText(response.error, 'Could not ' + pair[0].toLowerCase() + ' the combine.'));
               return;
             }
             showResult(els.combineResult, true, 'Combine journal ' + (pair[0] === 'Resume' ? 'resumed.' : 'discarded.'));
@@ -798,7 +819,7 @@
     send({ type: 'qs2_previewCombine', srcSid: srcSid, dstSid: dstSid }).then(function (response) {
       if (!response.ok) {
         resetCombinePanel();
-        showResult(els.combineResult, false, friendly(response.error) || response.error || 'Combine preview failed.');
+        showResult(els.combineResult, false, codeText(response.error, 'Combine preview failed.'));
         return;
       }
       var plan = response.plan || response.preview || response;
@@ -827,7 +848,7 @@
     els.combineConfirm.disabled = true;
     send({ type: 'qs2_combineScopes', srcSid: previewPair.srcSid, dstSid: previewPair.dstSid, confirm: true }).then(function (response) {
       if (!response.ok) {
-        showResult(els.combineResult, false, friendly(response.error) || response.error || 'Combine failed.');
+        showResult(els.combineResult, false, codeText(response.error, 'Combine failed.'));
         els.combineConfirm.disabled = !els.combineUnderstand.checked;
         return;
       }
@@ -964,8 +985,9 @@
     send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
       doneStart();
       if (!response.ok) {
-        showResult(els.connectResult, false, friendly(response.error, response.retryAfterSeconds)
-          || (response.error || 'Could not start the challenge.'));
+        var exStart = explainError(response.error);
+        showResult(els.connectResult, false, exStart ? exStart[0]
+          : (friendly(response.error, response.retryAfterSeconds) || (response.error || 'Could not start the challenge.')));
         return;
       }
       var challenge = response.challenge || response;
@@ -1073,7 +1095,7 @@
     if (!window.confirm('Disconnect this browser from sync? Local ratings stay on this device.')) return;
     send({ type: 'qs2_disconnect' }).then(function (response) {
       if (!response.ok) {
-        showResult(els.connectResult, false, friendly(response.error) || response.error || 'Could not disconnect.');
+        showResult(els.connectResult, false, codeText(response.error, 'Could not disconnect.'));
         return;
       }
       showResult(els.connectResult, true, 'Disconnected.');
@@ -1091,7 +1113,7 @@
     send({ type: 'qs2_revokeDevice', deviceId: device.deviceId, account: device.account }).then(function (response) {
       if (!response.ok) {
         showResult(els.connectResult, false,
-          friendly(response.error) || response.error || 'Could not revoke the device.');
+          codeText(response.error, 'Could not revoke the device.'));
         return;
       }
       showResult(els.connectResult, true, 'That browser has been removed from sync.');
@@ -1113,10 +1135,28 @@
     send({ type: 'qs2_revokeDevice', deviceId: scope.deviceId, account: scope.sid }).then(function (response) {
       if (!response.ok) {
         showResult(els.connectResult, false,
-          friendly(response.error) || response.error || 'Could not unlink this browser.');
+          codeText(response.error, 'Could not unlink this browser.'));
         return;
       }
       showResult(els.connectResult, true, label + ' has been unlinked from this browser.');
+      return loadStatus();
+    });
+  }
+
+  // Drop an account from this browser entirely: capture, queue, watermarks,
+  // device record, registry entries and parked removals for that scope go;
+  // the server copy and every other account are untouched.
+  function forgetScope(scope) {
+    var label = scopeLabel(scope) || 'This account';
+    var confirmation = 'Forget ' + label + ' on this browser? Its saved ratings, waiting changes, device record and registry entries for this account are dropped from this browser. ' +
+      label + "'s account stays untouched on the server and on every other browser, and nothing here can be undone without an export file.";
+    if (!window.confirm(confirmation)) return;
+    send({ type: 'qs2_forgetScope', account: scope.sid }).then(function (response) {
+      if (!response.ok) {
+        showResult(els.connectResult, false, codeText(response.error, 'Could not forget this account.'));
+        return;
+      }
+      showResult(els.connectResult, true, label + ' has been forgotten on this browser.');
       return loadStatus();
     });
   }

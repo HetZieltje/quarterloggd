@@ -1343,6 +1343,38 @@
       }
       return games.length;
     }
+    // Drop every local record for one account scope: capture, queue,
+    // watermarks, migrated flag, device record, active pointer, pending
+    // challenge, alias and registry-index entries, and parked removals naming
+    // it. The server copy and every other account are untouched.
+    async function forgetScope(account) {
+      let wiped = 0;
+      let dropped = 0;
+      await withRegistryLock(async function () {
+        const all = await get(null);
+        wiped = await wipeCaptureForAccount(all, account);
+        // The apply marker counts as an account key for scope listing, so a
+        // forgotten scope must drop it too or the row never leaves the list.
+        const removals = [lastPullKey(account), migratedKey(account), applyKey(account)];
+        Object.keys(all).forEach(function (k) {
+          if (k.indexOf(SCOPE_PREFIX) === 0) {
+            const a = normalizeAliasEntry(all[k]);
+            if (a && a.sid === account) removals.push(k);
+          } else if (k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
+            const e = normalizeAliasEntry(all[k]);
+            if (e && e.sid === account) removals.push(k);
+          } else if (k.indexOf(RETIRED_PREFIX) === 0) {
+            const park = all[k];
+            const rec = (park && park.record) || {};
+            if ((park && park.sid === account) || rec.username === account) removals.push(k);
+          }
+        });
+        await remove(removals);
+        dropped = removals.length;
+      });
+      const rec = await clearBindingLocal(account);
+      return { wiped: wiped, dropped: dropped + (rec ? 1 : 0) };
+    }
     // Every account holding local capture data - bound or local-only - with
     // a display name where resolvable (device, then alias, then index, then
     // the decoded sid) plus stars/queue counts for the options list.
@@ -2510,6 +2542,7 @@
       removePark: removePark,
       updateParkAttempt: updateParkAttempt,
       clearBindingLocal: clearBindingLocal,
+      forgetScope: forgetScope,
       ensureScopeRegistry: ensureScopeRegistry,
       previewCombine: previewCombine,
       executeCombine: executeCombine,

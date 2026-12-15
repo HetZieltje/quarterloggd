@@ -183,6 +183,7 @@ function bootOptions(opts) {
         ratings: [{ gameId: '111', stars: 4, updatedAt: 1000 }],
       };
       case 'qs2_import': return fixtures.importResponse || { ok: true, imported: 0, groups: [] };
+      case 'qs2_forgetScope': return fixtures.forgetScopeResponse || { ok: true, wiped: 0, dropped: 0 };
       case 'qs2_startChallenge': return fixtures.startResponse || {
         ok: true, challenge: { token: 'TOK-OPTS-1', expiresAt: Date.now() + 900000 },
       };
@@ -807,9 +808,10 @@ test('options unlink button shows only on connected account rows and unlinks wit
   assert.equal(rows.length, 2);
   const aliceBtns = rows[0].querySelectorAll('button');
   const bobBtns = rows[1].querySelectorAll('button');
-  assert.equal(aliceBtns.length, 1);
+  assert.equal(aliceBtns.length, 2);
   assert.equal(aliceBtns[0].textContent, 'Unlink from this browser');
-  assert.equal(bobBtns.length, 0);
+  assert.equal(bobBtns.length, 1);
+  assert.equal(bobBtns[0].textContent, 'Forget this account here');
   assert.match(rows[0].textContent, /connected for backup/);
   assert.doesNotMatch(rows[1].textContent, /connected for backup/);
 
@@ -828,6 +830,64 @@ test('options unlink button shows only on connected account rows and unlinks wit
 });
 
 /* ---------------------------------------------------------- options: delete */
+
+test('options scope rows carry a forget control that drops the account from this browser', async function () {
+  let answer = false;
+  const ctx = bootOptions({
+    fixtures: {
+      status: baseStatus({
+        scopes: [
+          { sid: 'Alice', usernameHint: 'Alice', deviceId: 'dev1234567890', stars: 3, queuedLive: 0 },
+          { sid: 'Bob', usernameHint: 'Bob', deviceId: null, stars: 0, queuedLive: 0 },
+        ],
+      }),
+    },
+    bootOptions: { confirm: function () { return answer; } },
+  });
+  await flush();
+  const rows = ctx.els['scope-list'].querySelectorAll('li.device');
+  assert.equal(rows.length, 2);
+  const aliceBtns = rows[0].querySelectorAll('button');
+  const bobBtns = rows[1].querySelectorAll('button');
+  // Connected row: unlink + forget; leftover row: forget only.
+  assert.equal(aliceBtns.length, 2);
+  assert.equal(bobBtns.length, 1);
+  assert.equal(bobBtns[0].textContent, 'Forget this account here');
+  bobBtns[0].click();
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_forgetScope').length, 0);
+  answer = true;
+  bobBtns[0].click();
+  await flush();
+  const forgot = callsOf(ctx.chrome, 'qs2_forgetScope');
+  assert.equal(forgot.length, 1);
+  assert.equal(forgot[0].account, 'Bob');
+  assert.match(ctx.els['connect-result'].textContent, /forgotten on this browser/);
+});
+
+test('options parked retry failure reads as a plain sentence, never the raw code', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      status: baseStatus({
+        parks: [{
+          deviceId: 'dev1234567890', sid: 'Alice', attempts: 1,
+          lastError: 'invalid_signature',
+          record: { username: 'Alice', deviceId: 'dev1234567890' },
+        }],
+      }),
+    },
+    override: function (msg) {
+      if (msg.type === 'qs2_retryParkedRevoke') return { ok: false, error: 'invalid_signature' };
+      return undefined;
+    },
+  });
+  await flush();
+  const retry = ctx.els['park-list'].querySelectorAll('button')[0];
+  retry.click();
+  await flush();
+  assert.match(ctx.els['combine-result'].textContent, /did not recognise/);
+  assert.doesNotMatch(ctx.els['combine-result'].textContent, /invalid_signature/);
+});
 
 test('options connect steps link straight to Backloggd in a new tab', function () {
   const fs = require('node:fs');

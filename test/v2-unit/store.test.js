@@ -33,6 +33,27 @@ test('settings patch keeps the verbose-debug flag across saves and reads', async
   assert.equal(settings.verboseDebug, false);
 });
 
+test('forgetScope drops every local record for one account and leaves others alone', async function () {
+  const rig = createRig();
+  await rig.store.apply('Alice', '111', 4, { updatedAt: 10, deviceId: null, syncedAt: null });
+  await rig.store.apply('Bob', '222', 3, { updatedAt: 10, deviceId: null, syncedAt: null });
+  await rig.store.setDevice('Alice', {
+    userId: 1, username: 'Alice', deviceId: 'devA',
+    serverUrl: 'https://qs-sync.qs-sync.workers.dev', boundAt: 1,
+  });
+  await rig.store.setLastPullAt('Alice', 999);
+  const result = await rig.store.forgetScope('Alice');
+  assert.equal(result.wiped, 1);
+  // Watermarks and the migrated flag are always in the removal list.
+  assert.ok(result.dropped >= 2);
+  const scopes = await rig.store.listScopes();
+  assert.equal(scopes.length, 1);
+  assert.equal(scopes[0].sid, 'Bob');
+  assert.equal(scopes[0].stars, 1);
+  const dev = await rig.store.getDevice('Alice');
+  assert.equal(dev, null);
+});
+
 test('settings patch merges and rejects junk', async function () {
   const rig = createRig();
   let settings = await rig.store.updateSettings({ storageMode: 'sync', showOthers: false });

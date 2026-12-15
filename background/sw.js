@@ -7,6 +7,7 @@
 //   qs2_disconnect, qs2_revokeDevice {deviceId}, qs2_export {accounts?},
 //   qs2_import {text, accounts?}, qs2_listExportScopes,
 //   qs2_deleteAllRatings, qs2_deleteAccountRatings {account},
+//   qs2_forgetScope {account},
 //   qs2_getProfileRatings {username},
 //   qs2_pollList {token}, qs2_verifyPowBegin {token, carrier?},
 //   qs2_verifyPowSolve {randomData, difficulty},
@@ -676,6 +677,15 @@
     return { ok: true, deleted: deleted };
   }
 
+  async function forgetScope(msg) {
+    const account = msg && msg.account;
+    if (typeof account !== 'string' || !account || account.length > 160) {
+      return { ok: false, error: 'invalid_account' };
+    }
+    const result = await store.forgetScope(account);
+    return { ok: true, wiped: result.wiped, dropped: result.dropped };
+  }
+
   function validExportUserId(v) {
     if (typeof v === 'boolean' || v === null || v === undefined) return null;
     const n = Number(v);
@@ -1284,6 +1294,7 @@
         case 'qs2_revokeDevice': return await revokeDevice(msg);
         case 'qs2_deleteAllRatings': return await deleteAllRatings();
         case 'qs2_deleteAccountRatings': return await deleteAccountRatings(msg);
+        case 'qs2_forgetScope': return await forgetScope(msg);
         case 'qs2_export': return await exportRatings(msg);
         case 'qs2_listExportScopes': return await listExportScopes();
         case 'qs2_import': return await importRatings(msg);
