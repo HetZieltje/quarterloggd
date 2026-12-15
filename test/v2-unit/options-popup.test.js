@@ -25,6 +25,7 @@ const OPTIONS_SRC = script('options.js');
 const POPUP_SRC = script('popup.js');
 const EXPORT_SRC = script('options/export-core.js');
 const FLOW_SRC = script('options/connect-flow.js');
+const ERRORS_SRC = script('options/error-copy.js');
 
 const flush = dom.flush;
 const callsOf = dom.callsOfType;
@@ -204,7 +205,7 @@ function bootOptions(opts) {
   const page = dom.bootPage(Object.assign({
     document: made.document,
     chrome: chrome,
-    scripts: o.withoutExportCore ? [FLOW_SRC, OPTIONS_SRC] : [EXPORT_SRC, FLOW_SRC, OPTIONS_SRC],
+    scripts: o.withoutExportCore ? [FLOW_SRC, ERRORS_SRC, OPTIONS_SRC] : [EXPORT_SRC, FLOW_SRC, ERRORS_SRC, OPTIONS_SRC],
   }, o.bootOptions || {}));
   return Object.assign({ els: made.els, document: made.document, chrome: chrome, fixtures: fixtures }, page);
 }
@@ -269,7 +270,7 @@ function bootPopup(opts) {
   const page = dom.bootPage(Object.assign({
     document: made.document,
     chrome: chrome,
-    scripts: [FLOW_SRC, POPUP_SRC],
+    scripts: [FLOW_SRC, ERRORS_SRC, POPUP_SRC],
   }, o.bootOptions || {}));
   return Object.assign({ els: made.els, document: made.document, chrome: chrome, fixtures: fixtures }, page);
 }
@@ -1420,4 +1421,58 @@ test('popup open-site and open-options buttons reach chrome.tabs / runtime', asy
   assertDeep(ctx.chrome._calls.tabsCreate, [{ url: 'https://backloggd.com/' }]);
   ctx.els['pp-open-options'].click();
   assert.equal(ctx.chrome._calls.openOptionsPage, 1);
+});
+
+/* -------------------------------------------------- shared error copy module */
+
+test('shared error copy: a known code never prints raw on either page', async function () {
+  const optsCtx = bootOptions({
+    fixtures: { status: baseStatus({ boundUser: 'Alice', lastError: 'invalid_signature' }) },
+  });
+  await flush();
+  assert.match(optsCtx.els['status-error'].textContent, /did not recognise this browser's signature/);
+  assert.doesNotMatch(optsCtx.els['status-error'].textContent, /invalid_signature/);
+  assert.match(optsCtx.els['status-attention'].textContent, /did not recognise/);
+  assert.doesNotMatch(optsCtx.els['status-attention'].textContent, /invalid_signature/);
+
+  const popCtx = bootPopup({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: popupConnectedStatus('Alice', { lastError: 'invalid_token' }),
+    },
+  });
+  await flush();
+  assert.equal(popCtx.els['pp-last-error'].textContent,
+    'Last sync error: The token is malformed - start the challenge again.');
+  assert.doesNotMatch(popCtx.els['pp-last-error'].textContent, /invalid_token/);
+});
+
+test('shared error copy: options and popup share friendly wording and keep their explain layer apart', async function () {
+  const optCopy = bootOptions({}).sandbox.BGDQSErrors;
+  const popCopy = bootPopup({}).sandbox.BGDQSErrors;
+  assert.ok(optCopy, 'options page exposes BGDQSErrors');
+  assert.ok(popCopy, 'popup exposes BGDQSErrors');
+  // Where the wordings always agreed (both pages delegate to the connect-flow
+  // mapper), the shared module resolves a code identically on either page,
+  // and the options explain layer falls through to that same headline.
+  assert.equal(optCopy.friendly('invalid_token'), popCopy.friendly('invalid_token'));
+  assert.equal(optCopy.friendly('invalid_token'), 'The token is malformed - start the challenge again.');
+  assert.equal(optCopy.explainError('invalid_token')[0], optCopy.friendly('invalid_token'));
+  // The popup opts pass-through (carrier/hasToken) is preserved byte-identical.
+  assert.match(popCopy.friendly('token_not_found', undefined, { carrier: 'bio' }), /in your bio yet/);
+  assert.match(popCopy.friendly('token_not_found', undefined, { carrier: 'list' }), /list titled with the token yet/);
+  // Where they differ today - codes the options ERROR_MESSAGES table owns -
+  // the options headline and the popup friendly line stay exactly as they
+  // were, mechanism unified but wording untouched.
+  assert.equal(optCopy.explainError('rate_limited')[0], 'The server is asking us to slow down for a moment.');
+  assert.equal(popCopy.friendly('rate_limited'), 'The server is limiting new tokens right now.');
+  assert.equal(optCopy.explainError('queue_full')[0], 'Too many changes are waiting to be sent.');
+  assert.equal(popCopy.friendly('queue_full'),
+    'The sync queue is full - changes stay saved on this device and push once it drains.');
+  // codeText: known code -> headline, unknown code -> raw, empty -> fallback.
+  assert.match(optCopy.codeText('invalid_signature', 'Fallback sentence.'),
+    /did not recognise this browser's signature/);
+  assert.equal(optCopy.codeText('totally_unknown_code', 'Fallback sentence.'), 'totally_unknown_code');
+  assert.equal(optCopy.codeText('', 'Fallback sentence.'), 'Fallback sentence.');
+  assert.equal(optCopy.friendly('totally_unknown_code'), null);
 });

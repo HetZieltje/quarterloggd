@@ -185,6 +185,29 @@ test('registry lock: caller-holds bind inside withRegistryLock completes; intern
   assert.equal((await rig.store.listParked()).length, 1);
 });
 
+test('v2-keys exports the same constants and key strings the store re-exports', function () {
+  const QS2Keys = require('../../background/v2-keys.js');
+  const QS2Devices = require('../../background/v2-devices.js');
+  assert.equal(QS2Keys.PREFIX, 'bgd_qs2_');
+  assert.equal(QS2Keys.SETTINGS_KEY, QS2Store.SETTINGS_KEY);
+  assert.equal(QS2Keys.PENDING_KEY, QS2Store.PENDING_KEY);
+  assert.equal(QS2Keys.metaKey('acct', '111'), 'bgd_qs2_meta_acct_111');
+  assert.equal(QS2Keys.devKey('acct'), 'bgd_qs2_dev_acct');
+  assert.equal(QS2Keys.retiredKey('dev1'), 'bgd_qs2_retired_dev1');
+  assert.deepEqual(QS2Keys.parseAccountKey('bgd_qs2_queue_acct'),
+    { family: 'queue', account: 'acct' });
+  // pickRemovalSigner: same userId+serverUrl survivor, never the parked id.
+  const park = { deviceId: 'parked1', record: { userId: 7, serverUrl: 'https://s', deviceId: 'parked1' } };
+  const devices = [
+    { deviceId: 'parked1', userId: 7, serverUrl: 'https://s' },
+    { deviceId: 'other1', userId: 8, serverUrl: 'https://s' },
+    { deviceId: 'live123', userId: '7', serverUrl: 'https://s' },
+  ];
+  assert.equal(QS2Devices.pickRemovalSigner(park, devices).deviceId, 'live123');
+  assert.equal(QS2Devices.pickRemovalSigner(park, devices.slice(0, 2)), null);
+  assert.equal(QS2Devices.pickRemovalSigner(null, devices), null);
+});
+
 test('stale apply markers do not suppress a later real edit', async function () {
   const rig = createRig();
   await rig.store.apply('acct', '111', 4.25, { updatedAt: 10, deviceId: 'd1', syncedAt: 10 });

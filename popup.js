@@ -199,10 +199,12 @@
     return null;
   }
 
+  // Error wording lives in options/error-copy.js, shared with options.js:
+  // friendly() is the connect-flow step mapper (null for codes it does not
+  // know, so unknown codes keep printing raw here exactly as before).
   function friendly(error, retryAfterSeconds, opts) {
-    var flow = self.BGDQSConnectFlow;
-    if (flow && flow.friendlyError) return flow.friendlyError(error, retryAfterSeconds, opts);
-    return null;
+    var copy = self.BGDQSErrors;
+    return copy ? copy.friendly(error, retryAfterSeconds, opts) : null;
   }
 
   function isDiscarded(token) {

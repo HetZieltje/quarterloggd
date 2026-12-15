@@ -234,54 +234,22 @@
     return text.length > 14 ? text.slice(0, 6) + '...' + text.slice(-4) : text;
   }
 
-  // Raw server error codes read like log lines; translate the ones a user
-  // can act on (shared wording with the popup via options/connect-flow.js).
+  // Error wording lives in options/error-copy.js, shared with popup.js:
+  // friendly() is the connect-flow step mapper (null for codes it does not
+  // know), explainError() the plain-language map, codeText() the result-line
+  // text. Call-time lookup keeps a missing module degrading to the previous
+  // null/fallback behavior instead of throwing.
   function friendly(error, retryAfterSeconds, opts) {
-    var flow = self.BGDQSConnectFlow;
-    if (flow && flow.friendlyError) return flow.friendlyError(error, retryAfterSeconds, opts);
-    return null;
+    var copy = self.BGDQSErrors;
+    return copy ? copy.friendly(error, retryAfterSeconds, opts) : null;
   }
-
-  // Plain-language map for sync/status errors: {what happened, what to do next}.
-  // The raw code is never the headline; it stays only in the Advanced tile
-  // fallback for unrecognised codes and in the diagnostic log.
-  var ERROR_MESSAGES = {
-    invalid_signature: ['The server did not recognise this browser\'s signature. Either the extension and the sync server have drifted apart, or this browser\'s signing key no longer matches the server\'s copy of this device record.', 'Reload the extension at chrome://extensions, or reconnect this browser below to register a fresh key.'],
-    device_revoked: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
-    revoked_device: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
-    unknown_device: ['The server does not know this browser, so it refused the request.', 'Reconnect this browser below.'],
-    save_boom: ['Your settings could not be saved.', 'Change the setting again. If it keeps failing, reload the extension at chrome://extensions.'],
-    invalid_verbose_debug: ['The diagnostic setting could not be saved.', 'Turn it off and on again, or reload the extension at chrome://extensions.'],
-    queue_full: ['Too many changes are waiting to be sent.', 'Your ratings stay saved on this browser. Leave sync on and they will send when the backlog clears.'],
-    ratings_guard: ['The server sent more ratings than expected, so this fetch stopped safely.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
-    rate_limited: ['The server is asking us to slow down for a moment.', 'Wait a minute, then choose "Check sync status again" above.'],
-    http_503: ['The sync server is temporarily unavailable.', 'Wait a moment, then choose "Check sync status again" above.'],
-    not_bound: ['This browser is not connected to a sync account yet.', 'Connect this browser above.'],
-    worker_down: ['Quarterloggd could not finish checking your sync status.', 'Choose "Check sync status again" above. If it keeps failing, reload the extension at chrome://extensions.'],
-    fetch_unavailable: ['This browser could not reach the sync server.', 'Check your internet connection, then choose "Check sync status again" above.'],
-    pull_failed: ['Your latest ratings could not be fetched.', 'Check your internet connection, then choose "Check sync status again" above.'],
-    push_failed: ['Your latest changes could not be sent.', 'Your ratings stay saved on this browser. Check your connection, then choose "Check sync status again" above.'],
-    drain_failed: ['Waiting changes could not be sent.', 'Your ratings stay saved on this browser. Check your connection, then choose "Check sync status again" above.'],
-    retry_failed: ['Sync could not be retried.', 'Check your internet connection, then choose "Check sync status again" above.'],
-    sync_failed: ['Sync ran into a problem.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
-    revoke_failed: ['That browser could not be removed.', 'Check your connection and try again.'],
-    disconnect_revoke_failed: ['This browser could not be removed from the sync account on the server.', 'The removal is parked; you can finish or forget it under Advanced, or reconnect this browser for the account so the removal finishes signed by the fresh key.']
-  };
   function explainError(error) {
-    var code = String(error || '');
-    if (ERROR_MESSAGES[code]) return ERROR_MESSAGES[code];
-    var flowText = friendly(code);
-    if (flowText) return [flowText, ''];
-    if (/failed to fetch|network error|fetch/i.test(code)) return ['Could not reach the sync server.', 'Check your internet connection, then choose "Check sync status again" above.'];
-    if (code.indexOf('http_') === 0) return ['The sync server returned an error.', 'Wait a moment, then choose "Check sync status again" above.'];
-    return null;
+    var copy = self.BGDQSErrors;
+    return copy ? copy.explainError(error) : null;
   }
-
-  // Result lines for service-worker failures: a known code reads as its plain
-  // headline, and only an unknown code ever prints bare.
   function codeText(code, fallback) {
-    var ex = explainError(code);
-    if (ex) return ex[0];
+    var copy = self.BGDQSErrors;
+    if (copy) return copy.codeText(code, fallback);
     return code || fallback || 'Something went wrong.';
   }
 
