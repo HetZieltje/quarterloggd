@@ -35,6 +35,15 @@
 
 ### Fixed
 
+- (2.7.10) Reconnecting now finishes the parked removal that reconnecting was
+  supposed to enable: the server lets any bound device of a user revoke
+  another, so the fresh device signs the old removal away at bind time, the
+  boot retry signs with a surviving device instead of the lost key, and the
+  disconnect banner clears with the last park it was about (also when the
+  last park is retried or forgotten). The banner's next step names the two
+  real exits instead of promising an automatic retry that key drift can
+  never satisfy.
+
 - (2.7.9) A parked removal whose retry failed with invalid_signature stops
   retrying by itself. That failure means key drift - the server holds a public
   key for that device id which this browser's signing key no longer matches -

@@ -349,6 +349,20 @@
         }
       } catch (_) { /* park stays for retry */ }
     }
+    // A reconnect registers a fresh key under a new device id, and the server
+    // lets any bound device of a user revoke another, so removals parked for
+    // this identity - including the one whose signing key was lost - can now
+    // be finished signed by the new device.
+    await finishParksForIdentity(userId, pending.serverUrl,
+      { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
+      claimed.supersededParkedId);
+    // The disconnect banner describes the finished disconnect event; a fresh
+    // bind supersedes it, so clear the stale failure and let the parks box
+    // carry any removal that is still unfinished.
+    const boundSettings = await store.getSettings();
+    if (boundSettings && boundSettings.lastError === 'disconnect_revoke_failed') {
+      await store.setLastError(null);
+    }
     if (settings.storageMode === 'sync') await engine.enableSync();
     return { ok: true, username: username, userId: userId, account: account };
   }
@@ -1197,6 +1211,39 @@
     }
   }
 
+  // Finish parked removals for one identity signed by a surviving device: the
+  // server lets any bound device of a user revoke another, so after a
+  // reconnect the fresh device completes removals the lost key never could.
+  // Best-effort per park; a failure leaves the park for retry.
+  async function finishParksForIdentity(userId, serverUrl, signer, skipDeviceId) {
+    if (typeof store.listParked !== 'function') return;
+    const parks = await store.listParked();
+    for (let i = 0; i < (parks || []).length; i++) {
+      const rec = (parks[i] && parks[i].record) || {};
+      if (!rec.deviceId || rec.deviceId === skipDeviceId) continue;
+      if (Number(rec.userId) !== Number(userId)) continue;
+      if (rec.serverUrl && serverUrl && rec.serverUrl !== serverUrl) continue;
+      try {
+        const res = await engine.signedRequest(signer, 'DELETE',
+          '/v1/devices/' + encodeURIComponent(rec.deviceId));
+        const alreadyDead = res && res.status === 401 && res.json &&
+          (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
+        if ((res && res.ok) || alreadyDead) await store.removePark(rec.deviceId);
+      } catch (_) { /* park stays for retry */ }
+    }
+  }
+
+  // The disconnect banner describes one finished disconnect event; once no
+  // removal is parked any more it would be a lie, so drop it with the last
+  // park it was about.
+  async function clearDisconnectBannerIfQuiet() {
+    if (typeof store.listParked !== 'function') return;
+    const parks = await store.listParked();
+    if (parks && parks.length) return;
+    const st = await store.getSettings();
+    if (st && st.lastError === 'disconnect_revoke_failed') await store.setLastError(null);
+  }
+
   async function retryParkedRevoke(msg) {
     const deviceId = msg && msg.deviceId;
     if (typeof deviceId !== 'string' || !deviceId || typeof store.listParked !== 'function') {
@@ -1205,16 +1252,14 @@
     const parks = await store.listParked();
     const park = parks.find(function (pk) { return pk.deviceId === deviceId; }) || null;
     if (!park || !park.record) return { ok: false, error: 'not_bound' };
-    let signer = null;
-    if (park.reason === 'disconnect') signer = park.record;
-    else {
-      const devices = await store.listDevices();
-      signer = devices.filter(function (d) {
-        return Number(d.userId) === Number(park.record.userId) &&
-          d.serverUrl === park.record.serverUrl && d.deviceId !== deviceId;
-      })[0] || null;
-    }
-    if (!signer) return { ok: false, error: 'not_bound' };
+    // A surviving device of the same identity can finish the removal even
+    // when the parked device's own key is gone: the server lets any bound
+    // device of a user revoke another. The parked record is the last resort.
+    const devices = await store.listDevices();
+    const signer = devices.filter(function (d) {
+      return Number(d.userId) === Number(park.record.userId) &&
+        d.serverUrl === park.record.serverUrl && d.deviceId !== deviceId;
+    })[0] || park.record;
     const res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId));
     const alreadyDead = res && res.status === 401 && res.json &&
       (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
@@ -1225,6 +1270,7 @@
       return { ok: false, error: apiError(res, 'revoke_failed') };
     }
     if (typeof store.removePark === 'function') await store.removePark(deviceId);
+    await clearDisconnectBannerIfQuiet();
     return { ok: true };
   }
 
@@ -1234,6 +1280,7 @@
       return { ok: false, error: 'invalid_device_id' };
     }
     await store.removePark(deviceId);
+    await clearDisconnectBannerIfQuiet();
     return { ok: true };
   }
 
@@ -1396,14 +1443,22 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
       (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
     if ((res && res.ok) || alreadyDead) await store.removePark(record.deviceId);
   }
-  registryReady.then(function () { return store.listParked(); }).then(function (parks) {
+  registryReady.then(async function () {
+    const parks = await store.listParked();
+    const devices = await store.listDevices();
     (parks || []).forEach(function (park) {
-      // A key-drifted removal can never succeed by retrying: the server holds
-      // a public key for this device id that this browser's signing key no
-      // longer matches, so every attempt burns a signed request and fails the
-      // same way. Leave it for the user to reconnect (which registers a fresh
-      // key under a new device id) or Forget.
-      if (park && park.lastError === 'invalid_signature') return;
+      const rec = (park && park.record) || {};
+      const survivor = devices.some(function (d) {
+        return Number(d.userId) === Number(rec.userId) &&
+          d.serverUrl === rec.serverUrl && d.deviceId !== park.deviceId;
+      });
+      // A key-drifted removal with no surviving device can never succeed by
+      // retrying: the server holds a public key for this device id that this
+      // browser's signing key no longer matches, so every attempt burns a
+      // signed request and fails the same way. With a survivor the retry
+      // signs with the survivor and can finish, so only the hopeless ones are
+      // left for the user to reconnect or Forget.
+      if (park && park.lastError === 'invalid_signature' && !survivor) return;
       retryParkedRevoke(park).catch(function () {});
     });
   }).catch(function () {});

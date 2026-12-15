@@ -265,7 +265,7 @@
     retry_failed: ['Sync could not be retried.', 'Check your internet connection, then choose "Check sync status again" above.'],
     sync_failed: ['Sync ran into a problem.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
     revoke_failed: ['That browser could not be removed.', 'Check your connection and try again.'],
-    disconnect_revoke_failed: ['This browser could not be removed from the sync account on the server.', 'The removal is parked and retried automatically; you can finish or forget it under Advanced, or check your connection and disconnect again.']
+    disconnect_revoke_failed: ['This browser could not be removed from the sync account on the server.', 'The removal is parked; you can finish or forget it under Advanced, or reconnect this browser for the account so the removal finishes signed by the fresh key.']
   };
   function explainError(error) {
     var code = String(error || '');

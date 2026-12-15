@@ -944,6 +944,11 @@ test('options explains the parked disconnect revoke failure in plain language', 
   await flush();
   assert.match(ctx.els['status-attention'].textContent, /could not be removed from the sync account/);
   assert.doesNotMatch(ctx.els['status-attention'].textContent, /disconnect_revoke_failed/);
+  // The next step names the two real exits instead of promising a retry that
+  // key drift can never satisfy.
+  assert.match(ctx.els['status-attention'].textContent, /under Advanced/);
+  assert.match(ctx.els['status-attention'].textContent, /reconnect this browser for the account/);
+  assert.doesNotMatch(ctx.els['status-attention'].textContent, /retried automatically/);
 });
 
 test('options per-account and global delete rows send the right messages', async function () {
