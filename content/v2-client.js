@@ -46,6 +46,10 @@
   // isolated-world array). A missing object means nothing to paint with:
   // every render path degrades to "page looks exactly like V1".
   const geom = window.__bgdQSGeometry;
+  // The shared histogram treatment (content/qs-histogram.js, in the
+  // isolated-world array before this file). A missing object means the
+  // foreign-profile histogram stays native, like the geometry above.
+  const hist = window.__bgdQSHistogram;
 
   // gameId -> clamped stars for the CURRENT profile; null until the SW answers.
   let fetched = null;
@@ -522,19 +526,6 @@
   // Quarters painted by the latest renderGraph pass (the load() console line
   // reports this count; observer re-passes keep it current).
   let graphQuarters = 0;
-  // Hover fallback cache: the visible tippy content node found by the last
-  // full-document scan, reused for 250 ms so a drag across the chart costs
-  // one scan per tooltip settle instead of one per mousemove (see the
-  // findContent fallback in renderGraph). Only a found, still-connected
-  // node is cached; a miss always rescans.
-  let tipContentCache = null;
-  let tipContentCacheAt = 0;
-  // Compare-before-write for histogram bar styles: an unchanged value
-  // performs no CSSOM write, so the style observer settles instead of
-  // seeing our own repaint as a fresh mutation batch.
-  function setBarStyle(el, prop, value) {
-    if (el.style[prop] !== value) el.style[prop] = value;
-  }
 
   // The page user's own rating-view columns inside the histogram widget - the
   // V1 personalColumns rule keyed on the PAGE user instead of the signed-in
@@ -603,217 +594,11 @@
         qc[sq]--; qc[tq]++;
       }
     });
-    // Scale by the largest DISPLAYED quarter count, i.e. after the moves
-    // above (the V1 v1.13.37 rule: the peak quarter bar fills the widget
-    // exactly like the native single-bar histogram; no bar can overflow).
-    const max = Math.max(1, ...qc.slice(1));
-    let painted = 0;
-    cols.forEach(col => {
-      const a = col.querySelector('a[href]');
-      const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
-      const n = m ? parseInt(m[1], 10) : 0;
-      if (n < 1 || n > 10) return;
-      a.__qsQc = qc; // current snapshot for the hover handler
-      a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
-      let bars = [...a.querySelectorAll('.bar-h')];
-      // Undo contract (same rule as data-qs-server-rating on rows): preserve
-      // the native first-bar shape before the first treatment write. Node
-      // properties - the nodes live and die with the document and Turbo
-      // restores neither properties nor listeners.
-      if (!a.__qsGraphSeed && bars[0]) {
-        a.__qsGraphSeed = {
-          height: bars[0].style.height || '',
-          empty: bars[0].classList.contains('empty'),
-          width: bars[0].style.width || '',
-          left: bars[0].style.left || '',
-        };
-      }
-      if (bars.length < 2) {
-        // second bar in the SAME native style (same class, same look)
-        const b2 = document.createElement('div');
-        b2.className = 'bar-h empty';
-        a.appendChild(b2);
-        bars = [...a.querySelectorAll('.bar-h')];
-      }
-      if (!bars[0] || !bars[1]) {
-        // Malformed column (no native bars to treat): leave it untouched
-        // instead of throwing out of the whole render pass.
-        a.removeAttribute('data-qs-quarters');
-        delete a.__qsQc;
-        delete a.__qsGraphSeed;
-        return;
-      }
-      // The lowest column holds only ONE real quarter (0.5): its lower slot
-      // (0.25) is never a rating. Put the 0.5 bar on the LEFT half so it sits
-      // flush at the column's left edge like stock's first bar, and leave the
-      // dead 0.25 slot on the right - the user caught the empty space to the
-      // LEFT of the 0.5 bar while it sat on the right half.
-      const qis = n === 1 ? [2, 1] : [2 * n - 1, 2 * n];
-      qis.forEach((qi, idx) => {
-        const bar = bars[idx];
-        if (!bar) return;
-        const c = qc[qi] || 0;
-        if (c > 0) painted++;
-        setBarStyle(bar, 'height', (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%');
-        bar.classList.toggle('empty', c === 0);
-      });
-      // Side-by-side geometry: the site's .bar-h is absolutely positioned at
-      // the full column width, so two bars left at the native shape stack on
-      // top of each other and the column reads as ONE bar (the user caught
-      // this by eye on the live page: a "10 bar histogram" of 20 nodes).
-      // Split the column in half - left quarter on the left half, right
-      // quarter on the right half - matching the hover hitbox's half split.
-      setBarStyle(bars[0], 'display', '');
-      // Pixel-exact quarter bars (v2.7.11): every bar is exactly 8 px wide and
-      // centred in its half-slot, so adjacent bars rasterise identically no
-      // matter how the widget width divides across the columns; the seam
-      // inside a column and between columns is the same 0.5*share - 8 px.
-      // The clamp keeps the bars apart when a very narrow widget leaves a
-      // half-slot under 10 px. Equal column shares come from qs-eq-col.
-      setBarStyle(bars[0], 'width', 'min(8px, calc(50% - 2px))');
-      setBarStyle(bars[0], 'left', 'calc(25% - 4px)');
-      setBarStyle(bars[1], 'width', 'min(8px, calc(50% - 2px))');
-      setBarStyle(bars[1], 'left', 'calc(75% - 4px)');
-      // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
-      // slot is never a rating). Its dead half used to reserve a whole
-      // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
-      // showed three bars with a hole between them (the user caught the open
-      // space on the axis for no reason). The lowest column now shrinks to
-      // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar is the
-      // same 8 px centred in the half column, and the dead slot stops
-      // reserving space - 0.5, 0.75 and 1.0 read as three contiguous bars
-      // with the normal seams between them.
-      col.classList.add('qs-eq-col');
-      if (n === 1) {
-        col.classList.add('qs-half-col');
-        // The half column's single 0.5 bar is the same 8 px centred in the
-        // half column, so 0.5 / 0.75 / 1.0 read as contiguous equal bars.
-        setBarStyle(bars[0], 'width', 'min(8px, calc(100% - 2px))');
-        setBarStyle(bars[0], 'left', 'calc(50% - 4px)');
-        setBarStyle(bars[1], 'width', '0');
-      } else {
-        col.classList.remove('qs-half-col');
-      }
-      // The hitbox is the FULL-HEIGHT anchor, like the native bars: the
-      // pointer's x position picks the quarter (left half = lower, right half
-      // = upper), so hovering anywhere in the column always matches a bar and
-      // stale text cannot stick (V1 v1.7.5 rule).
-      if (!a.__qsTipWired) {
-        // A node PROPERTY, not a data attribute: Turbo's page cache restores
-        // attributes but not listeners, so an attribute guard would leave
-        // restored anchors permanently unwired (V1 v1.9.3 rule).
-        a.__qsTipWired = true;
-        const onMove = ev => {
-          const rect = a.getBoundingClientRect();
-          if (rect.width <= 0) return;
-          const qiRaw = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
-          // 0.25 is no longer a rating - the lowest slot reads 0.5 (V1 rule).
-          const qi = Math.max(2, qiRaw);
-          // The hover colour follows the pointer's x (which half of the column) at
-          // ANY y - stock lights the bar from the column hover, not just over the
-          // painted rectangle. This full-height mousemove already picks the quarter
-          // from x; drive the colour from the same spot so a short bar lights up
-          // anywhere in its half-column.
-          // The lowest column's single 0.5 bar lives on the LEFT half, so any
-          // pointer x in that column lights bars[0].
-          const hoverIdx = n === 1 ? 0 : Math.min(1, Math.max(0, qi - (2 * n - 1)));
-          bars[0].classList.toggle('qs-hover', hoverIdx === 0);
-          bars[1].classList.toggle('qs-hover', hoverIdx === 1);
-          // Read the CURRENT snapshot from the anchor - the closure's qc is
-          // stale after a re-render pass (V1 v1.8.2 rule).
-          const qcNow = a.__qsQc || qc;
-          // Resolve the popper robustly: the reference's own aria-describedby
-          // link first (per tippy's wiring), then any actually-visible tippy
-          // box (computed style, not an inline regex) - the V1 findContent.
-          const findContent = () => {
-            for (const ref of [a, col]) {
-              const pid = ref.getAttribute('aria-describedby');
-              const popper = pid && document.getElementById(pid);
-              const c = popper && popper.querySelector('.tippy-content');
-              if (c) return c;
-            }
-            // Bounded fallback scan: reuse the last visible content node for
-            // 250 ms (still-connected check) instead of walking every
-            // .tippy-box with two getComputedStyle calls per mousemove.
-            const now = Date.now();
-            if (tipContentCache && tipContentCache.isConnected && now - tipContentCacheAt <= 250) {
-              return tipContentCache;
-            }
-            const box = [...document.querySelectorAll('.tippy-box')].find(b => {
-              const cs = getComputedStyle(b);
-              const root = b.parentElement;
-              const rcs = root ? getComputedStyle(root) : null;
-              return cs.visibility !== 'hidden' && cs.display !== 'none' &&
-                (!rcs || (rcs.visibility !== 'hidden' && rcs.display !== 'none'));
-            });
-            const found = box ? box.querySelector('.tippy-content') : null;
-            if (found) { tipContentCache = found; tipContentCacheAt = now; }
-            return found;
-          };
-          const content = findContent();
-          if (!content) return;
-          const cnt = qcNow[qi] || 0;
-          const total = qcNow.reduce((x, y) => x + y, 0) || 1;
-          const stars = qi / 4;
-          const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
-          content.textContent = cnt + ' | ' + shown + ' \u2605 Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
-        };
-        // A click on a quarter bar is the quarter-capable filter request: the
-        // anchor still navigates to the native rating view; the intended exact
-        // value is recorded synchronously in the URL (the clicked quarter's
-        // own server bin + ?qs=), so the view survives reload/share (the V1
-        // v1.13.0 rule).
-        const onClick = ev => {
-          // Keyboard activation (detail 0, clientX 0) has no pointer position
-          // - never guess a quarter from it. Only a plain primary click
-          // navigates this tab; modified clicks must not poison it.
-          if (ev.detail === 0) return;
-          if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-          const rect = a.getBoundingClientRect();
-          if (rect.width <= 0) return;
-          const qiClick = (ev.clientX - rect.left) >= rect.width / 2 ? 2 * n : 2 * n - 1;
-          const v = Math.max(2, qiClick) / 4;
-          // The left quarter of column n has bin n-1, but the anchor targets
-          // rating:n. Point the (existing) link at the clicked quarter's own
-          // server bin so the intent can actually match on arrival.
-          const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
-          const href = a.getAttribute('href') || '';
-          if (/rating:\d+/.test(href)) {
-            const u = new URL(href.replace(/rating:\d+/, 'rating:' + bin), location.origin);
-            u.searchParams.set('qs', String(v));
-            const rewritten = u.pathname + u.search + u.hash; // keep the fragment
-            a.setAttribute('href', rewritten);
-            // The navigation owns the new URL; restore the native one when no
-            // navigation happened (the click was intercepted or cancelled).
-            setTimeout(() => {
-              if (a.isConnected && a.getAttribute('href') === rewritten) a.setAttribute('href', href);
-            }, 0);
-          }
-        };
-        // Clear the hover colour when the pointer leaves the column so a bar never
-        // stays lit after the mouse moves off it.
-        const onLeave = () => {
-          bars[0].classList.remove('qs-hover');
-          bars[1].classList.remove('qs-hover');
-        };
-        // Keep the handler references on the anchor: undoGraph removes exactly
-        // these listeners, so a show-others off/on cycle cannot stack a fresh
-        // handler set per histogram column (the old ones closed over the bars
-        // undoGraph already removed).
-        a.addEventListener('mousemove', onMove);
-        a.addEventListener('click', onClick);
-        a.addEventListener('mouseleave', onLeave);
-        a.__qsTipHandlers = { move: onMove, click: onClick, leave: onLeave };
-      }
-    });
+    if (!hist) return 0; // shared module missing: leave the native widget untouched
+    const painted = hist.treatColumns(cols, qc, { cacheTip: true });
     // The axis legend must start at the real minimum (0.5-star), not 1-star
     // (V1 v1.11.9 rule); the undo puts the site's minimum back.
-    const axisRow = graphAxisRow();
-    if (axisRow) {
-      [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
-        if (/^\s*1\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '0.5\u2605';
-      });
-    }
+    hist.rewriteAxis(graphAxisRow());
     graphQuarters = painted;
     return painted;
   }
@@ -823,46 +608,7 @@
   // restored, the column-1 display restored, the quarters mark and the node
   // guards dropped, and the axis legend back to the site's 1-star minimum.
   function undoGraph() {
-    document.querySelectorAll('[data-qs-quarters="1"]').forEach(a => {
-      const seed = a.__qsGraphSeed;
-      const bars = [...a.querySelectorAll('.bar-h')];
-      bars.slice(1).forEach(b => b.remove());
-      const bar = bars[0];
-      if (bar) {
-        bar.style.height = seed && seed.height ? seed.height : '1%';
-        bar.classList.toggle('empty', seed ? seed.empty : true);
-        bar.style.display = '';
-        bar.style.width = seed && seed.width ? seed.width : '';
-        bar.style.left = seed && seed.left ? seed.left : '';
-      }
-      // v2.5.11: the half-width lowest column goes back to a full column;
-      // v2.7.11: the equal-share mark goes with it.
-      const col = a.closest('.top-tooltip');
-      if (col) {
-        col.classList.remove('qs-half-col');
-        col.classList.remove('qs-eq-col');
-      }
-      // Drop the listeners with the guard: re-wiring on the next treatment pass
-      // must not leave the previous closures attached (each closed over bars
-      // this undo just removed).
-      const handlers = a.__qsTipHandlers;
-      if (handlers) {
-        a.removeEventListener('mousemove', handlers.move);
-        a.removeEventListener('click', handlers.click);
-        a.removeEventListener('mouseleave', handlers.leave);
-      }
-      delete a.__qsTipHandlers;
-      a.removeAttribute('data-qs-quarters');
-      delete a.__qsQc;
-      delete a.__qsTipWired;
-      delete a.__qsGraphSeed;
-    });
-    const axisRow = graphAxisRow();
-    if (axisRow) {
-      [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
-        if (/^\s*0\.5\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '1\u2605';
-      });
-    }
+    if (hist) hist.undo(graphAxisRow());
   }
 
   async function load() {

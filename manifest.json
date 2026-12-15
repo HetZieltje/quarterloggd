@@ -37,6 +37,7 @@
       "js": [
         "background/v2-debug.js",
         "content/v2-geometry.js",
+        "content/qs-histogram.js",
         "content/quarter-stars.js",
         "content/v2-client.js"
       ],
