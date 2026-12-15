@@ -113,9 +113,10 @@
  * the bars themselves keep the site's own .bar-h styling (no new look).
  *
  * Width/left are written INLINE by the content script (it splits the column
- * per quarter): 35% wide at a 7.5% inset within each half-slot, keeping an
- * even seam between quarters and columns. The seam lives in the inline
- * geometry because inline styles always win over these rules. */
+ * per quarter): every bar is exactly 8 px wide and centred in its half-slot,
+ * so adjacent bars rasterise identically and the seam inside a column and
+ * between columns is the same 0.5*share - 8 px everywhere. The seam lives in
+ * the inline geometry because inline styles always win over these rules. */
 .top-tooltip a[data-qs-quarters] {
   position: relative;
 }
@@ -125,14 +126,28 @@
   bottom: 0;
 }
 
+/* v2.7.11: equal flex shares. The site's columns divide the widget width by
+ * content-based flex basis, so adjacent columns land a whole pixel apart and
+ * every percentage bar inherits that difference (the user caught 7 px and 8 px
+ * bars side by side under zoom). flex-basis 0 with grow 1 makes every column
+ * share the width exactly proportionally, so the pixel-exact bar geometry the
+ * paint pass writes rasterises identically in every column. The lowest column
+ * keeps flex-grow 0.5 below and stays exactly half a column. */
+#ratings-bars-height .top-tooltip.qs-eq-col {
+  flex-basis: 0;
+  flex-grow: 1;
+  min-width: 0;
+}
+
 /* v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25 slot is
  * never a rating), so its dead half-slot must not reserve width: the user
  * caught the empty half-column between the 0.5 bar and the 0.75 bar as open
  * space on the axis for no reason (0.5-1.0 is three quarters, three bars, no
  * hole). The paint pass marks the lowest column qs-half-col; flex-grow 0.5
  * against the other columns' 1 shrinks it to exactly half a column, so its
- * single full-width 0.5 bar is the same pixel width as every other quarter
- * bar and 0.5 / 0.75 / 1.0 read as three contiguous bars. */
+ * single 0.5 bar - the same 8 px centred in the half column as every other
+ * quarter bar - keeps the seam even, and 0.5 / 0.75 / 1.0 read as three
+ * contiguous bars. */
 #ratings-bars-height .top-tooltip.qs-half-col {
   flex-grow: 0.5;
 }

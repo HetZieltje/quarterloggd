@@ -3443,31 +3443,34 @@
           // Side-by-side geometry (same rule as the V2 client's graph pass): the
           // site's .bar-h is absolutely positioned at the full column width, so
           // two bars left at the native shape stack and the column reads as one
-          // bar. Split the column in half. Every column - the lowest included -
-          // uses this same geometry so all bars are the same width.
+          // bar. Split the column in half.
           if (!bars[1]) return; // defensive: the creation above guarantees two
           bars[0].style.display = '';
-          // Seam pacing (restored): each quarter bar keeps 70% of its half-slot,
-          // centered (35% wide, 7.5% inset), so adjacent quarters and columns
-          // keep an even gap instead of butt-joining into one block.
-          bars[0].style.width = '35%';
-          bars[0].style.left = '7.5%';
-          bars[1].style.width = '35%';
-          bars[1].style.left = '57.5%';
+          // Pixel-exact quarter bars (v2.7.11): every bar is exactly 8 px wide and
+          // centred in its half-slot, so adjacent bars rasterise identically no
+          // matter how the widget width divides across the columns (the user
+          // caught 7 px and 8 px bars side by side under zoom); the seam inside
+          // a column and between columns is the same 0.5*share - 8 px. The clamp
+          // keeps the bars apart when a very narrow widget leaves a half-slot
+          // under 10 px. Equal column shares come from qs-eq-col.
+          bars[0].style.width = 'min(8px, calc(50% - 2px))';
+          bars[0].style.left = 'calc(25% - 4px)';
+          bars[1].style.width = 'min(8px, calc(50% - 2px))';
+          bars[1].style.left = 'calc(75% - 4px)';
           // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
           // slot is never a rating). Its dead half used to reserve a whole
           // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
           // showed three bars with a hole between them (the user caught the open
           // space on the axis for no reason). The lowest column now shrinks to
-          // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar fills
-          // the whole half-slot at exactly the same pixel width as every other
-          // quarter bar, flush at the chart's left edge, and the dead slot stops
+          // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar is
+          // the same 8 px centred in the half column, and the dead slot stops
           // reserving space - 0.5, 0.75 and 1.0 read as three contiguous bars
           // with the normal seams between them.
+          col.classList.add('qs-eq-col');
           if (n === 1) {
             col.classList.add('qs-half-col');
-            bars[0].style.width = '70%';
-            bars[0].style.left = '15%';
+            bars[0].style.width = 'min(8px, calc(100% - 2px))';
+            bars[0].style.left = 'calc(50% - 4px)';
             bars[1].style.width = '0';
           } else {
             col.classList.remove('qs-half-col');

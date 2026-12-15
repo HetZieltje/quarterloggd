@@ -35,6 +35,15 @@
 
 ### Fixed
 
+- (2.7.11) The histogram bars are now exactly the same width. The user caught
+  a 7 px bar next to an 8 px bar under zoom: every bar used to be a percentage
+  of its column, and the columns divided the widget width unevenly, so each
+  bar inherited a slightly different pixel width. Every quarter bar is now
+  painted at exactly 8 px, centred in its half-slot, and every column takes an
+  equal share of the widget width, so no two bars can rasterise a pixel apart
+  and the gap inside a column and between columns is the same everywhere. The
+  lowest column's single 0.5 bar is the same exact 8 px as all the others.
+
 - (2.7.10) Reconnecting now finishes the parked removal that reconnecting was
   supposed to enable: the server lets any bound device of a user revoke
   another, so the fresh device signs the old removal away at bind time, the

@@ -664,27 +664,32 @@
       // Split the column in half - left quarter on the left half, right
       // quarter on the right half - matching the hover hitbox's half split.
       setBarStyle(bars[0], 'display', '');
-      // Seam pacing (restored): each quarter bar keeps 70% of its half-slot,
-      // centered (35% wide, 7.5% inset), so adjacent quarters and columns
-      // keep an even gap instead of butt-joining into one block.
-      setBarStyle(bars[0], 'width', '35%');
-      setBarStyle(bars[0], 'left', '7.5%');
-      setBarStyle(bars[1], 'width', '35%');
-      setBarStyle(bars[1], 'left', '57.5%');
+      // Pixel-exact quarter bars (v2.7.11): every bar is exactly 8 px wide and
+      // centred in its half-slot, so adjacent bars rasterise identically no
+      // matter how the widget width divides across the columns; the seam
+      // inside a column and between columns is the same 0.5*share - 8 px.
+      // The clamp keeps the bars apart when a very narrow widget leaves a
+      // half-slot under 10 px. Equal column shares come from qs-eq-col.
+      setBarStyle(bars[0], 'width', 'min(8px, calc(50% - 2px))');
+      setBarStyle(bars[0], 'left', 'calc(25% - 4px)');
+      setBarStyle(bars[1], 'width', 'min(8px, calc(50% - 2px))');
+      setBarStyle(bars[1], 'left', 'calc(75% - 4px)');
       // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
       // slot is never a rating). Its dead half used to reserve a whole
       // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
       // showed three bars with a hole between them (the user caught the open
       // space on the axis for no reason). The lowest column now shrinks to
-      // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar fills
-      // the whole half-slot at exactly the same pixel width as every other
-      // quarter bar, flush at the chart's left edge, and the dead slot stops
+      // HALF a column (qs-half-col, flex-grow 0.5): its single 0.5 bar is the
+      // same 8 px centred in the half column, and the dead slot stops
       // reserving space - 0.5, 0.75 and 1.0 read as three contiguous bars
       // with the normal seams between them.
+      col.classList.add('qs-eq-col');
       if (n === 1) {
         col.classList.add('qs-half-col');
-        setBarStyle(bars[0], 'width', '70%');
-        setBarStyle(bars[0], 'left', '15%');
+        // The half column's single 0.5 bar is the same 8 px centred in the
+        // half column, so 0.5 / 0.75 / 1.0 read as contiguous equal bars.
+        setBarStyle(bars[0], 'width', 'min(8px, calc(100% - 2px))');
+        setBarStyle(bars[0], 'left', 'calc(50% - 4px)');
         setBarStyle(bars[1], 'width', '0');
       } else {
         col.classList.remove('qs-half-col');
@@ -830,9 +835,13 @@
         bar.style.width = seed && seed.width ? seed.width : '';
         bar.style.left = seed && seed.left ? seed.left : '';
       }
-      // v2.5.11: the half-width lowest column goes back to a full column.
+      // v2.5.11: the half-width lowest column goes back to a full column;
+      // v2.7.11: the equal-share mark goes with it.
       const col = a.closest('.top-tooltip');
-      if (col) col.classList.remove('qs-half-col');
+      if (col) {
+        col.classList.remove('qs-half-col');
+        col.classList.remove('qs-eq-col');
+      }
       // Drop the listeners with the guard: re-wiring on the next treatment pass
       // must not leave the previous closures attached (each closed over bars
       // this undo just removed).
