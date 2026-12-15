@@ -1,6 +1,6 @@
 {
   "name": "qs-sync-server",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "private": true,
   "type": "module",
   "description": "Quarterloggd V2 companion sync server (Cloudflare Worker + D1).",

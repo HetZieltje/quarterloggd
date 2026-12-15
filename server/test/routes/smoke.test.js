@@ -23,6 +23,18 @@ describe('smoke', () => {
     expect(tables).toContain('rate_reads_seen');
   });
 
+  it('migration 0006 index on ratings(user_id, received_at) was applied', async () => {
+    const res = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ratings' AND name = 'ratings_by_user_received'",
+    ).first();
+    expect(res).toBeTruthy();
+
+    const columns = await env.DB.prepare(
+      "PRAGMA index_info('ratings_by_user_received')",
+    ).all();
+    expect(columns.results.map((r) => r.name)).toEqual(['user_id', 'received_at']);
+  });
+
   it('state persists across tests within the file (per-file isolation)', async () => {
     await env.DB.prepare(
       "INSERT INTO users (id, username, username_key, share_enabled, created_at) VALUES (1, 'Smoke', 'smoke', 1, 1)",
