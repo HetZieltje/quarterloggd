@@ -69,7 +69,7 @@ test('solve reports progress and honors the hard timeout', async function () {
   const randomData = 'cd'.repeat(64);
   const progress = [];
   await assert.rejects(
-    QS2Pow.solve(randomData, 9, {
+    QS2Pow.solve(randomData, 6, {
       timeoutMs: 30,
       chunkSize: 2000,
       onProgress: function (p) { progress.push(p); },
@@ -78,4 +78,24 @@ test('solve reports progress and honors the hard timeout', async function () {
   );
   assert.ok(progress.length > 0, 'onProgress fired before the timeout');
   assert.ok(progress.every(function (p) { return p.hashes > 0; }));
+});
+
+test('solve rejects out-of-range difficulty/randomData up front instead of burning the timeout', async function () {
+  const randomData = 'ef'.repeat(64);
+  await assert.rejects(
+    QS2Pow.solve(randomData, QS2Pow.MAX_DIFFICULTY + 1),
+    function (err) { return err instanceof Error && err.message === 'pow_difficulty_out_of_range'; },
+  );
+  await assert.rejects(QS2Pow.solve(randomData, 0), /pow_difficulty_out_of_range/);
+  await assert.rejects(QS2Pow.solve(randomData, 2.5), /pow_difficulty_out_of_range/);
+  await assert.rejects(QS2Pow.solve(randomData, -1), /pow_difficulty_out_of_range/);
+  await assert.rejects(QS2Pow.solve('', 2), /pow_random_data_out_of_range/);
+  await assert.rejects(
+    QS2Pow.solve('x'.repeat(QS2Pow.MAX_RANDOM_DATA_LENGTH + 1), 2),
+    /pow_random_data_out_of_range/,
+  );
+  await assert.rejects(QS2Pow.solve(null, 2), /pow_random_data_out_of_range/);
+  // An absurd chunkSize is clamped, not honored: the solve still completes.
+  const solved = await QS2Pow.solve(randomData, 2, { chunkSize: 1000000000 });
+  assert.equal(solved.response, nodeSha256Hex(randomData + solved.nonce));
 });

@@ -20,6 +20,25 @@
 
 ### Fixed
 
+- (2.7.1) A correctness and cleanup wave across the whole extension. Your
+  ratings now display reliably: the page filter no longer drops a game whose
+  stored value is the site's own floored half-star rendering, so a rating you
+  gave can stop vanishing from the page. Editing a rating back to the value it
+  just had within a few seconds now syncs instead of being swallowed as a
+  duplicate echo, and combining two local accounts no longer resurrects a
+  rating you had cleared on one of them. Syncing is quicker under load — large
+  batches of accepted ratings and pulls are stamped and merged in bulk instead
+  of one storage write at a time — and the star rows settle without the
+  repeated layout recalculations that made them jitter on busy pages. The
+  connect and combine flow asks before overwriting, updates live across the
+  options and popup pages, retries a stale challenge, and turns failures into
+  plain-language messages. Under the hood the sync key is never left in
+  ordinary extension storage (reconnecting is required if secure storage is
+  unavailable), the signing origin is reduced identically on the extension and
+  the server, the proof-of-work solver is bounded against out-of-range
+  challenges, and malformed requests are turned away before the expensive
+  signature check. The verbose debug log now redacts signatures and nonces too.
+
 - (2.6.8) Two fixes. First, a dead extension context no longer kills the
   content scripts: when the extension reloads or the page outlives it, the
   direct chrome.* calls used to throw synchronously ("Extension context

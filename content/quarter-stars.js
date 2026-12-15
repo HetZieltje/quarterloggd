@@ -114,6 +114,7 @@
   let scopeAliasReadAt = 0; // last completed read attempt (failure backoff)
   let scopeAliasEpoch = 0; // supersedes in-flight reads
   let scopeAliasInFlight = null;
+  let scopeAliasInFlightKey = '';
   const SCOPE_ALIAS_RETRY_MS = 5000;
 
   function nameScopeKey(name) {
@@ -136,10 +137,11 @@
   function loadScopeAlias(name) {
     const key = nameScopeKey(name);
     if (!key) return Promise.resolve(null);
-    if (scopeAliasInFlight) return scopeAliasInFlight;
+    if (scopeAliasInFlight && scopeAliasInFlightKey === key) return scopeAliasInFlight;
     const epoch = ++scopeAliasEpoch;
+    scopeAliasInFlightKey = key;
     scopeAliasInFlight = storageGet(key).then(res => {
-      scopeAliasInFlight = null;
+      if (scopeAliasInFlightKey === key) { scopeAliasInFlight = null; scopeAliasInFlightKey = ''; }
       scopeAliasReadAt = Date.now(); // backoff applies to failures too
       if (epoch !== scopeAliasEpoch) return null; // superseded
       if (!res.ok) return null; // retry later
@@ -2093,10 +2095,15 @@
   // attribute: Turbo restores attributes but not the observation, and the set is
   // reset on navigation so the previous document's boxes can be collected.
   const tipBoxOpts = { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] };
-  let watchedTipBoxes = new WeakSet();
+  let watchedTipBoxes = new Set();
   let tipBoxMo = null;
   function watchTipBox(box) {
     if (watchedTipBoxes.has(box)) return;
+    watchedTipBoxes.forEach(b => { if (!b.isConnected) watchedTipBoxes.delete(b); });
+    if (watchedTipBoxes.size >= 20) {
+      if (tipBoxMo) tipBoxMo.disconnect();
+      watchedTipBoxes.forEach(b => { if (b !== box) watchedTipBoxes.delete(b); });
+    }
     watchedTipBoxes.add(box);
     if (!tipBoxMo) {
       tipBoxMo = new MutationObserver(records => {
@@ -2111,7 +2118,7 @@
   }
   function resetTipBoxWatch() {
     if (tipBoxMo) { tipBoxMo.disconnect(); tipBoxMo = null; }
-    watchedTipBoxes = new WeakSet();
+    watchedTipBoxes = new Set();
   }
   // Race review NIT: an open popper is cloned from the hidden template at show
   // time and its own observer only sees mutations INSIDE the popper, so a
@@ -2524,6 +2531,12 @@
   // v1.8.2: on bare sorted views there is no [data-rating]; derive the server
   // half-star from the row's own rendered width (%), else its rating link.
   // Shared by the sort and rating-page refinements.
+  function gidOfCol(col) {
+    const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
+    if (card) return card.getAttribute('game_id');
+    const row = col.querySelector('.star-ratings-static');
+    return row ? rowGameId(row) : null;
+  }
   function serverStarsOf(col) {
     // v1.9.4: prefer the value preserved before our own patching touched it.
     const preserved = col.querySelector('[data-qs-server-rating]');
@@ -2570,16 +2583,6 @@
       }
     }
     // Sorted views render bare static rows inside the columns (no .user-rating).
-    const gidOfCol = col => {
-      // v2.5.11: the foreign rating page's columns carry the game id on a card
-      // without the own page's .user-rating class, so the generic [game_id]
-      // lookup runs before the static-row fallback - without it every foreign
-      // column resolved to null and the filter hid nothing (the user caught it).
-      const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
-      if (card) return card.getAttribute('game_id');
-      const row = col.querySelector('.star-ratings-static');
-      return row ? rowGameId(row) : null;
-    };
     const sortKey = () => cols.map(c => {
       const gid = gidOfCol(c);
       return gid + ':' + serverStarsOf(c);
@@ -3095,16 +3098,6 @@
       const fs = state.get(FILTER_WIDGET_ID);
       if (fs && fs.stars !== intended) { fs.stars = intended; renderAll(FILTER_WIDGET_ID); }
     }
-    const gidOfCol = col => {
-      // v2.5.11: the foreign rating page's columns carry the game id on a card
-      // without the own page's .user-rating class, so the generic [game_id]
-      // lookup runs before the static-row fallback - without it every foreign
-      // column resolved to null and the filter hid nothing (the user caught it).
-      const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
-      if (card) return card.getAttribute('game_id');
-      const row = col.querySelector('.star-ratings-static');
-      return row ? rowGameId(row) : null;
-    };
     const ids = cols.map(gidOfCol).filter(Boolean);
     // v2.5.11: on a foreign page the published map's version joins the cache
     // key so a refreshed map re-applies the filter even when the grid did not
@@ -3214,6 +3207,7 @@
             // (e.g. 2.25) filter, while a .5 filter hid them via the bin
             // comparison below. Compare exactly, like a mapped game.
             v = sv;
+            filterBinFallback.add(gid); // sv is the site's floored half-star render, never exact
           } else {
             // The not-yet-settled transient: the map may still land and re-run
             // this refine, so nothing is hidden on a guess.
@@ -3225,6 +3219,7 @@
           // value must not override a genuinely different server rating.
           const usable = lv != null && (sv === 0 || Math.floor(lv * 2) === Math.floor(sv * 2)) ? lv : null;
           v = usable != null ? usable : (sv > 0 ? sv : null);
+          if (usable == null && v != null) filterBinFallback.add(gid); // floored sv: bin-compare
         }
         filterExactStars.set(gid, v);
       });
@@ -3610,13 +3605,15 @@
   }
 
   let scanQueued = false;
+  let scanQueuedExplicit = false;
   let lastScanAt = 0;
   const SCAN_MIN_GAP_MS = 100;
   function scan(fromObserver) {
-    if (scanQueued) return;
+    if (scanQueued) { if (!fromObserver) scanQueuedExplicit = true; return; }
     scanQueued = true;
     const run = () => {
       scanQueued = false;
+      const explicitAgain = scanQueuedExplicit; scanQueuedExplicit = false;
       lastScanAt = Date.now();
       // v2.6 spike: hydrate a late identity's alias once (5s backoff after a
       // failed read). This scan proceeds on the fallback; the read's completion
@@ -3755,11 +3752,13 @@
       // v2.4.0: every scan (init, Turbo re-scan, observer re-runs) re-evaluates
       // the browser session report; dedupe keeps unchanged pairs silent.
       reportSession();
+      if (explicitAgain) scan();
     };
     // Mutation-driven scans coalesce: a mutating page otherwise re-ran the full
     // sweep every animation frame. Explicit callers keep the immediate path.
     const wait = fromObserver ? Math.max(0, SCAN_MIN_GAP_MS - (Date.now() - lastScanAt)) : 0;
     if (wait) setTimeout(run, wait);
+    else if (document.hidden) setTimeout(run, 0); // rAF paused in hidden tabs: explicit scans must not be lost
     else requestAnimationFrame(run);
   }
 
@@ -3880,7 +3879,20 @@
     } catch (_) {}
   }
 
-  const mo = new MutationObserver(scan);
+  // Relevance filter (mirrors V2 added-node classification): our own .qs-field
+  // inserts and text writes retriggered a full sweep at 10 Hz. Only added nodes
+  // that could carry rating/identity surfaces trigger a scan.
+  const SCAN_RELEVANT = '.star-rating-field,.star-ratings-static,.star-radio,.top-tooltip,.col-cus-user-games,.cancel-rating,#modal-rating,.user-rating,.stars-top,.star-rating-search';
+  const mo = new MutationObserver(records => {
+    const relevant = records.some(rec => [...rec.addedNodes].some(n => {
+      if (n.nodeType !== 1 || !n.querySelectorAll) return false;
+      if (n.classList && n.classList.contains('qs-field')) return false;
+      if (n.matches && n.matches(SCAN_RELEVANT)) return true;
+      if (n.querySelector(SCAN_RELEVANT)) return true;
+      return !!(n.querySelector && n.querySelector('a[href*="/u/"]'));
+    }));
+    if (relevant) scan(records);
+  });
   mo.observe(document.documentElement, { childList: true, subtree: true });
   // F8 (audit): Turbo swaps replace the DOM wholesale — drop caches keyed to
   // the old document (hover previews, fallback-scanner skip list) so freshly
@@ -4069,13 +4081,13 @@
       try { document.documentElement.removeAttribute('data-qs-log-save'); } catch (_) {}
       if (!raw) return;
       let list;
-      try { list = JSON.parse(raw); } catch (_) { return; }
+      try { list = JSON.parse(raw); } catch (err) { console.warn(LOG, 'bad log-save stamp:', err && err.message); return; }
       // the bridge stamps a QUEUE (array) so two saves in one observer batch are
       // not lost; older bridge instances stamped a single record.
       if (!Array.isArray(list)) list = [list];
       list.forEach(d => {
         if (!d) return;
-        try { noteLogSave(d.gameId, d.rating, d.phase || 'ok', d.rid != null ? d.rid : null, 'bridge'); } catch (_) {}
+        try { noteLogSave(d.gameId, d.rating, d.phase || 'ok', d.rid != null ? d.rid : null, 'bridge'); } catch (err) { console.error(LOG, 'bridge log-save note failed:', err); }
       });
     });
   });
@@ -4225,18 +4237,18 @@
   const cancelledReqIds = new Map();
   const BRIDGE_PROTOCOL = 2; // keep in sync with bridge-main.js PROTO_VERSION
 
-  function bridgeRespond(reqId, op, result) {
+  function bridgeRespond(reqId, op, result, nonce) {
     // Race#10: never stamp a response for a cancelled (timed-out) request — the
     // caller has already removed its per-reqId attribute and stopped polling;
     // re-creating it here would leak data-qs-resp-* attributes on <html>.
     if (cancelledReqIds.has(String(reqId))) return;
     // proto lets the main-world bridge reject an answer from a mismatched script
     // version instead of treating an 'unknown op' string as a result.
-    try { window.postMessage({ __bgdQSResp: true, reqId, op, proto: BRIDGE_PROTOCOL, result }, '*'); } catch (_) {}
-    const payload = JSON.stringify({ reqId, op, proto: BRIDGE_PROTOCOL, result });
+    try { window.postMessage({ __bgdQSResp: true, reqId, op, proto: BRIDGE_PROTOCOL, result, nonce: nonce || null }, '*'); } catch (err) { console.warn(LOG, 'bridgeRespond postMessage failed:', err); }
+    const payload = JSON.stringify({ reqId, op, proto: BRIDGE_PROTOCOL, result, nonce: nonce || null });
     // F9 (audit): per-reqId attribute stamp. The legacy single slot was removed in
     // v1.3.15 (Surface NEW-3): nothing read it, and it retained the last payload.
-    try { document.documentElement.setAttribute('data-qs-resp-' + reqId, payload); } catch (_) {}
+    try { document.documentElement.setAttribute('data-qs-resp-' + reqId, payload); } catch (err) { console.warn(LOG, 'bridgeRespond stamp failed:', err); }
   }
 
   // Harness storage tooling may only touch capture keys - never device keys,
@@ -4270,38 +4282,32 @@
     // v1.11.7: a cancel is a LATE notice for a reqId we already handled - route
     // it BEFORE the dedupe, or the Race#10 suppression is never armed on timeout.
     if (d.op === 'cancel') {
-      cancelledReqIds.set(rid, Date.now());
-      if (cancelledReqIds.size > 1000) {
-        [...cancelledReqIds.entries()].sort((a, b) => a[1] - b[1]).slice(0, cancelledReqIds.size - 1000)
-          .forEach(([oldId]) => cancelledReqIds.delete(oldId));
-      }
+      cancelledReqIds.set(rid, Date.now()); // never prune: forgetting reopens the late-restamp window
       try { document.documentElement.removeAttribute('data-qs-resp-' + rid); } catch (_) {}
       return;
     }
     if (handledBridgeReq.has(rid)) return;
     handledBridgeReq.add(rid);
-    // v1.11.7: prune the OLDEST instead of clearing (clearing reopened a replay
-    // window for very late duplicates).
-    if (handledBridgeReq.size > 1000) [...handledBridgeReq].slice(0, 500).forEach(x => handledBridgeReq.delete(x));
+    // Never prune: a pruned id would let a very late duplicate replay a harness-only mutating op.
     const { op, gameId } = d;
     // Both request channels are page-writable, so mutating/storage ops exist
     // only in the local harness (non-Backloggd host); the real site gets none.
     const harness = !/backloggd\.com$/.test(location.hostname);
     if (op === 'submit') {
-      if (!harness) { bridgeRespond(d.reqId, op, 'error: forbidden'); return; }
-      bridgeRespond(d.reqId, op, 'accepted');
+      if (!harness) { bridgeRespond(d.reqId, op, 'error: forbidden', d.nonce); return; }
+      bridgeRespond(d.reqId, op, 'accepted', d.nonce);
       Promise.resolve(submitRating(String(gameId), d.stars))
         .catch(err => console.error(LOG, 'bridge submit failed:', err));
     } else if (op === 'clear') {
-      if (!harness) { bridgeRespond(d.reqId, op, 'error: forbidden'); return; }
-      bridgeRespond(d.reqId, op, 'accepted');
+      if (!harness) { bridgeRespond(d.reqId, op, 'error: forbidden', d.nonce); return; }
+      bridgeRespond(d.reqId, op, 'accepted', d.nonce);
       Promise.resolve(clearRating(String(gameId)))
         .catch(err => console.error(LOG, 'bridge clear failed:', err));
     } else if (op === 'storageGet' || op === 'storageSet' || op === 'storageRemove') {
       // test/debug hook: chrome.storage lives in THIS world only; the main-world
       // bridge proxies through here so page-context tooling can seed/inspect it.
       if (!harness || !bridgeStorageKeyAllowed(d.key)) {
-        bridgeRespond(d.reqId, op, 'error: forbidden');
+        bridgeRespond(d.reqId, op, 'error: forbidden', d.nonce);
         return;
       }
       Promise.resolve((async () => {
@@ -4312,8 +4318,8 @@
         }
         const ok = await storageRemove(String(d.key));
         return ok ? 'ok' : 'error: storage remove failed';
-      })()).then(r => bridgeRespond(d.reqId, op, r))
-        .catch(err => bridgeRespond(d.reqId, op, 'error: ' + (err && err.message)));
+      })()).then(r => bridgeRespond(d.reqId, op, r, d.nonce))
+        .catch(err => bridgeRespond(d.reqId, op, 'error: ' + (err && err.message), d.nonce));
     } else {
       let result = null;
       try {
@@ -4353,14 +4359,14 @@
         }
         else result = 'unknown op: ' + op;
       } catch (err) { result = 'error: ' + (err && err.message); }
-      bridgeRespond(d.reqId, op, result);
+      bridgeRespond(d.reqId, op, result, d.nonce);
     }
   }
 
   // Channel 1 (historical): cross-world postMessage, origin-checked. May not be
   // delivered on newer Chromium, so it is no longer the only request channel.
   window.addEventListener('message', e => {
-    if (e.origin !== location.origin) return;
+    if (e.origin !== location.origin || e.source !== window) return;
     handleBridgeRequest(e.data);
   });
   // Channel 2 (v1.11.6): request stamped on <html> by the MAIN-world bridge,
@@ -4371,8 +4377,11 @@
       if (rec.type !== 'attributes' || !name || !name.startsWith('data-qs-req-')) return;
       const raw = document.documentElement.getAttribute(name);
       if (raw == null) return;
-      document.documentElement.removeAttribute(name);
-      try { handleBridgeRequest(JSON.parse(raw)); } catch (err) { console.error(LOG, 'bad bridge request:', err); }
+      let parsed;
+      try { parsed = JSON.parse(raw); }
+      catch (err) { console.warn(LOG, 'bridge request not yet parseable, deferred:', err && err.message); return; }
+      try { document.documentElement.removeAttribute(name); } catch (err) { console.warn(LOG, 'bridge request attr remove failed:', err); }
+      handleBridgeRequest(parsed);
     });
   });
   bridgeReqMo.observe(document.documentElement, { attributes: true });

@@ -27,7 +27,11 @@
     // no longer rewind a shared counter on window to make two callers poll the
     // same id, and two bridge instances cannot collide. Still all digits, which
     // the isolated side validates.
-    var reqBase = Math.floor(Math.random() * 1e6) * 1e6;
+    var reqBase = (function () {
+      var buf = new Uint32Array(2);
+      try { (window.crypto || {}).getRandomValues(buf); } catch (_) { buf[0] = Math.floor(Math.random() * 4294967296); buf[1] = Math.floor(Math.random() * 4294967296); }
+      return (buf[0] % 1e9) * 1e6 + (buf[1] % 1e6);
+    })();
     var reqSeq = 0;
     function nextReqId() {
       reqSeq += 1;
@@ -37,6 +41,7 @@
     function call(op, payload) {
       return new Promise(function (resolve) {
         var reqId = nextReqId();
+        var nonce = String(Math.floor(Math.random() * 1e9)) + '.' + String(Date.now()) + '.' + String(reqId);
         var done = false;
         var poll = null;
         var timeout = null;
@@ -64,7 +69,7 @@
         // A response is only ours when BOTH the reqId and the op match, and its
         // protocol version must match this bridge's.
         function accept(d) {
-          if (!d || d.reqId !== reqId || d.op !== op) return false;
+          if (!d || d.reqId !== reqId || d.op !== op || d.nonce !== nonce) return false;
           if (d.proto !== PROTO_VERSION) {
             finish({ ok: false, error: 'bridge protocol mismatch' });
             return true;
@@ -77,6 +82,7 @@
           return true;
         }
         function onMsg(e) {
+          if (e.source !== window || e.origin !== location.origin) return;
           var d = e.data;
           if (!d || d.__bgdQSResp !== true) return;
           accept(d);
@@ -102,7 +108,7 @@
         window.addEventListener("message", onMsg);
         // v1.11.6: DOM request channel (attributes cross worlds even where
         // postMessage does not). The content script removes the attribute.
-        var reqPayload = Object.assign({ __bgdQSReq: true, proto: PROTO_VERSION, reqId: reqId, op: op }, payload || {});
+        var reqPayload = Object.assign({ __bgdQSReq: true, proto: PROTO_VERSION, reqId: reqId, op: op, nonce: nonce }, payload || {});
         try { document.documentElement.setAttribute(reqAttr, JSON.stringify(reqPayload)); } catch (_) {}
         window.postMessage(reqPayload, "*");
       });
@@ -166,6 +172,10 @@
   // script can persist the exact quarter the site accepted. Two channels: the
   // fetch/XHR wrappers below and a submit capture in the content script. The
   // stamp is a one-shot DOM attribute that the content script removes.
+  // TIMING LIMIT: this runs at document_idle in MAIN. A site bundle that
+  // captured fetch at parse time bypasses the wrap below - nothing a
+  // document_idle script can undo. Fallback is the quarter-stars.js submit
+  // listener. Full coverage needs run_at document_start (manifest, not owned here).
   (function () {
     if (window.__bgdQSLogObserver) return;
     window.__bgdQSLogObserver = true;
@@ -244,13 +254,14 @@
             if (!xhr.__qsSaveHooked) {
               xhr.__qsSaveHooked = true;
               xhr.addEventListener('loadend', function () {
-                var p = this.__qsPending;
+                var p = (this.__qsPendingQueue && this.__qsPendingQueue.length) ? this.__qsPendingQueue.shift() : this.__qsPending;
                 this.__qsPending = null;
                 if (!p) return;
                 try { stamp(p.url, p.body, this.status >= 200 && this.status < 400 ? 'ok' : 'fail', p.rid); } catch (_) {}
               });
             }
-            xhr.__qsPending = { url: url, body: body, rid: rid };
+            if (!xhr.__qsPendingQueue) xhr.__qsPendingQueue = [];
+            xhr.__qsPendingQueue.push({ url: url, body: body, rid: rid });
           } catch (_) {}
         }
         return origSend.apply(this, arguments);

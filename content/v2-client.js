@@ -13,7 +13,7 @@
  * off, or an unreachable server all leave the page looking exactly like V1;
  * every outcome is logged to the page console (warn on a failed read, info
  * when show-others is off or nothing is shared) so a blank profile is
- * diagnosable. Fetched star values are clamped to valid quarters before
+ * diagnosable. Fetched star values are validated as exact quarters before
  * rendering (defense in depth — the SW already sanitizes). Pages without a
  * profile, feed or friend-plays surface: nothing happens.
  *
@@ -149,21 +149,21 @@
     try { return dbg.pageUser(); } catch (_) { return null; }
   }
 
-  // Defense in depth: clamp a fetched value to a valid quarter before it ever
-  // reaches the renderer. Any positive finite number snaps onto the 0.25 grid
-  // and into [0.5, 5]; anything else cannot represent a rating (null).
-  // Strict type gate first — same contract as V1's validStoredStars: Number()
-  // coercion would admit true, '4.25', ['4.25'] and render them as ratings.
-  // The floor is 0.5, not 0.25: the product never stores a 0.25 rating (V1's
-  // validStoredStars rejects it, the histogram treats the 0.25 slot as dead),
-  // so admitting one here paints a quarter the rest of the page cannot agree
-  // with. One shared validity rule at the boundary.
+  // Defense in depth: only an exact quarter in [0.5, 5] ever reaches the
+  // renderer. Off-grid or out-of-range values are REJECTED (null), never
+  // snapped/clamped onto a fabricated rating — a corrupt 4.9 must not paint
+  // as 5.0. Strict type gate first — same contract as V1's validStoredStars:
+  // Number() coercion would admit true, '4.25', ['4.25'] and render them as
+  // ratings. The floor is 0.5, not 0.25: the product never stores a 0.25
+  // rating (V1's validStoredStars rejects it, the histogram treats the 0.25
+  // slot as dead), so admitting one here paints a quarter the rest of the
+  // page cannot agree with. One shared validity rule at the boundary.
   function clampQuarter(value) {
     const n = typeof value === 'number' ? value : NaN;
-    if (!Number.isFinite(n) || n <= 0) return null;
-    const q = Math.round(n * 4) / 4;
-    if (q < 0.5) return null;
-    return Math.min(5, q);
+    if (!Number.isFinite(n) || n < 0.5 || n > 5) return null;
+    const scaled = n * 4;
+    if (Math.abs(scaled - Math.round(scaled)) > 1e-9) return null;
+    return Math.round(scaled) / 4;
   }
 
   // One SW round trip. Every failure mode (no worker, lastError, malformed
@@ -194,6 +194,10 @@
   // the column already holds the preserved value, it is authoritative: read
   // it from there instead of the card's data-rating, which the patch may have
   // overwritten with the exact value.
+  // Mirror note: serverStarsOf (quarter-stars.js) reads this same
+  // preserved -> data-rating -> width-% chain back at the stars scale
+  // (÷2 / ÷20) while this writer stores the site's 0-10 scale (width-% ÷10
+  // below) — a precedence change on either side must be mirrored on the other.
   function preserveServerRating(row) {
     if (row.hasAttribute('data-qs-server-rating')) return;
     const col = row.closest('.col-cus-user-games');
@@ -267,14 +271,54 @@
   // every card whose game does. Rows inside tippy poppers / the hidden template
   // resolve to null and stay untouched; the geometry helper is idempotent, so
   // re-painting is free.
-  function renderRows() {
-    renderProfileRows();
-    renderFeed();
-    renderFriendPlays();
-    renderGraph(); // v2.5.6: the histogram pass shares every render path
+  //
+  // Observer/event triggers go through scheduleRenderRows: one rAF plus a
+  // ~50 ms timer coalesces a mutation batch (or a resize drag) into a single
+  // pass, and the caller declares which surfaces the triggering record could
+  // possibly affect so unaffected passes (feed, histogram, rater top-up) are
+  // skipped entirely. renderRows itself stays the synchronous full pass —
+  // load() reads graphQuarters immediately after it, and the debug hook
+  // (__bgdQS2Client.renderRows) keeps its call-and-painted contract.
+  const RENDER_PROFILE = 1, RENDER_FEED = 2, RENDER_GRAPH = 4, RENDER_TOPUP = 8;
+  const RENDER_ALL = RENDER_PROFILE | RENDER_FEED | RENDER_GRAPH | RENDER_TOPUP;
+  let pendingRenderScopes = 0;
+  let renderRafId = null;
+  let renderTimerId = null;
+  function cancelScheduledRender() {
+    if (renderRafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(renderRafId);
+    renderRafId = null;
+    if (renderTimerId !== null) { clearTimeout(renderTimerId); renderTimerId = null; }
+    pendingRenderScopes = 0;
+  }
+  function scheduleRenderRows(scopes) {
+    pendingRenderScopes |= scopes || RENDER_ALL;
+    if (renderRafId !== null || renderTimerId !== null) return; // coalesce into the pending pass
+    const armTimer = () => {
+      renderRafId = null;
+      renderTimerId = setTimeout(() => {
+        renderTimerId = null;
+        const s = pendingRenderScopes;
+        pendingRenderScopes = 0;
+        doRenderRows(s);
+      }, 50);
+    };
+    if (typeof requestAnimationFrame === 'function') renderRafId = requestAnimationFrame(armTimer);
+    else armTimer();
+  }
+  function doRenderRows(scopes) {
+    const s = scopes || RENDER_ALL;
+    if (s & RENDER_PROFILE) renderProfileRows();
+    if (s & RENDER_FEED) { renderFeed(); renderFriendPlays(); }
+    if (s & RENDER_GRAPH) renderGraph(); // v2.5.6: the histogram pass shares the load path
     // Entries added after the first read (infinite scroll) name raters we have
     // not requested yet: top them up, debounced so a scroll burst is one pass.
-    scheduleRaterTopUp();
+    // Only a record that ADDED feed/friend nodes (or the full load pass) can
+    // have discovered new raters — a text/style rewrite or resize cannot.
+    if (s & RENDER_TOPUP) scheduleRaterTopUp();
+  }
+  function renderRows() {
+    cancelScheduledRender();
+    doRenderRows(RENDER_ALL);
   }
 
   function renderProfileRows() {
@@ -330,12 +374,17 @@
     return out;
   }
 
+  // One rater-keyed lookup shared by the feed and friend-plays painters.
+  function feedStars(rater, gameId) {
+    const inner = feedFetched ? feedFetched.get(rater) : null;
+    return inner ? inner.get(gameId) : null;
+  }
+
   function renderFeed() {
     if (!feedFetched || !feedFetched.size || !geom) return 0;
     let painted = 0;
     feedEntries().forEach(en => {
-      const inner = feedFetched.get(en.rater);
-      const stars = inner ? inner.get(en.gameId) : null;
+      const stars = feedStars(en.rater, en.gameId);
       if (stars == null) return; // rater shares nothing for this game
       preserveServerRating(en.row);
       geom.fixStaticRow(en.row, stars);
@@ -440,8 +489,7 @@
     if (!feedFetched || !feedFetched.size) return 0;
     let painted = 0;
     friendPlaysEntries().forEach(en => {
-      const inner = feedFetched.get(en.rater);
-      const stars = inner ? inner.get(en.gameId) : null;
+      const stars = feedStars(en.rater, en.gameId);
       if (stars == null) return; // rater shares nothing for the page game
       const p = en.text;
       const exact = quarterText(stars);
@@ -474,6 +522,19 @@
   // Quarters painted by the latest renderGraph pass (the load() console line
   // reports this count; observer re-passes keep it current).
   let graphQuarters = 0;
+  // Hover fallback cache: the visible tippy content node found by the last
+  // full-document scan, reused for 250 ms so a drag across the chart costs
+  // one scan per tooltip settle instead of one per mousemove (see the
+  // findContent fallback in renderGraph). Only a found, still-connected
+  // node is cached; a miss always rescans.
+  let tipContentCache = null;
+  let tipContentCacheAt = 0;
+  // Compare-before-write for histogram bar styles: an unchanged value
+  // performs no CSSOM write, so the style observer settles instead of
+  // seeing our own repaint as a fresh mutation batch.
+  function setBarStyle(el, prop, value) {
+    if (el.style[prop] !== value) el.style[prop] = value;
+  }
 
   // The page user's own rating-view columns inside the histogram widget - the
   // V1 personalColumns rule keyed on the PAGE user instead of the signed-in
@@ -486,7 +547,7 @@
     const href = (a && a.getAttribute('href')) || '';
     // Usernames can be percent-encoded in hrefs - compare decoded (V1 rule).
     let path = href;
-    try { path = decodeURIComponent(href); } catch (_) {}
+    try { path = decodeURIComponent(href); } catch (_) { /* malformed escape: keep the encoded href */ }
     return path.startsWith('/u/' + user + '/games/') && /rating:\d+/.test(path);
   }
 
@@ -593,7 +654,7 @@
         if (!bar) return;
         const c = qc[qi] || 0;
         if (c > 0) painted++;
-        bar.style.height = (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%';
+        setBarStyle(bar, 'height', (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%');
         bar.classList.toggle('empty', c === 0);
       });
       // Side-by-side geometry: the site's .bar-h is absolutely positioned at
@@ -602,14 +663,14 @@
       // this by eye on the live page: a "10 bar histogram" of 20 nodes).
       // Split the column in half - left quarter on the left half, right
       // quarter on the right half - matching the hover hitbox's half split.
-      bars[0].style.display = '';
+      setBarStyle(bars[0], 'display', '');
       // Seam pacing (restored): each quarter bar keeps 70% of its half-slot,
       // centered (35% wide, 7.5% inset), so adjacent quarters and columns
       // keep an even gap instead of butt-joining into one block.
-      bars[0].style.width = '35%';
-      bars[0].style.left = '7.5%';
-      bars[1].style.width = '35%';
-      bars[1].style.left = '57.5%';
+      setBarStyle(bars[0], 'width', '35%');
+      setBarStyle(bars[0], 'left', '7.5%');
+      setBarStyle(bars[1], 'width', '35%');
+      setBarStyle(bars[1], 'left', '57.5%');
       // v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25
       // slot is never a rating). Its dead half used to reserve a whole
       // half-column of empty space beside the 0.5 bar, so the 0.5-1.0 span
@@ -622,9 +683,9 @@
       // with the normal seams between them.
       if (n === 1) {
         col.classList.add('qs-half-col');
-        bars[0].style.width = '70%';
-        bars[0].style.left = '15%';
-        bars[1].style.width = '0';
+        setBarStyle(bars[0], 'width', '70%');
+        setBarStyle(bars[0], 'left', '15%');
+        setBarStyle(bars[1], 'width', '0');
       } else {
         col.classList.remove('qs-half-col');
       }
@@ -666,6 +727,13 @@
               const c = popper && popper.querySelector('.tippy-content');
               if (c) return c;
             }
+            // Bounded fallback scan: reuse the last visible content node for
+            // 250 ms (still-connected check) instead of walking every
+            // .tippy-box with two getComputedStyle calls per mousemove.
+            const now = Date.now();
+            if (tipContentCache && tipContentCache.isConnected && now - tipContentCacheAt <= 250) {
+              return tipContentCache;
+            }
             const box = [...document.querySelectorAll('.tippy-box')].find(b => {
               const cs = getComputedStyle(b);
               const root = b.parentElement;
@@ -673,7 +741,9 @@
               return cs.visibility !== 'hidden' && cs.display !== 'none' &&
                 (!rcs || (rcs.visibility !== 'hidden' && rcs.display !== 'none'));
             });
-            return box ? box.querySelector('.tippy-content') : null;
+            const found = box ? box.querySelector('.tippy-content') : null;
+            if (found) { tipContentCache = found; tipContentCacheAt = now; }
+            return found;
           };
           const content = findContent();
           if (!content) return;
@@ -787,7 +857,7 @@
   }
 
   async function load() {
-    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('page.load', { url: location.href, user: profileUsername() }); } catch (_) {}
+    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('page.load', { url: location.href, user: profileUsername() }); } catch (_) { /* debug hook is best-effort */ }
     // Invalidate older in-flight loads FIRST: a turbo:load onto a non-profile
     // page returns below, but a stale in-flight response from the previous
     // profile page must still be dropped.
@@ -916,6 +986,10 @@
   // read is not retried forever - the SW's cache makes a later navigation cheap).
   function scheduleRaterTopUp() {
     if (raterTopUpTimer) return;
+    // Neither multi-rater host present: the entry walk in topUpRaters can
+    // only return [] (profile/games pages), so skip scheduling entirely
+    // instead of rebuilding both entry lists on every render.
+    if (!document.getElementById('friends-activity') && !document.getElementById('friend_plays')) return;
     raterTopUpTimer = setTimeout(() => { raterTopUpTimer = null; topUpRaters(); }, 300);
   }
 
@@ -968,6 +1042,7 @@
   document.addEventListener('turbo:load', () => {
     fetched = null; fetchedFor = ''; feedFetched = null;
     requestedRaters = new Set();
+    cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
     clearProfileRatings(); load();
   });
@@ -1059,6 +1134,7 @@
       fetchedFor = '';
       feedFetched = null;
       requestedRaters = new Set();
+      cancelScheduledRender();
       if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
       clearProfileRatings();
       undoPaint();
@@ -1077,51 +1153,77 @@
   // .stars-top carries the server width set BEFORE insertion, so no style
   // attribute ever fires and the childList observer is the only witness.
   const rowMo = new MutationObserver(records => {
-    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('observer.fire', { kind: 'row', count: records.length }); } catch (_) {}
+    try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('observer.fire', { kind: 'row', count: records.length }); } catch (_) { /* debug hook is best-effort */ }
     if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size)) return;
     if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
-    let relevant = false;
+    // Scope bits name the surfaces each relevant record could affect, so the
+    // scheduled pass skips renderFeed/renderGraph/the rater top-up when the
+    // record cannot touch them. Multiple records union into one pass.
+    // Added-node FEED findings also carry RENDER_TOPUP (a new node may name
+    // a rater we have not requested yet); the characterData arm below sets
+    // FEED alone because a text rewrite cannot discover a rater.
+    const scopeFor = node => {
+      if (node.closest && node.closest('#friends-activity, #friend_plays')) return RENDER_FEED | RENDER_TOPUP;
+      if (node.querySelector && node.querySelector('#friends-activity, #friend_plays')) return RENDER_FEED | RENDER_TOPUP;
+      return RENDER_PROFILE;
+    };
+    let scopes = 0;
     for (const rec of records) {
+      if (scopes === RENDER_ALL) break;
       // v2.5.5: a site text rewrite inside the friend-plays strip (the text
       // node value flipping back to the site floor) is a characterData
-      // mutation. Our own re-write fires the same record type, and the
-      // render's text-content check makes the second pass a no-op, so the
-      // loop terminates by itself.
+      // mutation. Our OWN rewrite fires the same record type with the node
+      // value already carrying our mark (qsLocalWritten) — that record is
+      // settled by definition, so skip it instead of re-walking both entry
+      // lists (and the rater top-up) on every own write.
       if (rec.type === 'characterData' && rec.target && rec.target.parentNode &&
           rec.target.parentNode.closest && rec.target.parentNode.closest('#friend_plays')) {
-        relevant = true; break;
+        const p = rec.target.parentNode;
+        if (p.dataset && p.dataset.qsLocalWritten != null && p.dataset.qsLocalWritten === rec.target.nodeValue) continue;
+        scopes |= RENDER_FEED;
+        continue;
       }
       for (const node of rec.addedNodes) {
+        if (scopes === RENDER_ALL) break;
         if (node.nodeType !== 1 || !node.querySelectorAll) continue;
-        if (node.classList && node.classList.contains('star-ratings-static')) { relevant = true; break; }
+        if (node.classList && node.classList.contains('star-ratings-static')) { scopes |= scopeFor(node); break; }
         if (node.classList && node.classList.contains('stars-top')) {
           // v2.5.1: only a clip that sits inside a real static row can be a
           // remounted row clip; a stray clip (tippy popper, modal clone) never
           // carries a row to repaint and must not trigger the O(rows) pass.
-          if (node.closest('.star-ratings-static')) { relevant = true; break; }
+          if (node.closest('.star-ratings-static')) { scopes |= scopeFor(node); break; }
           continue;
         }
-        if (node.querySelector('.star-ratings-static')) { relevant = true; break; }
+        if (node.querySelector('.star-ratings-static')) {
+          scopes |= scopeFor(node);
+          // A bulk region append can carry a fresh histogram widget too.
+          if (node.querySelector('#ratings-bars-height')) scopes |= RENDER_GRAPH;
+          break;
+        }
         const top = node.querySelector('.stars-top');
-        if (top && top.closest('.star-ratings-static')) { relevant = true; break; }
+        if (top && top.closest('.star-ratings-static')) { scopes |= scopeFor(node); break; }
         // v2.5.2: the when-added view has no rows at all - a re-rendered card
         // (carrying the site's floored data-rating) is the relevant addition.
-        if (node.matches('[game_id][data-rating]')) { relevant = true; break; }
-        if (node.querySelector('[game_id][data-rating]')) { relevant = true; break; }
+        // patchCards only reads collection-scoped cards, so a card outside
+        // both the collection and the feed hosts affects no pass.
+        if (node.matches && node.matches('[game_id][data-rating]')) {
+          if (node.closest('#friends-activity, #friend_plays')) { scopes |= RENDER_FEED | RENDER_TOPUP; break; }
+          if (node.closest('.col-cus-user-games')) { scopes |= RENDER_PROFILE; break; }
+        }
+        if (node.querySelector('[game_id][data-rating]')) { scopes |= scopeFor(node); break; }
         // v2.5.5: a late-injected friend-plays entry carries NO star widget -
         // the entry itself (or any node inside the strip) is the relevant
         // addition; the render's text-content check keeps it idempotent.
-        if (node.closest('#friend_plays')) { relevant = true; break; }
+        if (node.closest('#friend_plays')) { scopes |= RENDER_FEED | RENDER_TOPUP; break; }
         // v2.5.6: the Personal Ratings histogram - a re-rendered column (or
         // the whole widget host) carrying the page user's rating view is the
         // relevant addition; the graph pass re-treats the fresh native shape
         // idempotently.
-        if (node.id === 'ratings-bars-height') { relevant = true; break; }
-        if (node.classList && node.classList.contains('top-tooltip') && graphColumnOwns(node)) { relevant = true; break; }
+        if (node.id === 'ratings-bars-height') { scopes |= RENDER_GRAPH; break; }
+        if (node.classList && node.classList.contains('top-tooltip') && graphColumnOwns(node)) { scopes |= RENDER_GRAPH; break; }
       }
-      if (relevant) break;
     }
-    if (relevant) renderRows();
+    if (scopes) scheduleRenderRows(scopes);
   });
   rowMo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   // The site also rewrites painted rows IN PLACE: a hydration / late-layout
@@ -1134,6 +1236,7 @@
   const styleMo = new MutationObserver(records => {
     if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size)) return;
     if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
+    let scopes = 0;
     for (const rec of records) {
       const t = rec.target;
       if (rec.attributeName !== 'style' || !t || t.nodeType !== 1) continue;
@@ -1141,12 +1244,21 @@
       // star card would otherwise trigger a full-document render pass. Only
       // real rows are ours to re-paint.
       if (t.closest && t.closest('.tippy-box, [data-tippy-root], #tippy-ratings-display')) continue;
-      if (t.classList && t.classList.contains('stars-top') &&
-          !/px\s*$/.test(t.style.width || '')) {
-        renderRows();
-        return;
-      }
+      // Our geometry writes px widths; the site's hydration writes a
+      // percentage (or clears the inline width). Only that exact foreign
+      // shape on a real row's clip layer schedules a repaint — histogram
+      // bar writes (% heights/widths on .bar-h), stray clip clones with no
+      // owning row, and percentage writes elsewhere (theme/responsive
+      // inline widths) never reach a pass. The undo path's % restore runs
+      // with the fetched maps already cleared, so the guard above absorbs it.
+      if (!t.classList || !t.classList.contains('stars-top')) continue;
+      const row = t.closest && t.closest('.star-ratings-static');
+      if (!row) continue;
+      const w = t.style.width || '';
+      if (w !== '' && !/%\s*$/.test(w)) continue;
+      scopes |= row.closest('#friends-activity, #friend_plays') ? RENDER_FEED : RENDER_PROFILE;
     }
+    if (scopes) scheduleRenderRows(scopes);
   });
   styleMo.observe(document.documentElement, { attributes: true, attributeFilter: ['style'], subtree: true });
   // v2.5.2: the site also re-renders cards from its own data and overwrites
@@ -1162,21 +1274,31 @@
       // a data-rating mutation anywhere else must not run the full pass.
       if (t.nodeType === 1 && t.hasAttribute('game_id') && t.hasAttribute('data-rating') &&
           t.closest('.col-cus-user-games')) {
-        renderRows();
+        // Our own settled patch (live value is the exact quarter and carries
+        // our mark): patchCards would no-op, so skip this record instead of
+        // bouncing one extra pass per batch. Any foreign rewrite schedules
+        // a single profile-scoped pass for the whole batch (the scheduler
+        // coalesces; cardMo can only ever affect the profile surface).
+        const stars = fetched.get(t.getAttribute('game_id'));
+        const cur = t.getAttribute('data-rating');
+        if (stars != null && cur === String(stars * 2) && t.dataset.qsLocalWritten === cur) continue;
+        scheduleRenderRows(RENDER_PROFILE);
         return;
       }
     }
   });
   cardMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-rating'], subtree: true });
   // Pixel clip widths go stale on resize / font swap — re-measure (same rule
-  // as V1's scan-on-resize).
-  window.addEventListener('resize', () => renderRows());
+  // as V1's scan-on-resize). Resize drags fire continuously, so this goes
+  // through the scheduler like the observers; the histogram bars are
+  // percentage-sized and cannot be affected by either event.
+  window.addEventListener('resize', () => scheduleRenderRows(RENDER_PROFILE | RENDER_FEED));
   // A row hidden or zero-width at paint time, or an in-place rewrite landing
   // around these events, both get a final idempotent pass here.
-  if (document.readyState === 'complete') renderRows();
-  else window.addEventListener('load', () => renderRows());
+  if (document.readyState === 'complete') scheduleRenderRows(RENDER_ALL);
+  else window.addEventListener('load', () => scheduleRenderRows(RENDER_ALL));
   if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(() => renderRows()).catch(() => {});
+    document.fonts.ready.then(() => scheduleRenderRows(RENDER_PROFILE | RENDER_FEED)).catch(() => { /* font readiness is a repaint hint only */ });
   }
 
   // Debug hook for the V2 CDP section and live probing (isolated world;

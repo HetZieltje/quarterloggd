@@ -114,7 +114,7 @@ function createIndexedDb(options) {
             },
             put: function (value, key) {
               setImmediate(function () {
-                if (opts.failPut === name) {
+                if (opts.failPut === name || (Array.isArray(opts.failPut) && opts.failPut.indexOf(name) !== -1)) {
                   tx.error = new Error('idb_write_failed');
                   if (tx.onerror) tx.onerror();
                   return;
@@ -159,17 +159,61 @@ test('getKeypair throws on an IndexedDB read failure instead of regenerating the
   assert.equal(idb.stores['fallback-keys'].size, 0);
 });
 
-test('without IndexedDB the fallback stays in chrome.storage.local and is adopted', async function () {
-  const rig = createRig(); // the rig sets indexedDB: null
+test('without IndexedDB getKeypair hard-fails instead of persisting a private JWK to chrome.storage.local', async function () {
+  const rig = createRig();
   const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: null });
+  await assert.rejects(function () { return identity.getKeypair(); }, /identity_fallback_persist_failed/);
+  assert.equal(identity.getKeyStorageKind(), 'error');
+  // The plaintext private JWK must never land in ordinary extension storage.
+  assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined);
+});
+
+test('a loose chrome.storage.local JWK with no IndexedDB is rejected and deleted (force rebind)', async function () {
+  const rig = createRig();
+  const prior = await QS2Identity.generateKeypair(crypto, true);
+  const priorJwk = await crypto.subtle.exportKey('jwk', prior.privateKey);
+  await rig.seed({ [QS2Identity.FALLBACK_JWK_KEY]: priorJwk });
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: null });
+  await assert.rejects(function () { return identity.getKeypair(); }, /identity_storage_fallback_rejected/);
+  assert.equal(identity.getKeyStorageKind(), 'error');
+  assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined,
+    'the exposed loose copy is sanitized');
+});
+
+test('an unwritable dedicated fallback store hard-fails instead of falling through to chrome.storage.local', async function () {
+  const rig = createRig();
+  const idb = createIndexedDb({ failPut: ['keys', 'fallback-keys'] });
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  await assert.rejects(function () { return identity.getKeypair(); }, /identity_fallback_persist_failed/);
+  assert.equal(identity.getKeyStorageKind(), 'error');
+  assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined);
+  assert.equal(idb.stores['fallback-keys'].size, 0);
+});
+
+test('a healthy CryptoKey record sanitizes a legacy loose storage JWK on load', async function () {
+  const rig = createRig();
+  const idb = createIndexedDb();
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
   const kp = await identity.getKeypair();
-  assert.equal(identity.getKeyStorageKind(), 'storage-fallback');
-  assert.ok(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY]);
-  // A service-worker restart (fresh identity) adopts the same JWK.
-  const identity2 = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: null });
+  assert.equal(identity.getKeyStorageKind(), 'indexeddb');
+  // Simulate a pre-isolation leftover sitting in ordinary extension storage.
+  const prior = await QS2Identity.generateKeypair(crypto, true);
+  const priorJwk = await crypto.subtle.exportKey('jwk', prior.privateKey);
+  await rig.seed({ [QS2Identity.FALLBACK_JWK_KEY]: priorJwk });
+  const identity2 = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
   const kp2 = await identity2.getKeypair();
-  assert.equal(kp2.publicJwk.x, kp.publicJwk.x);
-  assert.equal(kp2.publicJwk.y, kp.publicJwk.y);
+  assert.equal(kp2.publicJwk.x, kp.publicJwk.x, 'the CryptoKey identity wins');
+  assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined,
+    'the loose copy is removed');
+});
+
+test('normalizeOrigin reduces path/opaque/trailing-slash origins like the server', function () {
+  assert.equal(QS2Identity.normalizeOrigin('https://sync.example.com:8443/deep/path?x=1'), 'https://sync.example.com:8443');
+  assert.equal(QS2Identity.normalizeOrigin('file:///tmp/id'), 'file:///tmp/id');
+  assert.equal(QS2Identity.normalizeOrigin('https://sync.example.com/'), 'https://sync.example.com');
+  assert.equal(QS2Identity.normalizeOrigin('https://sync.example.com'), 'https://sync.example.com');
+  assert.equal(QS2Identity.normalizeOrigin('not a url///'), 'not a url');
+  assert.equal(QS2Identity.normalizeOrigin(''), '');
 });
 
 test('a CryptoKey write failure isolates the fallback JWK in the dedicated store', async function () {

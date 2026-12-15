@@ -1043,6 +1043,17 @@
     });
 
     loadAll();
+    // Live cross-surface sync: options-page changes must reach an open
+    // popup without a reopen. Debounce bursts from one save into one
+    // loadAll; its generation guard drops staleness.
+    var pendingRefresh = null;
+    if (chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener(function (changes, areaName) {
+        if (areaName !== 'local' || !changes || !Object.keys(changes).length) return;
+        if (pendingRefresh) clearTimeout(pendingRefresh);
+        pendingRefresh = setTimeout(function () { pendingRefresh = null; loadAll(); }, 150);
+      });
+    }
   }
 
   if (document.readyState === 'loading') {

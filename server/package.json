@@ -11,7 +11,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "test": "npm run test:unit && npm run test:routes",
-    "test:unit": "node --test test/unit/canonical.test.js test/unit/http.test.js test/unit/lww.test.js test/unit/token.test.js test/unit/validation.test.js",
+    "test:unit": "node --test test/unit/canonical.test.js test/unit/canonical-golden.test.js test/unit/http.test.js test/unit/lww.test.js test/unit/token.test.js test/unit/validation.test.js",
     "test:routes": "vitest run"
   },
   "devDependencies": {

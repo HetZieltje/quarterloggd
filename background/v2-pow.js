@@ -34,6 +34,13 @@
   // Candidates per event-loop chunk: large enough to amortize the yield,
   // small enough that the SW stays responsive between chunks.
   var CHUNK_SIZE = 20000;
+  // Server-supplied bounds. The real Anubis challenge carries 128 hex chars
+  // of randomData at difficulty ~5; difficulty 6 (~16.7M expected hashes) is
+  // the largest that can plausibly finish inside SOLVE_TIMEOUT_MS - anything
+  // higher is a guaranteed full-timeout burn, so reject it up front instead
+  // of spinning. randomData is capped at 4x the real challenge size.
+  var MAX_DIFFICULTY = 6;
+  var MAX_RANDOM_DATA_LENGTH = 512;
 
   var K = new Uint32Array([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
@@ -150,10 +157,31 @@
    */
   function solve(randomData, difficulty, opts) {
     var o = opts || {};
-    var timeoutMs = typeof o.timeoutMs === 'number' ? o.timeoutMs : SOLVE_TIMEOUT_MS;
-    var chunkSize = typeof o.chunkSize === 'number' ? o.chunkSize : CHUNK_SIZE;
+    // Bound the server-supplied inputs before any hashing: an out-of-range
+    // difficulty/randomData fails loud immediately (rejected promise, same
+    // surface as a timeout) instead of burning the full solve timeout.
+    if (
+      typeof randomData !== 'string' || !randomData ||
+      randomData.length > MAX_RANDOM_DATA_LENGTH
+    ) {
+      return Promise.reject(new Error('pow_random_data_out_of_range'));
+    }
+    if (
+      typeof difficulty !== 'number' || !isFinite(difficulty) ||
+      Math.floor(difficulty) !== difficulty ||
+      difficulty < 1 || difficulty > MAX_DIFFICULTY
+    ) {
+      return Promise.reject(new Error('pow_difficulty_out_of_range'));
+    }
+    var timeoutMs = (
+      typeof o.timeoutMs === 'number' && isFinite(o.timeoutMs) && o.timeoutMs > 0
+    ) ? Math.min(o.timeoutMs, SOLVE_TIMEOUT_MS) : SOLVE_TIMEOUT_MS;
+    var chunkSize = (
+      typeof o.chunkSize === 'number' && isFinite(o.chunkSize) && o.chunkSize > 0
+    ) ? Math.min(Math.floor(o.chunkSize), CHUNK_SIZE) : CHUNK_SIZE;
+    if (chunkSize < 1) chunkSize = 1;
     var yieldFn = o.yieldFn || function (fn) { setTimeout(fn, 0); };
-    var prefix = new Array(Math.max(0, difficulty | 0) + 1).join('0');
+    var prefix = new Array(difficulty + 1).join('0');
 
     var head = utf8(randomData);
     var startedAt = Date.now();
@@ -273,6 +301,8 @@
   return {
     SOLVE_TIMEOUT_MS: SOLVE_TIMEOUT_MS,
     CHUNK_SIZE: CHUNK_SIZE,
+    MAX_DIFFICULTY: MAX_DIFFICULTY,
+    MAX_RANDOM_DATA_LENGTH: MAX_RANDOM_DATA_LENGTH,
     sha256HexOfBytes: sha256HexOfBytes,
     sha256HexOfText: sha256HexOfText,
     leadingZeroHexCount: leadingZeroHexCount,

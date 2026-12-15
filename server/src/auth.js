@@ -9,11 +9,18 @@
 //   canonical = METHOD \n pathAndQuery \n bodyHash \n timestamp \n nonce \n deviceId
 //   bodyHash  = sha256hex(rawBody); sha256hex("") for bodyless requests
 //
-// Server checks, in order: device exists and is not revoked (device_id is
-// globally unique); signature valid; |now - timestamp| <= 5 min; nonce unseen
+// Server checks, in order: cheap format/clock-window shed pre-checks (no DB
+// or ECDSA spend); device exists and is not revoked (device_id is globally
+// unique); signature valid; |now - timestamp| <= 5 min; nonce unseen
 // (insert; purge entries older than 15 min); per-device rate limits.
 
-import { buildRequestCanonical, verifySignature, sha256Hex, bodyToBytes } from './canonical.js';
+import {
+  buildRequestCanonical,
+  verifySignature,
+  sha256Hex,
+  bodyToBytes,
+  MAX_SIGNATURE_B64_LENGTH,
+} from './canonical.js';
 import {
   isValidDeviceId,
   isValidNonce,
@@ -108,6 +115,22 @@ export async function authenticate(request, env, now) {
     return { ok: false, response: jsonError('invalid_timestamp', request, env, 401) };
   }
 
+  // Cheap load-shedding pre-checks, before the device lookup and any ECDSA
+  // verify: a malformed signature encoding or a timestamp outside the clock
+  // window can never authenticate, so reject it without spending a DB read
+  // or a verify. The authoritative post-signature clock-window check below
+  // stays in place (signature -> window -> nonce order is unchanged); this
+  // only short-circuits requests that already fail it.
+  if (
+    signature.length > MAX_SIGNATURE_B64_LENGTH ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(signature)
+  ) {
+    return { ok: false, response: jsonError('invalid_signature', request, env, 401) };
+  }
+  if (Math.abs(now - timestamp) > CLOCK_WINDOW_MS) {
+    return { ok: false, response: jsonError('timestamp_out_of_window', request, env, 401) };
+  }
+
   // 1. Device exists and is not revoked (device_id is globally unique).
   const device = await db
     .prepare('SELECT id, user_id, device_id, pubkey_jwk, revoked_at, last_seen_at FROM devices WHERE device_id = ?')
@@ -161,6 +184,9 @@ export async function authenticate(request, env, now) {
   }
 
   // 4. Nonce unseen: purge old entries, then insert; conflict means replay.
+  // The purge seeks on nonces_age (seen_at index, migrations/0001-schema.sql),
+  // so no schema change is needed to bound its cost: an empty range is an
+  // index seek, and expired rows are deleted once then gone.
   await db
     .prepare('DELETE FROM nonces WHERE seen_at < ?')
     .bind(now - NONCE_PURGE_MS)

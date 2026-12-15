@@ -22,7 +22,7 @@
   'use strict';
   if (window.__bgdQSGeometryLoaded) return;
   window.__bgdQSGeometryLoaded = true;
-  try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('geometry.load', { url: location.href }); } catch (_) {}
+  try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('geometry.load', { url: location.href }); } catch (_) { /* debug hook is best-effort */ }
 
   // Pixel-exact clip rewrite for the site's STATIC star rows (.star-ratings-static):
   // a gray base row (.stars-bottom) plus an absolutely-positioned pink clip layer
@@ -61,6 +61,16 @@
   // to page offset (c - ox) from that edge — the boundary is measured from ox,
   // NOT from the ink's first column (the left side bearing would be swallowed).
   const glyphCurveCache = {};
+  // Cache invalidation beyond the (family|size|weight|char) key and the
+  // document.fonts.status check in glyphAreaCurve: a font-weight/size change
+  // mid-session creates a NEW key and re-measures automatically, while a
+  // same-key webfont arriving late is caught by the status check and cleared
+  // here when the FontFaceSet finishes loading a batch.
+  if (document.fonts && typeof document.fonts.addEventListener === 'function') {
+    document.fonts.addEventListener('loadingdone', () => {
+      Object.keys(glyphCurveCache).forEach(k => { delete glyphCurveCache[k]; });
+    });
+  }
   // The star glyph lives either in the element's text (widget .qs-base spans)
   // or in its ::before content (static-row .star spans). Read whichever exists.
   function glyphInfoFor(el) {
@@ -140,40 +150,6 @@
     }
     return cellWidth;
   }
-  // Coverage area of the glyph left of page offset v (piecewise-linear inside
-  // the column containing v). v is measured from the glyph origin.
-  function curveAreaLeft(curve, v) {
-    const cum = curve.cum, ox = curve.ox;
-    let a = 0;
-    for (let x = 0; x < cum.length; x++) {
-      const ov = v - (x - ox);
-      if (ov <= 0) break;
-      const colCov = cum[x] - (x > 0 ? cum[x - 1] : 0);
-      a += (ov >= 1 ? 1 : ov) * colCov;
-    }
-    return a;
-  }
-  // The paint clip snaps to the device pixel grid: a column is painted when the
-  // clip edge passes its centre, so the effective boundary is an integer page-x
-  // (verified live 2026-12-14: the transition lands at every half-pixel centre).
-  // The ideal subpixel boundary therefore rounds to the nearest visible column
-  // set, which can miss the target area by up to a whole column (~10% for the
-  // site star). Pick the integer boundary whose visible glyph area is closest to
-  // frac and return the width that lands the clip edge exactly on it:
-  // width = boundary - the clip box's left edge. starLeft is the partial star's
-  // glyph origin (its cell's content edge), cellWidth the cell width.
-  function clipWidthForFrac(curve, frac, starLeft, cellWidth, rowLeft) {
-    const ideal = clipOffsetForFrac(curve, frac, cellWidth);
-    const base = starLeft + ideal;
-    let bestE = null, bestErr = Infinity;
-    for (let e = Math.floor(base) - 1; e <= Math.floor(base) + 2; e++) {
-      const vis = e - starLeft;
-      if (vis <= 0) continue;
-      const err = Math.abs(curveAreaLeft(curve, vis) - frac);
-      if (err < bestErr) { bestErr = err; bestE = e; }
-    }
-    return bestE - rowLeft;
-  }
   // Page-exact edge shift for the partial star (2.6.4). The canvas curve
   // under-reads the page glyph's trailing ink, and the page glyph's hinted
   // raster lands subpixel-shifted by the star's subpixel phase, so the
@@ -181,11 +157,20 @@
   // column. Measured live against the rendered site glyph (fill sweeps at
   // quarter fractions across stars 0/1/3, 2026-12-14): the shift is a smooth
   // function of the fraction and of phase = frac(starLeft). Calibrated at
-  // 12.8px; scales linearly with glyph size.
+  // 12.8px; scales linearly with glyph size. Bound: the linear scaling to
+  // other sizes is asserted, not re-measured per size, and there is no
+  // in-extension recalibration path (the constants come from a live-site
+  // measurement sweep). The correction itself is <~0.35px at 12.8px, so any
+  // mis-scaling error stays a fraction of that at ordinary sizes and grows
+  // only linearly with the glyph itself; tab/window zoom scales the CSS-px
+  // size the caller passes (re-measured per paint), it does not change the
+  // fitted shape. A non-positive/non-finite size falls back to the 12.8px
+  // calibration scale rather than poisoning the edge.
   function edgeCorrectionForFrac(frac, phase, size) {
     const base = -0.0288 + 0.5893 * frac - 0.26236 * frac * frac;
     const slope = 0.14958 - 0.02522 * frac;
-    return (base + slope * phase) * (size / 12.8);
+    const scale = Number.isFinite(size) && size > 0 ? size / 12.8 : 1;
+    return (base + slope * phase) * scale;
   }
   // The page-exact fractional clip edge for the partial star (2.6.4), as a
   // page-x boundary: the canvas curve's ideal offset plus the measured page
@@ -226,31 +211,38 @@
     if (baseSpans.length < 5) return false;
     const top = rowEl.querySelector('.stars-top');
     if (!top) return false;
+    const topSpans = [...top.querySelectorAll('.star')];
+    const k = Math.min(4, Math.floor(v));
+    // Bail-out BEFORE any write: callers treat false as "untouched", so a
+    // hidden/not-yet-laid-out row (zero-width spans) or a partially hydrated
+    // clip layer (no span at index k to clip against) must leave the row
+    // exactly as found instead of half-pinned with no clip write.
+    if (topSpans.length <= k) return false;
+    // Measure everything first, then write (the paintWidget pattern): every
+    // pin width is read here so the pin loop below performs no
+    // read-after-write layout flushes per span.
+    const baseWidths = baseSpans.map(s => s.getBoundingClientRect().width);
+    if (baseWidths.some(w => w <= 0)) return false;
     // Force border-box so the width we compute below maps 1:1 onto the clip box
     // regardless of the page's default sizing (the site resets to border-box, but
     // tippy clones / other contexts may not).
     setStyle(top, 'boxSizing', 'border-box');
-    const topSpans = [...top.querySelectorAll('.star')];
     for (let i = 0; i < topSpans.length && i < baseSpans.length; i++) {
-      const bw = baseSpans[i].getBoundingClientRect().width;
-      if (bw > 0) {
-        // border-box so the pinned width equals the gray twin's FULL box: with
-        // content-box the padding would make the pink glyph sit ~padding narrower
-        // than its twin, misaligning the clip boundary in flex layouts.
-        setStyle(topSpans[i], 'boxSizing', 'border-box');
-        setStyle(topSpans[i], 'width', bw + 'px');
-        setStyle(topSpans[i], 'flexShrink', '0');
-      }
+      // border-box so the pinned width equals the gray twin's FULL box: with
+      // content-box the padding would make the pink glyph sit ~padding narrower
+      // than its twin, misaligning the clip boundary in flex layouts.
+      setStyle(topSpans[i], 'boxSizing', 'border-box');
+      setStyle(topSpans[i], 'width', baseWidths[i] + 'px');
+      setStyle(topSpans[i], 'flexShrink', '0');
     }
     // Measure the pink row AFTER pinning so the clip boundary follows where the
     // glyphs actually render (origin offsets and prior compression included).
+    // Defensive backstop: the pre-write base reads already reject the
+    // hidden/not-laid-out row, and pinning to those positive widths cannot
+    // re-zero a span — this only fires when the clip layer itself is
+    // unpaintable (e.g. display:none), and the next pass retries it then.
     const rects = topSpans.map(s => s.getBoundingClientRect());
     if (!rects.length || rects.some(r => r.width <= 0)) return false;
-    const k = Math.min(4, Math.floor(v));
-    // A partially hydrated clip layer (fewer spans than floor(v)+1) must not
-    // index past its own rects: bail and leave the row to the site's value
-    // instead of throwing out of the caller's whole paint pass.
-    if (k >= rects.length) return false;
     const frac = Math.max(0, Math.min(1, v - k));
     // CLIP ORIGIN: .stars-top clips at its padding box (overflow), and with the
     // border-box width set above the visible right edge sits at topRect.left + W
@@ -273,6 +265,9 @@
     // width-clip — their boundary sits exactly on a star edge, where there is no
     // ink to feather. Falls back to the plain width fraction when the glyph
     // cannot be measured.
+    // Fallback widths (no curve / whole stars) snap UP to the same 1/64px
+    // layout grid as pinnedW below, so the width-clip and clip-path paths
+    // land on one grid instead of differing by a 2dp rounding residue.
     let widthPx, clipPx;
     if (v <= 0) {
       widthPx = '0px';
@@ -297,14 +292,14 @@
         widthPx = pinnedW + 'px';
         clipPx = 'inset(0px ' + Math.max(0, tr.left + pinnedW - edge).toFixed(4) + 'px 0px 0px)';
       } else {
-        widthPx = Math.max(0, rects[k].left + frac * rects[k].width - tr.left + borderR).toFixed(2) + 'px';
+        widthPx = (Math.ceil(Math.max(0, rects[k].left + frac * rects[k].width - tr.left + borderR) * 64) / 64) + 'px';
         clipPx = '';
       }
     } else {
       // frac === 0 (whole stars): boundary at the partial star's left edge;
       // frac >= 1 (all five): boundary at its right edge.
       const off = frac >= 1 ? rects[k].width : 0;
-      widthPx = Math.max(0, rects[k].left + off - tr.left + borderR).toFixed(2) + 'px';
+      widthPx = (Math.ceil(Math.max(0, rects[k].left + off - tr.left + borderR) * 64) / 64) + 'px';
       clipPx = '';
     }
     // Compare-before-write on BOTH properties: an unchanged value performs no
@@ -350,8 +345,16 @@
     const direct = row.closest('[game_id]');
     if (direct) {
       const id = direct.getAttribute('game_id');
-      if (id && GAME_ID_RE.test(id)) return id;
+      if (id && GAME_ID_RE.test(id)) { row.__qsGeomGameId = id; return id; }
     }
+    // Slow-path cache on the row itself: listing/sorted views have no
+    // game_id ancestor, so without this every paint re-ran up to 7 subtree
+    // queries per row. Only POSITIVE resolutions are cached — a null here
+    // may just mean the owning card has not been inserted yet, and the next
+    // paint must re-resolve. The direct-ancestor check above still runs
+    // first on every call, so a row that gains a game_id ancestor (or is
+    // re-homed under one) refreshes the cache instead of serving it stale.
+    if (row.__qsGeomGameId && GAME_ID_RE.test(row.__qsGeomGameId)) return row.__qsGeomGameId;
     let node = row.parentElement;
     for (let depth = 0; node && depth < 7; depth++, node = node.parentElement) {
       const ids = new Set();
@@ -360,7 +363,7 @@
           const v = el.getAttribute('game_id');
           if (v && GAME_ID_RE.test(v)) ids.add(v);
         });
-      if (ids.size === 1) return [...ids][0];
+      if (ids.size === 1) { row.__qsGeomGameId = [...ids][0]; return row.__qsGeomGameId; }
       if (ids.size > 1) return null;
     }
     return null;
@@ -369,7 +372,6 @@
   window.__bgdQSGeometry = {
     fixStaticRow: fixStaticRow, restoreStaticRow: restoreStaticRow, rowGameId: rowGameId,
     clipOffsetForEl: clipOffsetForEl, clipOffsetForFrac: clipOffsetForFrac,
-    clipWidthForFrac: clipWidthForFrac, curveAreaLeft: curveAreaLeft,
     pageEdgeForFrac: pageEdgeForFrac, edgeCorrectionForFrac: edgeCorrectionForFrac,
     glyphInfoFor: glyphInfoFor, glyphAreaCurve: glyphAreaCurve
   };

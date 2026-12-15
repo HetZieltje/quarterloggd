@@ -53,14 +53,28 @@
   // manifest's localhost dev permission). Signed headers and rating bodies
   // must never travel cleartext to an arbitrary host, and an attacker-chosen
   // origin is what makes a signed request replayable elsewhere.
+  // Allowlist: the shipped worker origin, any *.workers.dev deployment,
+  // or loopback (http/https) for local dev. Any other HTTPS host is
+  // rejected, so a settings-write primitive cannot silently redirect
+  // ratings + signed requests to an attacker origin. The canonical 7th
+  // field stays normalizeOrigin(serverOrigin) client-side and url.origin
+  // server-side; this only narrows which origin may be configured.
+  function isLoopbackHost(host) {
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  }
   function isAllowedServerUrl(value) {
     if (typeof value !== 'string' || !value) return false;
     let parsed = null;
     try { parsed = new URL(value); } catch (_) { return false; }
-    if (parsed.protocol === 'https:') return true;
-    if (parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname;
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (isLoopbackHost(parsed.hostname)) {
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    }
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'qs-sync.qs-sync.workers.dev' || host.slice(-13) === '.workers.dev';
+  }
+  function serverOriginOf(value) {
+    try { return new URL(value).origin; } catch (_) { return null; }
   }
   function normalizeServerUrl(value) {
     return String(value).replace(/\/+$/, '');
@@ -285,6 +299,14 @@
     // at await points inside one service worker; a per-key promise chain keeps
     // each logical update atomic.
     const locks = new Map();
+    // Cross-suspend note (C1): MV3 evaporates these chains on SW kill,
+    // but Chrome runs at most one SW instance for this extension, so a
+    // chain can never be held by a live rival -- a dead instance's
+    // continuation never resumes. What must survive is state, not the
+    // chain: every critical section re-reads storage inside the lock
+    // (never acts on a pre-await snapshot), and echo markers are
+    // persisted in the apply batch itself (apply/isEcho), so mutual
+    // exclusion-by-re-read and echo suppression both hold after a wake.
     function withLock(name, fn) {
       const prev = locks.get(name) || Promise.resolve();
       const next = prev.then(fn, fn);
@@ -470,7 +492,22 @@
 
     async function getPending() {
       const items = await get(PENDING_KEY);
-      return items[PENDING_KEY] || null;
+      const pending = items[PENDING_KEY] || null;
+      // The challenge token is a bearer credential in plaintext local
+      // storage: enforce its server expiry (and drop long-stale records
+      // past a day even if no expiry was stamped) so it cannot sit
+      // usable indefinitely. clearPending() on use/verify remains the
+      // caller's job; this is the bounds-it half.
+      if (pending && typeof pending === 'object') {
+        const exp = Number(pending.expiresAt);
+        const created = Number(pending.createdAt) || Number(pending.at) || 0;
+        if ((Number.isFinite(exp) && exp > 0 && now() > exp) ||
+            (created > 0 && now() - created > 24 * 60 * 60 * 1000)) {
+          try { await remove(PENDING_KEY); } catch (_) { await setLastError('pending_expired_clear_failed'); }
+          return null;
+        }
+      }
+      return pending;
     }
     async function setPending(pending) {
       await set({ [PENDING_KEY]: pending });
@@ -488,6 +525,55 @@
     }
     async function setMeta(account, gameId, meta) {
       await set({ [metaKey(account, gameId)]: meta });
+    }
+    // Bulk meta read for a known id set: one get(keys) instead of one
+    // round-trip per game (M5 pull/drain perf).
+    async function getMetas(account, gameIds) {
+      const out = {};
+      const ids = (gameIds || []).map(function (g) { return String(g); });
+      if (!ids.length) return out;
+      const keys = ids.map(function (g) { return metaKey(account, g); });
+      const items = await get(keys);
+      ids.forEach(function (g) { const v = items[metaKey(account, g)]; if (v !== undefined) out[g] = v; });
+      return out;
+    }
+    // Bulk meta write: one set() for the whole batch (M5).
+    async function setMetas(account, entries) {
+      const batch = {};
+      (entries || []).forEach(function (e) { if (e && e.gameId !== undefined) batch[metaKey(account, e.gameId)] = e.meta; });
+      if (Object.keys(batch).length) await set(batch);
+    }
+    // Stamp syncedAt for accepted push snapshots in ONE read-modify-write
+    // under the queue lock: metas read via one get(keys), queue read once,
+    // all stamps written in one set(). A snapshot is skipped when its meta
+    // moved on or a newer queue entry replaced it during the flight --
+    // exactly the per-item guard, without per-item round-trips.
+    function stampSyncedAt(account, snapshots) {
+      const list = snapshots || [];
+      if (!list.length) return Promise.resolve({ stamped: 0 });
+      return withLock('queue:' + account, async function () {
+        const ids = list.map(function (it) { return String(it.gameId); });
+        const metas = await getMetas(account, ids);
+        const q = await getQueue(account);
+        const batch = {};
+        let stamped = 0;
+        list.forEach(function (item) {
+          const g = String(item.gameId);
+          const e = item.entry || {};
+          const metaNow = metas[g];
+          if (!metaNow || metaNow.updatedAt !== e.updatedAt) return;
+          const cur = q[g];
+          if (cur && cur.updatedAt === e.updatedAt && cur.stars === e.stars) return;
+          batch[metaKey(account, g)] = {
+            updatedAt: metaNow.updatedAt,
+            deviceId: metaNow.deviceId || null,
+            syncedAt: now(),
+          };
+          stamped++;
+        });
+        if (stamped) await set(batch);
+        return { stamped: stamped };
+      });
     }
     async function listMeta(account) {
       const all = await get(null);
@@ -621,25 +707,71 @@
       if (!list.length) recentApplies.delete(key);
     }
 
+    // The persisted FIFO lives inside the single apply marker value
+    // (marker.recent): apply stays ONE set of {stars, meta, marker}
+    // while the full recent-apply history survives SW suspend.
+    async function loadApplyList(account) {
+      const k = applyKey(account);
+      const items = await get(k);
+      const marker = items[k];
+      const list = [];
+      if (marker && Array.isArray(marker.recent)) {
+        marker.recent.forEach(function (m) {
+          if (m && typeof m.key === 'string' && Number.isFinite(m.stars) && Number.isFinite(m.at)) list.push(m);
+        });
+      }
+      return pruneApplies(list);
+    }
+    async function saveApplyList(account, list) {
+      pruneApplies(list);
+      while (list.length > 200) list.shift();
+      const k = applyKey(account);
+      const items = await get(k);
+      const cur = items[k];
+      if (!cur || typeof cur !== 'object') { if (list.length) await set({ [k]: { key: list[list.length - 1].key, stars: list[list.length - 1].stars, at: list[list.length - 1].at, recent: list.slice() } }); return; }
+      const next = Object.assign({}, cur);
+      if (list.length) next.recent = list.slice(); else delete next.recent;
+      await set({ [k]: next });
+    }
+
     function apply(account, gameId, stars, meta) {
       const sk = starsKey(account, gameId);
       const marker = { key: sk, stars: stars, at: now() };
       return withLock('apply:' + account, async function () {
-        // Remember before the write: the change event can be delivered before
-        // the write callback resolves. A failed write forgets it again so it
-        // cannot suppress a later real edit.
+        // Persist the echo FIFO in the SAME batch as the write (and, for
+        // tombstones, in the marker-first batch): an SW suspend between
+        // apply and the change event must not lose echo suppression (C1).
+        const list = await loadApplyList(account);
+        // Merge any in-memory-only entries from this instance.
+        const mem = recentApplies.get(sk);
+        if (mem) mem.forEach(function (m) {
+          if (!list.some(function (x) { return x.key === m.key && x.at === m.at && x.stars === m.stars; })) list.push(m);
+        });
+        list.push(marker);
+        pruneApplies(list);
+        // De-duplicate by (key, stars): a resumed/replayed apply of the
+        // same value must not grow the persisted FIFO (idempotent dump).
+        const seen = {};
+        const deduped = [];
+        list.forEach(function (m) {
+          const kk = m.key + '|' + m.stars;
+          if (seen[kk]) return;
+          seen[kk] = true; deduped.push(m);
+        });
+        list.length = 0;
+        deduped.forEach(function (m) { list.push(m); });
+        while (list.length > 200) list.shift();
         rememberApply(sk, marker);
+        const persistedMarker = Object.assign({}, marker, { recent: list.slice() });
         try {
           if (stars === 0) {
-            // Tombstone: marker first so the removal event can never arrive
-            // before its marker; V1 treats an absent key as "no rating".
-            await set({ [metaKey(account, gameId)]: meta, [applyKey(account)]: marker });
+            await set({ [metaKey(account, gameId)]: meta, [applyKey(account)]: persistedMarker });
             await remove(sk);
           } else {
             await set({
               [sk]: stars,
               [metaKey(account, gameId)]: meta,
-              [applyKey(account)]: marker,
+              [applyKey(account)]: persistedMarker,
             });
           }
         } catch (err) {
@@ -655,36 +787,110 @@
       return Number.isFinite(n) ? n : NaN;
     }
 
+    // Echo consumption across the three stores (in-memory ring,
+    // persisted marker.recent FIFO, legacy top-level marker). A record
+    // left in any store after its echo was consumed must never swallow
+    // a later genuine edit back to the applied value:
+    //  - Memory hit: splice the ring and remember a tombstone
+    //    {key, stars, at} in consumedApplies. No storage write (the
+    //    apply already wrote one set; a second set here would emit a
+    //    spurious onChanged for the marker key).
+    //  - Persisted/top hit with a matching tombstone (same key+stars,
+    //    at <= tombstone.at, within TTL): the echo was already consumed
+    //    in this instance -- clean the persisted stores now (one marker
+    //    rewrite/removal under the apply lock) and report NOT an echo,
+    //    so the genuine edit queues.
+    //  - Persisted/top hit with no tombstone: a genuinely unconsumed
+    //    echo (e.g. delivered after an SW restart, when consumedApplies
+    //    is empty but the persisted FIFO survived): consume it from
+    //    every store and report an echo.
+    // Residual: an echo consumed pre-restart followed by a genuine
+    // edit-back post-restart (before any new apply) sees no tombstone
+    // and is suppressed once; that consumption cleans all stores, so
+    // the next edit-back queues.
+    const consumedApplies = [];
+    function pruneConsumed() {
+      const cutoff = now() - ECHO_TTL_MS;
+      while (consumedApplies.length && consumedApplies[0].at < cutoff) consumedApplies.shift();
+    }
+    function findConsumed(key, value, at) {
+      pruneConsumed();
+      for (let i = consumedApplies.length - 1; i >= 0; i--) {
+        const c = consumedApplies[i];
+        if (c.key === key && c.stars === value && at <= c.at) return c;
+      }
+      return null;
+    }
+    // One marker rewrite/removal under the apply lock: drop one matching
+    // recent entry, neuter a matching top level (at=0 is outside every
+    // TTL check), remove the key when nothing remains.
+    async function cleanupPersistedEcho(account, key, value) {
+      const cutoff = now() - ECHO_TTL_MS;
+      return withLock('apply:' + account, async function () {
+        const k = applyKey(account);
+        const marker = (await get(k))[k];
+        if (!marker || typeof marker !== 'object') return false;
+        const list = pruneApplies(Array.isArray(marker.recent) ? marker.recent.slice() : []);
+        let hit = -1;
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].key === key && list[i].stars === value && list[i].at >= cutoff) { hit = i; break; }
+        }
+        if (hit >= 0) list.splice(hit, 1);
+        const topMatches = marker.key === key && marker.stars === value &&
+          Number.isFinite(marker.at) && now() - marker.at <= ECHO_TTL_MS;
+        if (hit < 0 && !topMatches) return false;
+        if (!list.length && topMatches) {
+          await remove(k);
+        } else {
+          const next = Object.assign({}, marker);
+          if (topMatches) next.at = 0;
+          if (list.length) next.recent = list; else delete next.recent;
+          await set({ [k]: next });
+        }
+        return true;
+      });
+    }
+
     async function isEcho(account, key, newValue) {
       const value = normalizeStars(newValue);
       if (!Number.isFinite(value)) return false;
-      const list = recentApplies.get(key);
-      if (list) {
-        pruneApplies(list);
-        for (let i = 0; i < list.length; i++) {
-          if (list[i].stars === value) {
-            list.splice(i, 1);
-            if (!list.length) recentApplies.delete(key);
+      const cutoff = now() - ECHO_TTL_MS;
+      // 1) In-memory ring hit: consume + tombstone, no storage write.
+      const mem = recentApplies.get(key);
+      if (mem) {
+        pruneApplies(mem);
+        for (let i = 0; i < mem.length; i++) {
+          if (mem[i].stars === value) {
+            const consumed = mem[i];
+            mem.splice(i, 1);
+            if (!mem.length) recentApplies.delete(key);
+            pruneConsumed();
+            consumedApplies.push({ key: key, stars: value, at: consumed.at });
             return true;
           }
         }
       }
+      // 2) Persisted stores.
       const k = applyKey(account);
-      const items = await get(k);
-      const marker = items[k];
-      if (marker && marker.key === key && marker.stars === value &&
-          now() - marker.at <= ECHO_TTL_MS) {
-        // Consume the persisted marker: a later event with the same value is a
-        // real edit, not a replay of this apply.
-        await withLock('apply:' + account, async function () {
-          const cur = (await get(k))[k];
-          if (cur && cur.key === marker.key && cur.stars === marker.stars && cur.at === marker.at) {
-            await remove(k);
-          }
-        });
-        return true;
+      const marker = (await get(k))[k];
+      if (!marker || typeof marker !== 'object') return false;
+      const recent = Array.isArray(marker.recent) ? marker.recent : [];
+      let recentHitAt = null;
+      for (let i = 0; i < recent.length; i++) {
+        const m = recent[i];
+        if (m && m.key === key && m.stars === value && Number.isFinite(m.at) && m.at >= cutoff) { recentHitAt = m.at; break; }
       }
-      return false;
+      const topHit = marker.key === key && marker.stars === value &&
+        Number.isFinite(marker.at) && now() - marker.at <= ECHO_TTL_MS;
+      if (recentHitAt === null && !topHit) return false;
+      const hitAt = recentHitAt !== null ? recentHitAt : marker.at;
+      if (findConsumed(key, value, hitAt)) {
+        // Already consumed in this instance: clean up, not an echo.
+        await cleanupPersistedEcho(account, key, value);
+        return false;
+      }
+      await cleanupPersistedEcho(account, key, value);
+      return true;
     }
 
     /* ---------------- V1 stars keys ---------------- */
@@ -1647,6 +1853,29 @@
           snapshot[g] = { stars: 0, updatedAt: e.updatedAt };
         }
       }
+      // Meta-only local tombstones (C2): a clear made in local mode stamps
+      // meta (syncedAt:null) and may queue nothing, and a queued tombstone
+      // may already have drained/evicted. Any src meta with no src stars
+      // key is a delete intent: propagate it to dst under the same LWW
+      // rule, even when dst has no stars key yet (so a later pull cannot
+      // resurrect the server copy over an unstamped dst).
+      const srcMetas = await listMeta(srcSid);
+      const dstMetas0 = await listMeta(dstSid);
+      const metaKeys = Object.keys(srcMetas).sort(function (a, b) { return Number(a) - Number(b); });
+      for (let i = 0; i < metaKeys.length; i++) {
+        const g = metaKeys[i];
+        const sMeta = srcMetas[g];
+        if (!sMeta || !Number.isFinite(sMeta.updatedAt) || sMeta.updatedAt <= 0) continue;
+        if (srcStars0[g] !== undefined) continue; // live rating: P2 above
+        if (srcQ0[g] && srcQ0[g].stars === 0) continue; // queue tombstone: above
+        if (!lwwSrcWins(sMeta, dstMetas0[g] || null)) continue;
+        await apply(dstSid, g, 0, {
+          updatedAt: sMeta.updatedAt,
+          deviceId: sMeta.deviceId || 'combine',
+          syncedAt: sMeta.syncedAt !== undefined ? sMeta.syncedAt : null,
+        });
+        snapshot[g] = { stars: 0, updatedAt: sMeta.updatedAt };
+      }
       all = await get(null);
       const logKeys = Object.keys(all).filter(function (k) {
         const p = parseLogKey(k);
@@ -2236,6 +2465,9 @@
       clearPending: clearPending,
       getMeta: getMeta,
       setMeta: setMeta,
+    getMetas: getMetas,
+    setMetas: setMetas,
+    stampSyncedAt: stampSyncedAt,
       listMeta: listMeta,
       getQueue: getQueue,
       upsertQueue: upsertQueue,
@@ -2296,6 +2528,7 @@
     ECHO_TTL_MS: ECHO_TTL_MS,
     normalizeSettings: normalizeSettings,
     isAllowedServerUrl: isAllowedServerUrl,
+    serverOriginOf: serverOriginOf,
     normalizeServerUrl: normalizeServerUrl,
     starsKey: starsKey,
     logKey: logKey,

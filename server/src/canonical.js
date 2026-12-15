@@ -37,9 +37,21 @@ export function bodyToBytes(body) {
   return body;
 }
 
-/** Normalize an origin the same way the client does (strip trailing slashes). */
+/**
+ * Normalize an origin exactly as the client does (background/v2-identity.js):
+ * reduce to the bare origin via new URL(s).origin, guarded against an opaque
+ * 'null' origin, falling back to a trailing-slash strip for unparseable
+ * strings. Both sides must produce the identical seventh canonical line for
+ * the same input (a serverUrl carrying a path reduces to its bare origin).
+ */
 export function normalizeOrigin(origin) {
-  return String(origin || '').replace(/\/+$/, '');
+  const raw = String(origin || '');
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.origin && parsed.origin !== 'null') return parsed.origin;
+  } catch { /* not an absolute URL: keep the trailing-slash strip below */ }
+  return raw.replace(/\/+$/, '');
 }
 
 /**
@@ -90,7 +102,10 @@ export async function buildRequestCanonical(parts) {
  * @returns {string}
  */
 export function buildVerifyCanonical(token, deviceId, serverOrigin) {
-  return ['QS-VERIFY', token, deviceId, serverOrigin].join('\n');
+  // Normalized like the request canonical: the client signs
+  // normalizeOrigin(serverUrl), so a path-carrying QS_SERVER_ORIGIN must
+  // reduce to its bare origin here too or every verify fails.
+  return ['QS-VERIFY', token, deviceId, normalizeOrigin(serverOrigin)].join('\n');
 }
 
 function base64ToBytes(b64) {
@@ -110,7 +125,8 @@ const ECDSA_ALG = { name: 'ECDSA', hash: 'SHA-256' };
 
 // A P-256 ECDSA signature is ~70-72 DER bytes (~96 base64 chars). Anything far
 // beyond that is malformed input; reject it before atob allocates for it.
-const MAX_SIGNATURE_B64_LENGTH = 256;
+// Exported so auth.js can shed over-long signatures before any ECDSA work.
+export const MAX_SIGNATURE_B64_LENGTH = 256;
 
 /** Import an EC P-256 public JWK for verification. Throws on malformed keys. */
 export async function importPublicKey(jwk) {

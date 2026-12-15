@@ -9,15 +9,67 @@ const QS2Pow = require('../../background/v2-pow.js');
 const QS2Connect = require('../../background/v2-connect.js');
 const fakes = require('./fakes.js');
 
+// Minimal IndexedDB stand-in for the two stores v2-identity uses. CryptoKey
+// objects are stored as-is (inert handles under Node), matching the real
+// non-extractable persistence path. The private JWK is never persisted to
+// chrome.storage.local, so the rig must offer IndexedDB like production.
+function createFakeIndexedDb() {
+  const stores = { keys: new Map(), 'fallback-keys': new Map() };
+  function makeDb() {
+    return {
+      objectStoreNames: { contains: function (name) { return Object.prototype.hasOwnProperty.call(stores, name); } },
+      transaction: function (name) {
+        const tx = {};
+        tx.objectStore = function () {
+          return {
+            get: function (key) {
+              const req = {};
+              setImmediate(function () {
+                req.result = stores[name].has(key) ? stores[name].get(key) : null;
+                if (req.onsuccess) req.onsuccess();
+              });
+              return req;
+            },
+            put: function (value, key) {
+              setImmediate(function () {
+                stores[name].set(key, value);
+                if (tx.oncomplete) tx.oncomplete();
+              });
+              return {};
+            },
+          };
+        };
+        return tx;
+      },
+    };
+  }
+  return {
+    stores: stores,
+    open: function () {
+      const req = { result: makeDb() };
+      setImmediate(function () {
+        if (req.onupgradeneeded) req.onupgradeneeded();
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+}
+
 function createRig(options) {
   const opts = options || {};
   const clock = { now: opts.now === undefined ? Date.UTC(2026, 11, 11, 12, 0, 0) : opts.now };
-  const chrome = fakes.createFakeChrome();
+  // opts.chrome supplies a ready-made fake (takes precedence); otherwise
+  // opts.chromeOptions / opts.controllableStorage shape the default fake.
+  // The default remains the synchronous fake (no holds) unless requested.
+  const chrome = opts.chrome || fakes.createFakeChrome(
+    opts.chromeOptions || (opts.controllableStorage ? { controllable: true } : undefined));
   const store = QS2Store.createStore({ chrome: chrome, now: function () { return clock.now; } });
+  const indexedDB = opts.indexedDB !== undefined ? opts.indexedDB : createFakeIndexedDb();
   const identity = QS2Identity.createIdentity({
     chrome: chrome,
     crypto: globalThis.crypto,
-    indexedDB: null, // exercises the documented storage fallback
+    indexedDB: indexedDB,
   });
   const timers = fakes.createFakeTimers();
   let handlerFn = opts.fetch || async function () {
@@ -55,8 +107,10 @@ function createRig(options) {
   return {
     clock: clock,
     chrome: chrome,
+    storageControl: chrome._control || null,
     store: store,
     identity: identity,
+    indexedDB: indexedDB,
     timers: timers,
     fetchFn: fetchFn,
     engine: engine,

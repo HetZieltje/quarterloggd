@@ -5,9 +5,15 @@
 // extension origin: content-script IndexedDB belongs to backloggd.com, and a
 // key there would hand the site a signing oracle. Platforms that cannot persist
 // CryptoKey objects fall back to an extractable JWK in a DEDICATED IndexedDB
-// store (isolated from every other extension key); only when IndexedDB is
-// absent entirely does it live in chrome.storage.local. The options UI flags
-// either fallback (see getKeyStorageKind()).
+// store (isolated from every other extension key). The private JWK is NEVER
+// persisted to chrome.storage.local: every extension page can read that store,
+// so a plaintext private key there would hand any extension-context reader a
+// permanent signing identity. When IndexedDB is absent or unusable the
+// fallback hard-fails instead of persisting silently (the device must rebind
+// on a platform with IndexedDB); a legacy loose chrome.storage.local copy is
+// migrated into the dedicated store and deleted when IndexedDB works, and
+// rejected/deleted when it does not. The options UI flags the fallback (see
+// getKeyStorageKind()).
 //
 // Plain script (no bundler): loads as QS2Identity in the service worker via
 // importScripts and as a CommonJS module under Node for the unit tests.
@@ -269,10 +275,10 @@
     }
 
     // Fallback ladder from section 5.1. The extractable JWK is isolated in the
-    // dedicated IndexedDB store whenever IndexedDB exists (only CryptoKey
-    // persistence is unsupported there); chrome.storage.local is the last
-    // resort when IndexedDB is absent entirely. getKeyStorageKind() reports
-    // which destination the current key came from.
+    // dedicated IndexedDB store; chrome.storage.local is never a destination
+    // for a private JWK. A loose storage copy is read only as a migration
+    // source (see adoptFallback) when IndexedDB works. getKeyStorageKind()
+    // reports which destination the current key came from.
     //
     // A read failure is never "no fallback": regenerating over a stored JWK
     // would orphan the server-bound identity, so it throws when neither
@@ -289,7 +295,17 @@
       }
       const items = await storageGet(FALLBACK_JWK_KEY);
       const jwk = items[FALLBACK_JWK_KEY];
-      if (isPrivateJwk(jwk)) return { jwk: jwk, kind: 'storage-fallback' };
+      if (isPrivateJwk(jwk)) {
+        if (!idbFactory) {
+          // No dedicated store to migrate into: refuse to adopt a plaintext
+          // private key loose in chrome.storage.local. Delete it so the
+          // exposed state is sanitized and the next attempt must rebind.
+          keyStorageKind = 'error';
+          try { await storageRemove(FALLBACK_JWK_KEY); } catch (_) { /* hard error below is the signal */ }
+          throw new Error('identity_storage_fallback_rejected');
+        }
+        return { jwk: jwk, kind: 'storage-fallback' };
+      }
       if (idbError) {
         throw new Error('identity_fallback_read_failed: ' + String(idbError && idbError.message || idbError));
       }
@@ -297,23 +313,28 @@
     }
 
     async function adoptFallback(stored) {
+      let kind = stored.kind;
+      if (kind === 'storage-fallback') {
+        // Migration source only: a loose private JWK in chrome.storage.local
+        // is never a usable resting place. Move it into the dedicated store
+        // and delete the loose copy BEFORE adopting it; if the move fails,
+        // hard-fail instead of silently signing with the loose copy at rest.
+        // The JWK is unchanged, so the bound identity survives the move.
+        try {
+          await idbPutFallbackJwk(stored.jwk);
+        } catch (err) {
+          keyStorageKind = 'error';
+          throw new Error('identity_fallback_migrate_failed: ' + String(err && err.message || err));
+        }
+        kind = 'indexeddb-fallback';
+        try { await storageRemove(FALLBACK_JWK_KEY); } catch (_) { /* dedicated copy wins on later loads */ }
+      }
       // Non-extractable in memory: signing needs no export, the persisted JWK
       // stays the weakest link. The stored JWK IS the bound identity (its
       // public half is already on the server): adopt it, never regenerate.
       const privateKey = await cryptoApi.subtle.importKey(
         'jwk', stored.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']
       );
-      let kind = stored.kind;
-      if (kind === 'storage-fallback' && idbFactory) {
-        // A loose copy from before the isolation: move it into the dedicated
-        // store now that IndexedDB is usable. The JWK is unchanged, so the
-        // identity survives the move; a failed move keeps the loose copy.
-        try {
-          await idbPutFallbackJwk(stored.jwk);
-          kind = 'indexeddb-fallback';
-          try { await storageRemove(FALLBACK_JWK_KEY); } catch (_) { /* keep both, dedicated wins */ }
-        } catch (_) { /* keep the loose copy */ }
-      }
       keyStorageKind = kind;
       cached = {
         privateKey: privateKey,
@@ -323,15 +344,23 @@
       return cached;
     }
 
+    // The dedicated IndexedDB store is the ONLY destination for a persisted
+    // private JWK. Never fall through to chrome.storage.local: a plaintext
+    // extractable key there is readable by every extension page. Absent or
+    // unwritable IndexedDB is a hard error (fail loud, force rebind on a
+    // platform with IndexedDB), never silent persistence.
     async function persistFallbackJwk(jwk) {
-      if (idbFactory) {
-        try {
-          await idbPutFallbackJwk(jwk);
-          return 'indexeddb-fallback';
-        } catch (_) { /* dedicated store unusable: ordinary storage is the last resort */ }
+      if (!idbFactory) {
+        keyStorageKind = 'error';
+        throw new Error('identity_fallback_persist_failed: indexeddb_unavailable');
       }
-      await storageSet({ [FALLBACK_JWK_KEY]: jwk });
-      return 'storage-fallback';
+      try {
+        await idbPutFallbackJwk(jwk);
+        return 'indexeddb-fallback';
+      } catch (err) {
+        keyStorageKind = 'error';
+        throw new Error('identity_fallback_persist_failed: ' + String(err && err.message || err));
+      }
     }
 
     async function loadFallback() {
@@ -352,8 +381,8 @@
         record = await idbGet();
       } catch (err) {
         if (err && err.message === 'indexeddb_unavailable') {
-          // Platform without a CryptoKey-capable IndexedDB: the documented
-          // extractable-JWK fallback is the only option.
+          // No IndexedDB at all: loadFallback hard-fails rather than persist
+          // a private JWK to chrome.storage.local (see persistFallbackJwk).
           return loadFallback();
         }
         // A read FAILURE is not "no record": regenerating here would overwrite
@@ -364,6 +393,13 @@
       if (record && record.privateKey && record.publicJwk) {
         keyStorageKind = 'indexeddb';
         cached = { privateKey: record.privateKey, publicJwk: record.publicJwk, fallback: false };
+        // Sanitize: a legacy loose private JWK in chrome.storage.local must
+        // not outlive a healthy CryptoKey record. Best-effort only; a failed
+        // cleanup leaves the state no worse than it was found.
+        try {
+          const items = await storageGet(FALLBACK_JWK_KEY);
+          if (isPrivateJwk(items[FALLBACK_JWK_KEY])) await storageRemove(FALLBACK_JWK_KEY);
+        } catch (_) { /* the healthy record above is authoritative */ }
         return cached;
       }
       if (record) {

@@ -48,7 +48,7 @@
         if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
         var lk = String(k).toLowerCase();
         // Privacy line (rule 3): never log secrets/session material/keys.
-        if (/password|cookie|secret|private|session|authorization|token|keypair|jwk/.test(lk) && lk !== 'tokenType') { out[k] = '[redacted]'; continue; }
+        if (/password|cookie|secret|private|session|authorization|token|keypair|jwk|signature|nonce/.test(lk) && lk !== 'tokenType') { out[k] = '[redacted]'; continue; }
         out[k] = clean(v[k], depth + 1);
       }
       return out;

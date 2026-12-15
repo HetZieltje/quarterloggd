@@ -112,6 +112,11 @@
     settings: { storageMode: 'local', showOthers: true, shareEnabled: true, verboseDebug: false },
     status: null
   };
+  // Previewed combine pair pins the confirmation to the displayed plan;
+  // any later select change must reset the panel (Major 2).
+  var previewPair = null;
+  var lastAdoptedToken = '';
+  var staleNoticeToken = '';
 
   // In-flight guards: a local verify owns the challenge box until its answer,
   // and load/import generations keep an older slower response from
@@ -259,7 +264,7 @@
     return send({ type: 'qs2_getSettings' }).then(function (response) {
       if (gen !== settingsGen) return; // a newer load/save owns the controls
       if (!response.ok) {
-        showResult(els.settingsResult, false, response.error || 'Could not load settings.');
+        showResult(els.settingsResult, false, friendly(response.error) || response.error || 'Could not load settings.');
         return;
       }
       applySettings(response.settings || response);
@@ -269,7 +274,7 @@
   function saveSettings(patch) {
     return send({ type: 'qs2_setSettings', patch: patch }).then(function (response) {
       if (!response.ok) {
-        showResult(els.settingsResult, false, response.error || 'Could not save settings.');
+        showResult(els.settingsResult, false, friendly(response.error) || response.error || 'Could not save settings.');
         return loadSettings();
       }
       // The save answer is newer than any load started before it.
@@ -345,7 +350,7 @@
       ta.style.position = 'absolute'; ta.style.left = '-9999px';
       document.body.appendChild(ta); ta.select();
       var okCopy = false;
-      try { okCopy = document.execCommand('copy'); } catch (e) {}
+      try { okCopy = document.execCommand('copy'); } catch (e) { okCopy = false; }
       document.body.removeChild(ta); done(okCopy);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -548,6 +553,7 @@
 
   function renderScopes(scopes) {
     scopes = Array.isArray(scopes) ? scopes : [];
+    var prevSrc = els.combineSrc.value, prevDst = els.combineDst.value;
     els.scopeList.textContent = '';
     els.combineSrc.textContent = '';
     els.combineDst.textContent = '';
@@ -596,6 +602,15 @@
     if (els.combineSrc.options.length > 1) {
       els.combineDst.selectedIndex = els.combineDst.selectedIndex === 0 ? 1 : els.combineDst.selectedIndex;
     }
+    // Restore prior selection when still present; if rebuilt pair differs
+    // from the previewed pair, the checked confirmation is stale.
+    function restore(sel, val) {
+      for (var i = 0; i < sel.options.length; i++) if (sel.options[i].value === val) { sel.selectedIndex = i; return; }
+    }
+    restore(els.combineSrc, prevSrc); restore(els.combineDst, prevDst);
+    if (previewPair && (els.combineSrc.value !== previewPair.srcSid || els.combineDst.value !== previewPair.dstSid)) {
+      resetCombinePanel();
+    }
   }
 
   function parkLabel(park) {
@@ -640,7 +655,7 @@
               showResult(els.combineResult, false, friendly(response.error) || response.error || 'Could not ' + pair[0].toLowerCase() + ' the parked device.');
               return;
             }
-            showResult(els.combineResult, true, 'Parked device ' + pair[0].toLowerCase() + 'd.');
+            showResult(els.combineResult, true, 'Parked device ' + (pair[0] === 'Retry' ? 'retried.' : 'forgotten.'));
             loadStatus();
           });
         });
@@ -685,7 +700,7 @@
               showResult(els.combineResult, false, friendly(response.error) || response.error || 'Could not ' + pair[0].toLowerCase() + ' the combine.');
               return;
             }
-            showResult(els.combineResult, true, 'Combine journal ' + pair[0].toLowerCase() + 'd.');
+            showResult(els.combineResult, true, 'Combine journal ' + (pair[0] === 'Resume' ? 'resumed.' : 'discarded.'));
             loadStatus();
           });
         });
@@ -696,6 +711,7 @@
   }
 
   function resetCombinePanel() {
+    previewPair = null;
     els.combinePanel.classList.add('hidden');
     els.combineUnderstand.checked = false;
     els.combineConfirm.disabled = true;
@@ -721,6 +737,7 @@
       if (typeof counts.queueLive === 'number') bits.push(counts.queueLive + ' pending sync');
       els.combineSummary.textContent = 'Preview: ' + srcSid + ' → ' + dstSid + (bits.length ? ' (' + bits.join(', ') + ')' : '') +
         '. Export first if you want a backup.';
+      previewPair = { srcSid: srcSid, dstSid: dstSid };
       els.combinePanel.classList.remove('hidden');
       els.combineUnderstand.checked = false;
       els.combineConfirm.disabled = true;
@@ -728,11 +745,9 @@
   }
 
   function confirmCombine() {
-    if (!els.combineUnderstand.checked) return;
-    var srcSid = els.combineSrc.value;
-    var dstSid = els.combineDst.value;
+    if (!els.combineUnderstand.checked || !previewPair) return;
     els.combineConfirm.disabled = true;
-    send({ type: 'qs2_combineScopes', srcSid: srcSid, dstSid: dstSid }).then(function (response) {
+    send({ type: 'qs2_combineScopes', srcSid: previewPair.srcSid, dstSid: previewPair.dstSid, confirm: true }).then(function (response) {
       if (!response.ok) {
         showResult(els.combineResult, false, friendly(response.error) || response.error || 'Combine failed.');
         els.combineConfirm.disabled = !els.combineUnderstand.checked;
@@ -796,6 +811,7 @@
     els.challengeToken.value = '';
     els.challengeTokenDisplay.textContent = '';
     els.challengeExpiry.textContent = '';
+    lastAdoptedToken = '';
   }
 
   // A challenge started in the popup survives it (it lives in the service
@@ -821,11 +837,24 @@
       return;
     }
     var boxVisible = !els.challengeBox.classList.contains('hidden');
-    if (boxVisible && els.challengeToken.value.trim()) return;
+    var current = els.challengeToken.value.trim();
+    // A leftover of the previously adopted token is stale, not user typing:
+    // replace it. A divergent value is a manual entry - never clobber it,
+    // but say a newer challenge exists (once per token).
+    var isStaleLeftover = !!current && (current === lastAdoptedToken || current === els.challengeTokenDisplay.textContent.trim());
+    if (boxVisible && current && !isStaleLeftover && current !== pending.token) {
+      if (staleNoticeToken !== pending.token) {
+        staleNoticeToken = pending.token;
+        showResult(els.connectResult, false, 'A newer connect challenge is pending. Clear the token box to adopt it (the displayed token is stale).');
+      }
+      return;
+    }
     els.challengeBox.classList.remove('hidden');
-    if (els.challengeTokenDisplay.textContent !== pending.token) {
+    if (els.challengeTokenDisplay.textContent !== pending.token || els.challengeToken.value !== pending.token) {
       els.challengeTokenDisplay.textContent = pending.token;
       els.challengeToken.value = pending.token;
+      lastAdoptedToken = pending.token;
+      staleNoticeToken = '';
     }
     if (!els.username.value && pending.username) els.username.value = pending.username;
     els.challengeExpiry.textContent = pending.expiresAt
@@ -857,6 +886,7 @@
       els.challengeBox.classList.remove('hidden');
       els.challengeTokenDisplay.textContent = challenge.token || '';
       els.challengeToken.value = challenge.token || '';
+      lastAdoptedToken = challenge.token || '';
       els.challengeExpiry.textContent = challenge.expiresAt
         ? 'Token expires ' + formatTime(challenge.expiresAt) + ' (single use).'
         : 'Token is single use and expires after 15 minutes.';
@@ -882,9 +912,20 @@
         els.claimBox.classList.remove('hidden');
       }
       // The server may have bound the account even though this answer was
-      // lost (or another surface finished it): re-read instead of trusting
-      // the failure text until a manual Refresh.
-      return loadStatus();
+      // lost (or another surface finished it): re-read, then reconcile -
+      // a now-bound browser replaces the failure text with success.
+      return loadStatus().then(function () {
+        if (boundUsername()) {
+          pendingClaimToken = null;
+          els.claimBox.classList.add('hidden');
+          els.challengeBox.classList.add('hidden');
+          els.challengeToken.value = '';
+          els.challengeTokenDisplay.textContent = '';
+          lastAdoptedToken = '';
+          showResult(els.connectResult, true,
+            'Sync account connected: ' + boundUsername() + '. You can delete the test list (or the bio token) now.');
+        }
+      });
     }
     var username = response.username || els.username.value.trim();
     pendingClaimToken = null;
@@ -1293,6 +1334,13 @@
     els.exportButton.addEventListener('click', exportRatings);
     els.importInput.addEventListener('change', importRatings);
     els.importConfirm.addEventListener('click', confirmImport);
+    [els.combineSrc, els.combineDst].forEach(function (sel) {
+      sel.addEventListener('change', function () {
+        if (previewPair && (els.combineSrc.value !== previewPair.srcSid || els.combineDst.value !== previewPair.dstSid)) {
+          resetCombinePanel();
+        }
+      });
+    });
     els.combinePreview.addEventListener('click', previewCombine);
     els.combineConfirm.addEventListener('click', confirmCombine);
     els.combineUnderstand.addEventListener('change', function () {
@@ -1320,6 +1368,21 @@
     syncControls();
     loadSettings();
     loadStatus();
+    // Live cross-surface sync: popup/worker writes must reach this open
+    // page. Debounce bursts (one save writes several keys) into one reload
+    // of the existing renderers.
+    var pendingRefresh = null;
+    if (chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener(function (changes, areaName) {
+        if (areaName !== 'local' || !changes || !Object.keys(changes).length) return;
+        if (pendingRefresh) clearTimeout(pendingRefresh);
+        pendingRefresh = setTimeout(function () {
+          pendingRefresh = null;
+          loadSettings();
+          loadStatus();
+        }, 150);
+      });
+    }
   }
 
   if (document.readyState === 'loading') {

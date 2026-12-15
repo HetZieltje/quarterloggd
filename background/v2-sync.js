@@ -204,6 +204,14 @@
     let syncEpoch = 0;
 
     function setState(next) { state = next; }
+    // Errors land in lastError (options tiles), never swallowed. Best
+    // effort recording: a failed record is itself logged to debug.
+    function recordError(err, label) {
+      const msg = String((err && err.message) || err || label || 'sync_failed');
+      return store.setLastError(msg).catch(function (e2) {
+        try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e2 && e2.message) || e2) }); } catch (_) {}
+      });
+    }
 
     // The one eligibility resolution every engine path shares. No session
     // ever reported -> legacy all-devices rule. Signed in -> the proof for
@@ -259,7 +267,7 @@
         // Returning the promise is ignored by real timers but lets the unit
         // tests await the whole retry cycle. Re-arm the durable shadow after
         // the retry so a stale RETRY_ALARM cannot run the cycle a second time.
-        return retry().catch(function () {}).then(function () {
+        return retry().catch(function (err) { return recordError(err, 'retry_failed'); }).then(function () {
           return ensureRetryAlarm();
         });
       }, delayMs);
@@ -276,7 +284,7 @@
       if (debounceTimer) clearTimer(debounceTimer);
       debounceTimer = setTimer(function () {
         debounceTimer = null;
-        return drain().catch(function () {});
+        return drain().catch(function (err) { return recordError(err, 'drain_failed'); });
       }, Math.max(0, delayMs || 0));
     }
 
@@ -330,8 +338,8 @@
     }
 
     // Earliest pending (non-dead) queue retryAt across devices; 0 when none.
-    async function earliestRetryAt() {
-      const devices = await store.listDevices();
+    async function earliestRetryAt(passedDevices) {
+      const devices = passedDevices || await store.listDevices();
       let earliest = 0;
       for (const dev of devices) {
         const q = await store.getQueue(dev.account);
@@ -348,11 +356,11 @@
     // only replace it when the existing fire is meaningfully LATER than the
     // new target (an earlier-or-equal alarm already honors every retryAt).
     // No target: recompute from the queues (SW restart path).
-    async function ensureRetryAlarm(targetMs) {
+    async function ensureRetryAlarm(targetMs, passedDevices) {
       if (!chromeApi || !chromeApi.alarms || typeof chromeApi.alarms.create !== 'function') return;
       let target = targetMs;
       if (target == null) {
-        target = await earliestRetryAt();
+        target = await earliestRetryAt(passedDevices);
         if (!target) { clearRetryAlarm(); return; }
       }
       const existing = await getAlarm(RETRY_ALARM);
@@ -470,7 +478,7 @@
       setState(await deriveState());
       if (session && !session.signedIn) return; // signed out: nothing to arm
       if (devices.length) {
-        await pull().catch(function () {});
+        await pull().catch(function (err) { return recordError(err, 'pull_failed'); });
         scheduleDrain(0);
         // In-memory retry timers died with the previous SW instance; the
         // durable retryAt entries need their alarm shadow re-armed.
@@ -630,7 +638,7 @@
       return { ok: true, records: records, serverNow: serverNow };
     }
 
-    async function mergeRecord(dev, rec) {
+    async function mergeRecord(dev, rec, ctx) {
       if (!rec || typeof rec !== 'object') return { applied: false };
       const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
       if (!/^\d{1,12}$/.test(gameId)) return { applied: false };
@@ -648,20 +656,23 @@
       // Shared per-account lock with handleEdit: the read-decide-write below
       // must not interleave with a user edit's meta write.
       return store.withAccountLock(dev.account, async function () {
-        const meta = await store.getMeta(dev.account, gameId);
+        // Bulk ctx (pull preloads listMeta/listStars/getQueue once per
+        // device): avoids one getMeta round-trip per record on a cold
+        // pull. Falls back to per-record reads when no ctx is supplied
+        // (migration path). Cache is updated on apply/requeue below.
+        const meta = ctx && ctx.metas ? (ctx.metas[gameId] || null) : await store.getMeta(dev.account, gameId);
         if (isNewer({ updatedAt: updatedAt, deviceId: deviceId }, meta)) {
-          await store.apply(dev.account, gameId, stars, {
-            updatedAt: updatedAt,
-            deviceId: deviceId,
-            syncedAt: now(),
-          });
+          const appliedMeta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: now() };
+          await store.apply(dev.account, gameId, stars, appliedMeta);
+          if (ctx && ctx.metas) ctx.metas[gameId] = appliedMeta;
+          if (ctx && ctx.stars) { if (stars === 0) delete ctx.stars[gameId]; else ctx.stars[gameId] = stars; }
           return { applied: true };
         }
         if (meta && isNewer(meta, { updatedAt: updatedAt, deviceId: deviceId })) {
           // Local value is newer than the server copy: make sure it is queued.
-          const q = await store.getQueue(dev.account);
+          const q = ctx && ctx.queue ? ctx.queue : await store.getQueue(dev.account);
           if (!q[gameId]) {
-            const raw = await store.getStars(dev.account, gameId);
+            const raw = ctx && ctx.stars ? ctx.stars[gameId] : await store.getStars(dev.account, gameId);
             // Only a PRESENT local value can be re-queued: an absent V1 key is
             // ambiguous (no rating vs a failed read) and queueing 0 would push
             // a tombstone that deletes the server copy. Tombstone edits were
@@ -676,6 +687,7 @@
                 deviceId: meta.deviceId || null,
               }, QUEUE_CAP);
               if (!queued.ok) await store.setLastError('queue_full');
+              else if (ctx && ctx.queue) ctx.queue[gameId] = { stars: localStars, updatedAt: meta.updatedAt, deviceId: meta.deviceId || null };
             }
           }
         }
@@ -736,11 +748,14 @@
           }
           const serverNow = Number(page.serverNow);
           setState('merging');
+          const mergeCtx = (typeof store.listMeta === 'function' && typeof store.listStars === 'function')
+            ? { metas: await store.listMeta(dev.account), stars: await store.listStars(dev.account), queue: await store.getQueue(dev.account) }
+            : null;
           for (const rec of page.records) {
             // Re-check inside the merge: disabling sync must stop applying
             // the rest of a 100k-record pull, not just the next page.
             if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
-            await mergeRecord(dev, rec);
+            await mergeRecord(dev, rec, mergeCtx);
           }
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           // Never advance the server watermark on the client clock: a client
@@ -976,16 +991,24 @@
           }
           // Same re-check for the session: a sign-out (or an account switch
           // whose new account has no binding) must stop the next POST too.
-          const eligNow = await eligibleDevices();
-          const sessionNow = eligNow.session;
+          // Cheap recheck (M6): devices were resolved once before the loop
+          // and are passed through every iteration; re-reading them here
+          // cost one full-store get(null) per drain iteration. Session +
+          // proof are single-key reads and still stop the next POST after
+          // a sign-out / account switch.
+          const sessionNow = await store.getSession();
           if (sessionNow && !sessionNow.signedIn) {
             setState('signed_out');
             return { ok: false, skipped: 'signed_out' };
           }
-          if (sessionNow && sessionNow.signedIn &&
-              !eligNow.devices.some(function (d) { return devices.indexOf(d) !== -1 || devices.some(function (x) { return x.deviceId === d.deviceId && x.account === d.account; }); })) {
-            setState('unbound');
-            return { ok: false, skipped: 'unbound' };
+          if (sessionNow && sessionNow.signedIn && sessionNow.username) {
+            let proofNow = null;
+            try { proofNow = typeof store.getProof === 'function' ? await store.getProof(sessionNow.username) : null; } catch (_) { proofNow = null; }
+            const idNow = sessionIdentity(sessionNow, proofNow, now());
+            if (idNow && !devices.some(function (d) { return identityCompatibleIds(idNow, d); })) {
+              setState('unbound');
+              return { ok: false, skipped: 'unbound' };
+            }
           }
           let pushedAny = false;
           for (const dev of devices) {
@@ -1067,23 +1090,30 @@
             // null and stays queued for the next drain. Best-effort: if
             // sync is disabled mid-stamp the next sweep re-queues once
             // (an idempotent re-push of the same value).
-            for (const item of done) {
-              if (syncEpoch !== epoch) break;
-              const gameId = item.gameId;
-              const entry = item.entry;
-              await store.withAccountLock(dev.account, async function () {
-                const metaNow = await store.getMeta(dev.account, gameId);
-                if (!metaNow || metaNow.updatedAt !== entry.updatedAt) return;
-                const qNow = await store.getQueue(dev.account);
-                const cur = qNow[gameId];
-                if (cur && cur.updatedAt === entry.updatedAt &&
-                    cur.stars === entry.stars) return; // not actually removed
-                await store.setMeta(dev.account, gameId, {
-                  updatedAt: metaNow.updatedAt,
-                  deviceId: metaNow.deviceId || null,
-                  syncedAt: now(),
+            if (done.length && syncEpoch === epoch) {
+              if (typeof store.stampSyncedAt === 'function') {
+                // M5: one lock + one queue get + one get(keys) + one set
+                // for the whole accepted batch (was ~3 round-trips/item).
+                await store.withAccountLock(dev.account, function () {
+                  return store.stampSyncedAt(dev.account, done);
                 });
-              });
+              } else {
+                for (const item of done) {
+                  if (syncEpoch !== epoch) break;
+                  const gameId = item.gameId;
+                  const entry = item.entry;
+                  await store.withAccountLock(dev.account, async function () {
+                    const metaNow = await store.getMeta(dev.account, gameId);
+                    if (!metaNow || metaNow.updatedAt !== entry.updatedAt) return;
+                    const qNow = await store.getQueue(dev.account);
+                    const cur = qNow[gameId];
+                    if (cur && cur.updatedAt === entry.updatedAt && cur.stars === entry.stars) return;
+                    await store.setMeta(dev.account, gameId, {
+                      updatedAt: metaNow.updatedAt, deviceId: metaNow.deviceId || null, syncedAt: now(),
+                    });
+                  });
+                }
+              }
             }
             if (retries.length) await store.updateQueueEntries(dev.account, retries);
             if (reasons.size) {
@@ -1111,7 +1141,7 @@
           scheduleRetry(Math.max(0, nextRetryAt - now()));
           // Durable shadow: if MV3 kills the SW before the in-memory timer
           // runs, the alarm still fires at (about) the same moment.
-          ensureRetryAlarm(nextRetryAt).catch(function () {});
+          ensureRetryAlarm(nextRetryAt, devices).catch(function (err) { return recordError(err, 'retry_alarm_failed'); });
         }
         if (revokedAccounts.size) {
           // handleRevokedDevice + refreshState left the engine unbound; do
@@ -1203,7 +1233,7 @@
       scheduleDrain(0);
       const session = await store.getSession();
       if (activated && session && session.signedIn) {
-        await pull().catch(function () {});
+        await pull().catch(function (err) { return recordError(err, 'pull_failed'); });
       }
     }
 
@@ -1293,9 +1323,10 @@
           expiresAt: storedPending.expiresAt,
         } : null,
         keyStorage: keyStorage,
-        // The extractable-JWK fallback (either destination): the options page
-        // surfaces this as a reduced-assurance warning, not a hard error.
-        keyStorageFallback: keyStorage === 'storage-fallback' || keyStorage === 'indexeddb-fallback',
+        // The extractable-JWK fallback lives only in the dedicated IndexedDB
+        // store now (chrome.storage.local persistence hard-fails without IDB);
+        // the options page surfaces this as a reduced-assurance warning.
+        keyStorageFallback: keyStorage === 'indexeddb-fallback',
       };
     }
 

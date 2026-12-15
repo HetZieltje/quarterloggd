@@ -19,6 +19,10 @@ require('./connect.test.js');
 require('./router-pow.test.js');
 require('./render-safety.test.js');
 require('./dead-context.test.js');
+require('./options-popup.test.js');
+require('./fake-timers.test.js');
+require('./storage-race.test.js');
+require('./content-normal.test.js');
 
 harness.run().then(function () {
   // export-core.test.js is written for node:test, so it runs as its own
