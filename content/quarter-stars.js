@@ -3119,9 +3119,14 @@
         if (v == null) {
           hide = false;
         } else if (gid != null && filterBinFallback.has(gid)) {
-          // Server-derived value: compare half-star BINS, not exact quarters, so
-          // a floored render never hides a genuinely matching game.
-          hide = Math.floor(v * 2) !== Math.floor(intended * 2);
+          // Server-derived value (no exact quarter known for this game). Under
+          // a QUARTER intent the user asked for one exact quarter, so compare
+          // exactly and hide floored games that are not it; under a half-star
+          // intent keep the whole bin so a floored render never hides a
+          // genuinely matching game.
+          hide = Math.abs(intended * 2 - N) > 1e-9
+            ? Math.abs(v - intended) > 1e-9
+            : Math.floor(v * 2) !== Math.floor(intended * 2);
         } else {
           // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
           // markup, unrated) stays visible, so a markup change cannot blank the page.

@@ -35,6 +35,13 @@
 
 ### Fixed
 
+- (2.7.4) The quarter rating filter now hides what it should: searching for an
+  exact quarter such as .25 or .75 no longer leaves the half-star .5 and .0
+  games on screen. A game whose exact quarter is not known is compared against
+  the quarter you asked for and hidden when it is not that quarter; a plain
+  half-star page still keeps its whole bin visible, so a floored render never
+  hides a genuinely matching game.
+
 - (2.7.2) Ratings you set in the journal modal now keep their exact
   quarter-star value instead of rounding to a whole star. A 3.75-star rating
   shown in the modal's carrier and read by the site's save collector stays
