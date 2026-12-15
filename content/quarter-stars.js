@@ -1654,8 +1654,13 @@
         // rating is really gone: we hold a log id AND the page demonstrably
         // finished hydrating (v1.3.9 first cut wiped a live 4.25★ on a
         // Turbo-cached load — too aggressive).
-        s.stars = 0;
-        scheduleStaleRevalidation(gameId);
+        // A live in-memory value that exactly matches storage is this session's
+        // own capture whose native radios have not hydrated yet. Preserve it;
+        // a fresh document starts at zero and still takes the stale-cleanup path.
+        if (s.stars !== stored) {
+          s.stars = 0;
+          scheduleStaleRevalidation(gameId);
+        }
       } else if (nativeStars > stored) {
         // v1.11.0: the server genuinely holds a HIGHER rating than storage
         // (re-rated elsewhere) - adopt it upward on every surface, not just memory.
@@ -3884,14 +3889,23 @@
   // that could carry rating/identity surfaces trigger a scan.
   const SCAN_RELEVANT = '.star-rating-field,.star-ratings-static,.star-radio,.top-tooltip,.col-cus-user-games,.cancel-rating,#modal-rating,.user-rating,.stars-top,.star-rating-search';
   const mo = new MutationObserver(records => {
-    const relevant = records.some(rec => [...rec.addedNodes].some(n => {
+    const relevant = records.some(rec => [...(rec.addedNodes || [])].some(n => {
       if (n.nodeType !== 1 || !n.querySelectorAll) return false;
       if (n.classList && n.classList.contains('qs-field')) return false;
       if (n.matches && n.matches(SCAN_RELEVANT)) return true;
       if (n.querySelector(SCAN_RELEVANT)) return true;
       return !!(n.querySelector && n.querySelector('a[href*="/u/"]'));
     }));
-    if (relevant) scan(records);
+    if (relevant) { scan(records); return; }
+    // A foreign node can be the only evidence that the shared modal was
+    // re-rendered (the site may leave a plain node behind). Reconcile only the
+    // modal in that case; ignoring our own .qs-field roots prevents a rebuild
+    // from scheduling itself again.
+    const foreign = records.some(rec => [...(rec.addedNodes || []), ...(rec.removedNodes || [])].some(n => {
+      if (n.nodeType !== 1) return false;
+      return !(n.classList && n.classList.contains('qs-field'));
+    }));
+    if (foreign) guardRender('modal recovery', scanModal);
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
   // F8 (audit): Turbo swaps replace the DOM wholesale — drop caches keyed to
@@ -4144,6 +4158,10 @@
       if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
       reconcileModalOptimistic();
     }
+    // The shared modal can already contain the previous game's clone when the
+    // shown event fires. Reconcile its identity synchronously so callers never
+    // observe (or click) that stale clone while the deferred scan is pending.
+    guardRender('modal reconcile', scanModal);
     scan();
   });
   // v1.13.15: on pages without #game-page-meta (home feed, profiles, lists) the

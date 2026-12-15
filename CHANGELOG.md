@@ -20,6 +20,17 @@
 
 ### Fixed
 
+- (2.7.2) Ratings you set in the journal modal now keep their exact
+  quarter-star value instead of rounding to a whole star. A 3.75-star rating
+  shown in the modal's carrier and read by the site's save collector stays
+  3.75 (the carrier carries 7.5) rather than snapping to 4, and a rating you
+  gave survives a page reload at its exact value instead of dropping to zero.
+  The modal built for a game opened from the journal now carries that game's
+  own id, so your click lands on the right game, and a modal clone that went
+  dead rebuilds from the rating currently shown instead of coming back empty.
+  These restore the exact fractional ratings on the game-page, search and
+  modal surfaces that the recent precision rework had regressed.
+
 - (2.7.1) A correctness and cleanup wave across the whole extension. Your
   ratings now display reliably: the page filter no longer drops a game whose
   stored value is the site's own floored half-star rendering, so a rating you
