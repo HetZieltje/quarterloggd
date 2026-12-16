@@ -63,6 +63,7 @@ body {
 .pp-mode {
   display: flex;
   gap: 8px;
+  position: relative;
 }
 .pp-seg {
   flex: 1;
