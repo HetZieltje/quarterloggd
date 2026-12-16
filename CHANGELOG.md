@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.38) The quarter histogram's hover tooltip now behaves like the site's
+  own: it fades in over 300 ms, cross-fades between columns, fades out over
+  250 ms and hides on click, matching the native tooltip's timing and states.
+  The old two-bar and pixel-geometry code is gone, along with the hover and
+  layout rules the site's own CSS already covers.
 - (2.8.37) The rebuilt histogram now carries the same markup the native site
   uses: plain equal-share columns, plain block anchors, bars with only their
   height, and a two-column legend row, all laid out by the site's own CSS
