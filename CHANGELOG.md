@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.22) The inline computer name on the Computers row no longer overlaps
+  the syncing line under it, and Your accounts now lists the account name
+  instead of the name you gave the computer.
 - (2.8.21) The current computer's name on the Computers row is now typeable in
   place; typing a name and leaving the field or pressing Enter saves it, with
   the account badge kept beside it.

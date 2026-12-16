@@ -84,7 +84,7 @@
  function accountEntries(){
    var st=state.status||{};var list=[];
    if(Array.isArray(st.accountsWithData)&&st.accountsWithData.length){st.accountsWithData.forEach(function(a){list.push({account:a.account,name:a.name||a.account,ratings:a.ratings||0,queued:a.queued||0,bound:!!a.bound,sid:a.account});});return list;}
-   if(Array.isArray(st.scopes)){st.scopes.forEach(function(s){list.push({account:s.sid||s.account||'',name:s.deviceName||s.username||s.usernameHint||s.name||s.sid||'Account',ratings:(typeof s.stars==='number'?s.stars:(s.count||0)),queued:s.queue||s.queued||0,bound:!!(s.bound||s.hasDevice||s.deviceId),sid:s.sid||s.account||'',deviceId:s.deviceId||''});});return list;}
+   if(Array.isArray(st.scopes)){st.scopes.forEach(function(s){list.push({account:s.sid||s.account||'',name:s.username||s.usernameHint||s.sid||s.name||s.deviceName||'Account',ratings:(typeof s.stars==='number'?s.stars:(s.count||0)),queued:s.queue||s.queued||0,bound:!!(s.bound||s.hasDevice||s.deviceId),sid:s.sid||s.account||'',deviceId:s.deviceId||''});});return list;}
    var u=boundUsername();if(u)list.push({account:u,name:u,ratings:0,bound:true,sid:u});return list;
  }
  function renderAccounts(){
