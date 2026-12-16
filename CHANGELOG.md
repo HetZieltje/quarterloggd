@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.5) The popup puts the syncing account and the last-updated time on
+  one line instead of two. The connected status now reads Syncing as
+  <name>. Last updated <time>. on a single line.
+
 - (2.8.4) The popup no longer shows a Turn off sync button while sync is
   off. In local mode the sync actions are hidden entirely; the remembered
   account and its binding are managed in the full settings page.

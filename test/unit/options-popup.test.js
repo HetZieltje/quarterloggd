@@ -1120,9 +1120,9 @@ test('popup boot in cloud mode names the syncing account and surfaces lastError'
   });
   await flush();
   const els = ctx.els;
-  assert.match(els['pp-status'].textContent, /^Synced\. Last updated .*\.?$/);
-  assert.equal(els['pp-status-sub'].textContent, 'Syncing as Alice.');
-  assert.equal(els['pp-status-sub'].classList.contains('hidden'), false);
+  assert.match(els['pp-status'].textContent, /^Syncing as Alice\. Last updated .*\.?$/);
+  assert.equal(els['pp-status-sub'].textContent, '');
+  assert.equal(els['pp-status-sub'].classList.contains('hidden'), true);
   assert.equal(els['pp-mode-cloud'].classList.contains('on'), true);
   assert.equal(els['pp-mode-cloud'].getAttribute('aria-pressed'), 'true');
   assert.equal(els['pp-share-row'].classList.contains('hidden'), false);
@@ -1241,8 +1241,8 @@ test('popup mode buttons switch storage mode for a connected account', async fun
   patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches[patches.length - 1], { storageMode: 'sync' });
   assert.equal(ctx.els['pp-msg'].textContent, 'Sync is on.');
-  assert.equal(ctx.els['pp-status'].textContent, 'Synced.');
-  assert.equal(ctx.els['pp-status-sub'].textContent, 'Syncing as Alice.');
+  assert.equal(ctx.els['pp-status'].textContent, 'Syncing as Alice. Synced.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, '');
   assert.equal(ctx.els['pp-wizard'].classList.contains('hidden'), true);
 });
 
@@ -1325,8 +1325,8 @@ test('popup Retry after a failed list check connects, cleans up and turns sync o
   assert.equal(els['pp-msg'].textContent, 'Sync is on for Alice. You can delete the list now.');
   assert.equal(els['pp-main'].classList.contains('hidden'), false);
   assert.equal(els['pp-wizard'].classList.contains('hidden'), true);
-  assert.equal(els['pp-status'].textContent, 'Synced.');
-  assert.equal(els['pp-status-sub'].textContent, 'Syncing as Alice.');
+  assert.equal(els['pp-status'].textContent, 'Syncing as Alice. Synced.');
+  assert.equal(els['pp-status-sub'].textContent, '');
   assert.equal(els['pp-cleanup'].classList.contains('hidden'), false);
   assert.equal(els['pp-cleanup-text'].textContent, 'Sync is set up. You can delete the list now.');
   assert.equal(els['pp-cleanup-link'].href, 'https://backloggd.com/u/Alice/lists');
@@ -1351,8 +1351,8 @@ test('popup Verify bio paste uses the default carrier and connects', async funct
   assert.equal(Object.prototype.hasOwnProperty.call(verify[1], 'carrier'), false);
   assert.equal(ctx.els['pp-cleanup-text'].textContent, 'Sync is set up. You can remove the code from your profile now.');
   assert.equal(ctx.els['pp-cleanup-link'].href, 'https://backloggd.com/settings');
-  assert.equal(ctx.els['pp-status'].textContent, 'Synced.');
-  assert.equal(ctx.els['pp-status-sub'].textContent, 'Syncing as Alice.');
+  assert.equal(ctx.els['pp-status'].textContent, 'Syncing as Alice. Synced.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, '');
 });
 
 test('popup Use a different account discards the token so a refresh cannot re-adopt it', async function () {

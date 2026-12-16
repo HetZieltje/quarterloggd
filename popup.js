@@ -647,16 +647,16 @@
       els.wizard.classList.add('hidden');
       var pull = formatTime(state.status && state.status.lastPullAt);
       var connected = sessionConnectedUser() || user;
+      // One line carries the whole fact: who is syncing and when it last ran.
       if (signedOutNow()) {
         els.status.textContent = 'Not syncing yet.';
       } else {
-        els.status.textContent = pull ? 'Synced. Last updated ' + pull + '.' : 'Synced.';
+        var who = connected ? 'Syncing as ' + connected + '. ' : '';
+        els.status.textContent = who + (pull ? 'Last updated ' + pull + '.' : 'Synced.');
       }
-      // The account name lives on the secondary line only; the session line
-      // below suppresses itself when this line already carries the sentence.
       if (els.statusSub) {
-        els.statusSub.textContent = (!signedOutNow() && connected) ? 'Syncing as ' + connected + '.' : '';
-        els.statusSub.classList.toggle('hidden', !els.statusSub.textContent);
+        els.statusSub.textContent = '';
+        els.statusSub.classList.add('hidden');
       }
       els.disconnect.classList.remove('hidden');
     } else if (mode === 'cloud' && namedUnboundSession() &&
