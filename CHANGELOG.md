@@ -2,6 +2,8 @@
 
 ### Changed
 
+- (2.8.23) The duplicate Name this computer field under the Computers list is
+  removed; the inline name on the computer row is now the only way to rename.
 - (2.8.22) The inline computer name on the Computers row no longer overlaps
   the syncing line under it, and Your accounts now lists the account name
   instead of the name you gave the computer.
