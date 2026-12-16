@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.10) The numbered step lists keep a horizontal padding of their own
+  again; the hanging indent only affects wrapped lines, so the numbers and
+  text are no longer flush against the edge.
+
 - (2.8.9) A hover tooltip no longer sticks after you press its button with
   the mouse; it shows only while hovering or when the control has keyboard
   focus.
