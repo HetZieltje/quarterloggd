@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.8) The popup now keeps one vertical rhythm: every stacked block is
+  separated by the same 8px and lines within the same fact by 4px, instead
+  of a mix of 12px, 8px and 4px gaps plus extra container padding.
+
 - (2.8.7) The popup's Full settings control is now a gear icon pinned to
   the top right of the header instead of a text button at the bottom; the
   footer is gone.

@@ -59,7 +59,7 @@ body {
   display: flex;
   align-items: baseline;
   gap: var(--space-1);
-  margin-bottom: var(--space-3);
+  margin-bottom: var(--space-2);
 }
 .pp-title { font-weight: 600; font-size: 13px; }
 .pp-version { color: var(--pp-muted); font-size: 11px; }
@@ -69,6 +69,7 @@ body {
   gap: var(--space-2);
   align-items: stretch;
   position: relative;
+  margin-bottom: var(--space-2);
 }
 .pp-seg {
   flex: 1;
@@ -93,7 +94,7 @@ body {
 }
 
 .pp-msg {
-  margin: var(--space-2) 0 0;
+  margin: 0 0 var(--space-2);
   padding: var(--space-3);
   border-radius: var(--radius-sm);
   font-size: 12px;
@@ -110,9 +111,12 @@ body {
   border: 1px solid rgba(255, 138, 128, 0.3);
 }
 
-.pp-main { margin-top: var(--space-3); }
-.pp-status { margin: 0 0 var(--space-2); font-size: 12px; overflow-wrap: anywhere; }
-.pp-muted-line { color: var(--pp-muted); }
+/* One vertical rhythm: every stacked block is separated by --space-2 and a
+   line within the same fact is separated by --space-1. No other gaps. */
+.pp-main { margin-top: 0; }
+.pp-main > *, .pp-wizard > * { margin-bottom: var(--space-2); }
+.pp-status { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.pp-muted-line { color: var(--pp-muted); margin: var(--space-1) 0 var(--space-2); }
 
 .pp-cleanup {
   display: flex;
@@ -135,9 +139,8 @@ body {
   grid-template-columns: auto 1fr;
   gap: var(--space-3);
   align-items: start;
-  padding: var(--space-1) 0;
+  padding: 0;
   font-size: 12.5px;
-  margin-bottom: var(--space-2);
 }
 .pp-check label { font-weight: 600; cursor: pointer; }
 .pp-switch { position: relative; display: inline-block; width: 40px; height: 22px; flex: none; margin-top: 2px; }
@@ -160,9 +163,9 @@ body {
   cursor: pointer;
 }
 .pp-danger-btn:hover { background: rgba(255,138,128,.10); }
-.pp-actions { margin-top: var(--space-3); }
+.pp-actions { margin-top: 0; }
 
-.pp-wizard { margin-top: var(--space-3); }
+.pp-wizard { margin-top: 0; }
 .pp-hint { margin: 0 0 var(--space-1); font-size: 12px; color: var(--pp-muted); }
 .pp-hint strong { color: var(--pp-text); }
 .pp-steps { margin: 0 0 var(--space-2); padding-left: 0; color: var(--pp-muted); font-size: 12px; }
