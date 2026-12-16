@@ -198,8 +198,9 @@ describe('read tier rate limits', () => {
       'cf-connecting-ip': ip,
     });
     expect(over.status).toBe(429);
-    expect((await over.json()).error).toBe('too_many_reads');
-    expect(over.headers.get('retry-after')).toBeTruthy();
+    const data = await over.json();
+    expect(data.error).toBe('too_many_reads');
+    expect(data.retryAfterSeconds).toBe(Number(over.headers.get('retry-after')));
   });
 
   it('anonymous IPs get 10 distinct usernames/hour; repeats are free', async () => {
@@ -224,7 +225,9 @@ describe('read tier rate limits', () => {
     // A brand-new username is denied...
     const fresh = await anonRead(nextUsername('distinct'), '', { 'cf-connecting-ip': ip });
     expect(fresh.status).toBe(429);
-    expect((await fresh.json()).error).toBe('too_many_usernames');
+    const data = await fresh.json();
+    expect(data.error).toBe('too_many_usernames');
+    expect(data.retryAfterSeconds).toBe(Number(fresh.headers.get('retry-after')));
 
     // ...but a username already seen this hour is allowed through.
     await testEnv.DB.prepare(

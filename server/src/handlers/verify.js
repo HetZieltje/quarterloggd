@@ -401,7 +401,9 @@ export async function gateVerifyPerIp(request, env, now) {
   );
   if (!perIp.allowed) {
     return {
-      error: jsonError('rate_limited', request, env, 429, {}, {
+      error: jsonError('rate_limited', request, env, 429, {
+        retryAfterSeconds: perIp.retryAfter,
+      }, {
         'retry-after': String(perIp.retryAfter),
       }),
     };
@@ -425,7 +427,9 @@ export async function gateFetchBudget(request, env, now, ip) {
   );
   if (!fetchBudget.allowed) {
     return {
-      error: jsonError('rate_limited', request, env, 429, {}, {
+      error: jsonError('rate_limited', request, env, 429, {
+        retryAfterSeconds: fetchBudget.retryAfter,
+      }, {
         'retry-after': String(fetchBudget.retryAfter),
       }),
     };

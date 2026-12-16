@@ -199,6 +199,17 @@
 
     let cached = null;
     let keyStorageKind = null;
+    let dbPromise = null;
+
+    function logIdentityFailure(event, err) {
+      try {
+        if (globalThis.QS2Debug) {
+          globalThis.QS2Debug.log(event, {
+            error: String(err && err.message || err),
+          });
+        }
+      } catch (_) { /* diagnostics must not change identity handling */ }
+    }
 
     function storageGet(key) {
       return new Promise(function (resolve, reject) {
@@ -229,17 +240,39 @@
     }
 
     function openDb() {
-      return new Promise(function (resolve, reject) {
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise(function (resolve, reject) {
         if (!idbFactory) { reject(new Error('indexeddb_unavailable')); return; }
         const req = idbFactory.open(DB_NAME, DB_VERSION);
+        let settled = false;
         req.onupgradeneeded = function () {
           const db = req.result;
           if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
           if (!db.objectStoreNames.contains(FALLBACK_DB_STORE)) db.createObjectStore(FALLBACK_DB_STORE);
         };
-        req.onsuccess = function () { resolve(req.result); };
-        req.onerror = function () { reject(req.error || new Error('indexeddb_open_failed')); };
+        req.onsuccess = function () {
+          if (settled) {
+            req.result.close();
+            return;
+          }
+          settled = true;
+          resolve(req.result);
+        };
+        req.onerror = function () {
+          if (settled) return;
+          settled = true;
+          reject(req.error || new Error('indexeddb_open_failed'));
+        };
+        req.onblocked = function () {
+          if (settled) return;
+          settled = true;
+          reject(new Error('indexeddb_open_blocked'));
+        };
+      }).catch(function (err) {
+        dbPromise = null;
+        throw err;
       });
+      return dbPromise;
     }
 
     function idbGetFrom(storeName, key) {
@@ -288,12 +321,25 @@
       if (idbFactory) {
         try {
           const jwk = await idbGetFallbackJwk();
-          if (isPrivateJwk(jwk)) return { jwk: jwk, kind: 'indexeddb-fallback' };
+          if (jwk !== null && jwk !== undefined) {
+            if (!isPrivateJwk(jwk)) {
+              const err = new Error('identity_fallback_record_invalid');
+              logIdentityFailure('identity.fallback.invalid', err);
+              throw err;
+            }
+            return { jwk: jwk, kind: 'indexeddb-fallback' };
+          }
         } catch (err) {
+          if (err && err.message === 'identity_fallback_record_invalid') throw err;
           idbError = err;
         }
       }
-      const items = await storageGet(FALLBACK_JWK_KEY);
+      let items;
+      try {
+        items = await storageGet(FALLBACK_JWK_KEY);
+      } catch (err) {
+        throw new Error('identity_fallback_read_failed: ' + String(err && err.message || err));
+      }
       const jwk = items[FALLBACK_JWK_KEY];
       if (isPrivateJwk(jwk)) {
         if (!idbFactory) {
@@ -370,7 +416,10 @@
       const privateJwk = await cryptoApi.subtle.exportKey('jwk', pair.privateKey);
       const publicJwk = await cryptoApi.subtle.exportKey('jwk', pair.publicKey);
       keyStorageKind = await persistFallbackJwk(privateJwk);
-      cached = { privateKey: pair.privateKey, publicJwk: publicJwk, fallback: true };
+      const privateKey = await cryptoApi.subtle.importKey(
+        'jwk', privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']
+      );
+      cached = { privateKey: privateKey, publicJwk: publicJwk, fallback: true };
       return cached;
     }
 
@@ -418,19 +467,22 @@
         // extractable=false: the private key can never be exported. The public
         // key is always exportable per WebCrypto.
         pair = await generateKeypair(cryptoApi, false);
-      } catch (_) {
+      } catch (err) {
+        logIdentityFailure('identity.keypair.generate_failed', err);
         return loadFallback();
       }
       let publicJwk = null;
       try {
         publicJwk = await cryptoApi.subtle.exportKey('jwk', pair.publicKey);
-      } catch (_) {
+      } catch (err) {
+        logIdentityFailure('identity.keypair.public_export_failed', err);
         return loadFallback();
       }
       try {
         await idbPut({ privateKey: pair.privateKey, publicJwk: publicJwk });
         keyStorageKind = 'indexeddb';
-      } catch (_) {
+      } catch (err) {
+        logIdentityFailure('identity.keypair.persist_failed', err);
         return loadFallback();
       }
       cached = { privateKey: pair.privateKey, publicJwk: publicJwk, fallback: false };

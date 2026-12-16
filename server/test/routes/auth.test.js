@@ -293,8 +293,9 @@ describe('auth middleware', () => {
       keyPair: bound.keyPair,
     });
     expect(res.status).toBe(429);
-    expect((await res.json()).error).toBe('device_rate_limited');
-    expect(res.headers.get('retry-after')).toBeTruthy();
+    const data = await res.json();
+    expect(data.error).toBe('device_rate_limited');
+    expect(data.retryAfterSeconds).toBe(Number(res.headers.get('retry-after')));
   });
 
   it('updates last_seen_at on authenticated requests', async () => {

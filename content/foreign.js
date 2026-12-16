@@ -134,7 +134,11 @@
       if (dbg.isOwnProfileSurface()) return true;
       const self = typeof dbg.selfUsername === 'function' ? dbg.selfUsername() : null;
       const pageUser = typeof dbg.pageUser === 'function' ? dbg.pageUser() : null;
-      if (pageUser && self && pageUser !== self) return false;
+      const norm = v => {
+        try { return String(v).normalize('NFC').toLowerCase(); }
+        catch (_) { return String(v).toLowerCase(); }
+      };
+      if (pageUser && self && norm(pageUser) !== norm(self)) return false;
       if (pageUser && !self && document.body &&
           document.body.dataset.authenticated === 'false') return false;
       return true;
@@ -183,7 +187,14 @@
   function requestRatings(username) {
     return new Promise(resolve => {
       let settled = false;
-      const done = v => { if (!settled) { settled = true; resolve(v); } };
+      let timeout = null;
+      const done = v => {
+        if (settled) return;
+        settled = true;
+        if (timeout) clearTimeout(timeout);
+        resolve(v);
+      };
+      timeout = setTimeout(() => done(null), 8000);
       try {
         chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username }, resp => {
           if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { done(null); return; }
@@ -377,7 +388,10 @@
       const row = entry.querySelector('.star-ratings-static');
       if (!userLink || !card || !row) return;
       const m = /^\/u\/([^/]+)\/?$/.exec(userLink.getAttribute('href') || '');
-      let rater = m && m[1] ? decodeURIComponent(m[1]) : null;
+      let rater = null;
+      if (m && m[1]) {
+        try { rater = decodeURIComponent(m[1]); } catch (_) { rater = m[1]; }
+      }
       if (rater && !USERNAME_RE.test(rater)) rater = null;
       const gameId = card.getAttribute('game_id');
       if (!rater || !GAME_ID_RE.test(gameId || '')) return;
@@ -809,6 +823,14 @@
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
     clearProfileRatings(); load();
   }
+  function onTurboClick() {
+    reqSeq++;
+    fetched = null; fetchedFor = ''; feedFetched = null;
+    requestedRaters = new Set();
+    cancelScheduledRender();
+    if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
+    clearProfileRatings();
+  }
 
   function undoPaint() {
     // Every row the client painted carries the preserved server value
@@ -1038,8 +1060,8 @@
         // Our own settled patch (live value is the exact quarter and carries
         // our mark): patchCards would no-op, so skip this record instead of
         // bouncing one extra pass per batch. Any foreign rewrite schedules
-        // a single profile-scoped pass for the whole batch (the scheduler
-        // coalesces; cardMo can only ever affect the profile surface).
+        // a single profile-scoped pass for the whole batch (the shared
+        // mutation dispatch coalesces it with other surface work).
         const stars = fetched.get(t.getAttribute('game_id'));
         const cur = t.getAttribute('data-rating');
         if (stars != null && cur === String(stars * 2) && t.dataset.qsLocalWritten === cur) continue;
@@ -1078,6 +1100,7 @@
   if (window.__bgdQSClient && typeof window.__bgdQSClient.registerForeign === 'function') {
     window.__bgdQSClient.registerForeign({
       onMutations: onMutations,
+      onTurboClick: onTurboClick,
       onTurboLoad: onTurboLoad,
       onShowOthersFlip: onShowOthersFlip,
       onResize: onResize,

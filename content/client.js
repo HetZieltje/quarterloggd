@@ -34,8 +34,10 @@
 
   // Whose profile are we on? The nav's "My Profile" link (present on every page
   // when logged in, absent otherwise) identifies the signed-in user; compare it
-  // against the URL's /u/<name> segment. Cached per page load, reset on Turbo.
+  // against the URL's /u/<name> segment. Cache hits per page load; retry misses
+  // briefly because the nav can hydrate after this script starts.
   let selfUsernameCache;
+  let selfUsernameMissAt = 0;
   // v2.0.0: the toolbar popup asks for the signed-in username to prefill the
   // Cloud connect wizard. Best effort: no response payload means the popup
   // leaves the field empty. Runs in the isolated world only, so nothing on
@@ -52,12 +54,21 @@
     }
   } catch (_) { /* dead context: no username listener this page */ }
 
+  function myProfileLink() {
+    return [...document.querySelectorAll('a')]
+      .find(x => (x.textContent || '').trim() === 'My Profile') || null;
+  }
+
   function selfUsername() {
     if (selfUsernameCache !== undefined) return selfUsernameCache;
+    const now = Date.now();
+    if (selfUsernameMissAt && now - selfUsernameMissAt < 1000) return null;
+    selfUsernameMissAt = 0;
+    const miss = () => { selfUsernameMissAt = Date.now(); return null; };
     const decode = seg => { try { return decodeURIComponent(seg); } catch (_) { return seg; } };
     let name = null;
     // 1) explicit nav link (older layouts)
-    const a = [...document.querySelectorAll('a')].find(x => (x.textContent || '').trim() === 'My Profile');
+    const a = myProfileLink();
     const m = a && /^\/u\/([^/?#]+)/.exec(a.getAttribute('href') || '');
     if (m) name = decode(m[1]);
     // 2) v1.13.2: "Edit Profile" only renders on your OWN profile page; v1.13.4:
@@ -73,6 +84,7 @@
     // cached null would disable every own-surface feature for the whole page.
     if (name) {
       selfUsernameCache = name;
+      selfUsernameMissAt = 0;
       try { sessionStorage.setItem('bgd_qs_self', JSON.stringify({ name, at: Date.now() })); } catch (_) {}
       return name;
     }
@@ -82,18 +94,19 @@
     try {
       if (document.body && document.body.dataset.authenticated === 'false') {
         sessionStorage.removeItem('bgd_qs_self');
-        return null;
+        return miss();
       }
       const raw = sessionStorage.getItem('bgd_qs_self');
-      if (!raw) return null;
+      if (!raw) return miss();
       let cached = null, at = 0;
       try { const j = JSON.parse(raw); if (j && typeof j === 'object') { cached = j.name; at = j.at || 0; } } catch (_) {}
       // v1.13.6: a legacy plain-string entry has no timestamp - treat it as expired.
-      if (!cached) { sessionStorage.removeItem('bgd_qs_self'); return null; }
+      if (!cached) { sessionStorage.removeItem('bgd_qs_self'); return miss(); }
       // v1.13.8: an entry without a timestamp is invalid too.
-      if (!(at > 0) || Date.now() - at > 30 * 60 * 1000) { sessionStorage.removeItem('bgd_qs_self'); return null; }
+      if (!(at > 0) || Date.now() - at > 30 * 60 * 1000) { sessionStorage.removeItem('bgd_qs_self'); return miss(); }
+      selfUsernameCache = cached;
       return cached;
-    } catch (_) { return null; }
+    } catch (_) { return miss(); }
   }
 
   // v2.4.0 session-follow: report the page's sign-in state to the service
@@ -105,6 +118,7 @@
   // the page's auth state without a reload). Fire-and-forget with a catch:
   // a sleeping worker wakes, a dying context must not throw.
   let lastSessionReport = null; // last reported {signedIn, username} pair
+  let sessionReportSeq = 0;
   function reportSession() {
     let report = null;
     if (document.body && document.body.dataset.authenticated === 'false') {
@@ -117,14 +131,20 @@
     const prev = lastSessionReport;
     if (prev && prev.signedIn === report.signedIn &&
         (prev.username || null) === (report.username || null)) return;
-    lastSessionReport = report;
     try {
       const p = chrome.runtime.sendMessage({
         type: 'bgd_qs2_session',
         signedIn: report.signedIn,
         username: report.username,
       });
-      if (p && typeof p.catch === 'function') p.catch(() => {}); // fire-and-forget
+      const seq = ++sessionReportSeq;
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (seq === sessionReportSeq) lastSessionReport = report;
+        }, () => {});
+      } else {
+        lastSessionReport = report;
+      }
     } catch (_) { /* extension context gone (reload/update) */ }
   }
 
@@ -138,7 +158,7 @@
   // The non-backloggd escape hatch exists solely for the local test harness —
   // the manifest restricts production injection to backloggd.com anyway.
   function isOwnProfileSurface() {
-    if (location.hostname !== 'backloggd.com') return true; // test harness
+    if (!/(^|\.)backloggd\.com$/.test(location.hostname)) return true; // test harness
     const self = selfUsername();
     if (!self) return false;
     const m = /^\/u\/([^/?#]+)/.exec(location.pathname);
@@ -183,7 +203,8 @@
   let windowLoadFired = document.readyState === 'complete';
   function registerOwn(api) {
     ownModule = api || null;
-    if (ownModule && fontsReadyFired && typeof ownModule.scan === 'function') ownModule.scan();
+    if (ownModule && (fontsReadyFired || windowLoadFired) &&
+        typeof ownModule.scan === 'function') ownModule.scan();
   }
   function registerForeign(api) {
     foreignModule = api || null;
@@ -193,6 +214,8 @@
   }
   function resetIdentity() {
     selfUsernameCache = undefined;
+    selfUsernameMissAt = 0;
+    sessionReportSeq++;
     lastSessionReport = null; // v2.4.0: re-report the pair after a navigation
   }
   window.__bgdQSClient = {
@@ -219,10 +242,33 @@
   // then the foreign render scopes (the delivery order the former separate
   // observers registered in). Each classifier keeps its own guards verbatim;
   // a batch with nothing relevant settles in both with no writes.
+  let identityLink = null;
+  let identityLinkMo = null;
+  function refreshIdentityLink() {
+    const link = myProfileLink();
+    if (link === identityLink) return;
+    if (identityLinkMo) identityLinkMo.disconnect();
+    identityLink = link;
+    identityLinkMo = null;
+    resetIdentity();
+    if (identityLink) {
+      identityLinkMo = new MutationObserver(() => resetIdentity());
+      identityLinkMo.observe(identityLink, { attributes: true, attributeFilter: ['href'] });
+    }
+  }
+  refreshIdentityLink();
+  if (document.body) {
+    const authMo = new MutationObserver(() => resetIdentity());
+    authMo.observe(document.body, { attributes: true, attributeFilter: ['data-authenticated'] });
+  }
+
   const mainMo = new MutationObserver(records => {
+    if (records.some(rec => rec.type === 'childList')) refreshIdentityLink();
     if (ownModule && typeof ownModule.onMutations === 'function') ownModule.onMutations(records);
     if (foreignModule && typeof foreignModule.onMutations === 'function') foreignModule.onMutations(records);
   });
+  // The subtree-wide style/data-rating filter is deliberate: both surfaces
+  // need those writes, and their classifiers discard unrelated records.
   mainMo.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'data-rating'] });
 
   // Turbo router: own-profile resets and rescans before the foreign surface
@@ -234,6 +280,11 @@
   });
   document.addEventListener('turbo:click', ev => {
     if (ownModule && typeof ownModule.onTurboClick === 'function') ownModule.onTurboClick(ev);
+    if (foreignModule && typeof foreignModule.onTurboClick === 'function') foreignModule.onTurboClick(ev);
+  });
+  window.addEventListener('popstate', () => {
+    if (ownModule && typeof ownModule.onTurboLoad === 'function') ownModule.onTurboLoad();
+    if (foreignModule && typeof foreignModule.onTurboLoad === 'function') foreignModule.onTurboLoad();
   });
 
   // Pixel clip widths go stale on resize / font swap — re-measure on both

@@ -29,7 +29,6 @@
   display: inline-flex;
   align-items: baseline;
   cursor: pointer;
-  /* match native label spacing: padding 0 .2rem per star */
   user-select: none;
   -webkit-user-select: none;
 }
@@ -113,11 +112,10 @@
  * the bars themselves keep the site's own .bar-h styling (no new look).
  *
  * Width/left are written INLINE by the content script (it splits the column
- * per quarter): every bar takes calc(50% - 2px) of its column share and the
- * left bar sits flush at the column's left edge, copying the site's own
- * calc(100% - 2px) bar, so the seam inside a column and between columns is a
- * constant 2 px everywhere and every bar is the same width. The seam lives in
- * the inline geometry because inline styles always win over these rules. */
+ * per quarter): full columns use calc(50% - 2px) per bar; the lowest half-width
+ * column uses calc(100% - 2px) for its single real bar. This keeps all rendered
+ * bars the same width with the stock 2 px seams at every widget width. The
+ * seam lives in the inline geometry because inline styles win over these rules. */
 .top-tooltip a[data-qs-quarters] {
   position: relative;
 }
@@ -127,26 +125,9 @@
   bottom: 0;
 }
 
-/* v2.7.11: the quarter treatment keeps the site's own column flex model, so
- * the graph fills the widget and the axis legend exactly like the stock
- * histogram at every width. The lowest column's half grow is written inline
- * by the paint pass (it beats every site rule on every surface); this rule
- * only pins the shrink and basis the stock columns already carry. */
-#ratings-bars-height .top-tooltip.qs-eq-col {
+/* Keep treated flex items shrinkable below their content's minimum width. */
+.top-tooltip.qs-eq-col {
   min-width: 0;
-}
-
-/* v2.5.11: the lowest column holds ONE real quarter (0.5 - the 0.25 slot is
- * never a rating), so its dead half-slot must not reserve width: the user
- * caught the empty half-column between the 0.5 bar and the 0.75 bar as open
- * space on the axis for no reason (0.5-1.0 is three quarters, three bars, no
- * hole). The paint pass marks the lowest column qs-half-col; flex-grow 0.5
- * against the other columns' 1 shrinks it to exactly half a column while the
- * bars keep scaling with their columns and filling the axis, so its single
- * 0.5 bar fills the half column minus the stock seam and 0.5 / 0.75 / 1.0
- * read as three contiguous bars. */
-#ratings-bars-height .top-tooltip.qs-half-col {
-  flex: 0.5 1 0;
 }
 
 /* v1.7.2: the site's `#ratings-bars-height .col:hover .bar-h` highlighted BOTH
@@ -159,14 +140,14 @@
  * painted rectangle, so a short bar stayed dark until the mouse was over the bar
  * itself. The colour now follows the quarter the pointer is over, anywhere in
  * the column's height. */
-#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h:not(.qs-hover) {
+.col:hover a[data-qs-quarters] > .bar-h:not(.qs-hover) {
   background-color: var(--back-pink);
 }
 
-#ratings-bars-height .col:hover a[data-qs-quarters] > .bar-h.empty:not(.qs-hover) {
+.col:hover a[data-qs-quarters] > .bar-h.empty:not(.qs-hover) {
   background-color: rgba(150, 150, 150, 0.21);
 }
 
-#ratings-bars-height .col:hover > a[data-qs-quarters] > .bar-h.qs-hover {
+.col:hover a[data-qs-quarters] > .bar-h.qs-hover {
   background-color: var(--back-pink-dk);
 }

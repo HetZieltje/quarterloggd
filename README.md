@@ -5,11 +5,11 @@ Quarterloggd is a Manifest V3 browser extension for [backloggd.com](https://back
 ## Features
 
 - **Quarter-star rating UI** (`content/own-profile.js`, `content/quarter-stars.css`): mirrors the native widget's glyph, font, size and colors, previews on hover in quarter steps, and commits values from 0.5 to 5.0.
-- **Local storage by default**: exact ratings live in `chrome.storage.local` and are restored on reload. Local mode contacts no server.
-- **Optional cloud sync** (`background/sync.js`): rating edits are queued, pushed after a 2 s debounce, retried with backoff, and pulled on a 5-minute alarm.
-- **Device identity without credentials** (`background/identity.js`): the service worker generates an ECDSA P-256 keypair and signs sync requests. Connecting requires pasting a one-time token on your public Backloggd profile, not a password.
+- **Just on this computer by default**: exact ratings live in `chrome.storage.local` and are restored on reload. This choice contacts no server.
+- **Optional server sync** (`background/sync.js`): rating edits are queued, pushed after a 2 s debounce, retried with backoff, and pulled on a 5-minute alarm.
+- **Device identity without credentials** (`background/identity.js`): the service worker generates an ECDSA P-256 keypair and signs sync requests. Setting up sync requires a one-time code on a public Backloggd list; public profile text is the fallback.
 - **Other users' ratings** (`content/foreign.js`): on `/u/<username>/` pages, exact values are read from the server's read tier and painted into the existing star widgets, subject to each user's share flag.
-- **Popup and options** (`popup.html`, `options.html`): Local/Cloud switch, share and show-others toggles, sync status, authorized devices with revoke, and JSON import/export with newest-wins merge per game.
+- **Popup and settings** (`popup.html`, `options.html`): on-this-computer or server sync choices, share and show-others toggles, sync status, Computers under Advanced, and backup and restore, with the newer rating kept when both copies have one.
 
 ## Install
 
@@ -17,13 +17,13 @@ See [INSTALL.md](INSTALL.md) for loading the unpacked extension, first steps, Cl
 
 ## Privacy
 
-See [PRIVACY.md](PRIVACY.md). In Cloud mode the sync server stores your quarter ratings under your Backloggd username plus your device's public key (and short-lived verification tokens); no account passwords, Backloggd cookies or session tokens are collected.
+See [PRIVACY.md](PRIVACY.md). When ratings are synced, the server stores your quarter ratings under your Backloggd username plus your computer's public key (and short-lived setup codes); no account passwords, Backloggd cookies or session tokens are collected.
 
 ## Repository layout
 
 - `content/` - on-page scripts and styles: the shared client entry point (`client.js`: surface detection + observer/Turbo router), the own-profile capture surface (`own-profile.js`), the foreign surfaces (`foreign.js`), MAIN-world bridge (`bridge-main.js`), shared geometry (`geometry.js`) and histogram (`histogram.js`).
-- `background/` - MV3 service worker (`sw.js`) plus storage, sync engine and device identity modules.
-- `options/` - styles for the options page and popup, and the export/import core (`export-core.js`).
+- `background/` - MV3 service worker (`sw.js`), storage (`store.js`, `keys.js`), sync (`sync.js`), identity (`identity.js`), setup (`connect.js`), computer management (`devices.js`), and proof-of-work (`pow.js`).
+- `options/` - setup flow (`connect-flow.js`), error messages (`error-copy.js`), styles for the settings page and popup, and the export/import core (`export-core.js`).
 - `icons/` - extension icons.
 - `test/` - unit suite and release packaging.
 - `server/` - Cloudflare Worker sync backend (D1 migrations, route handlers, vitest suite).
@@ -34,7 +34,7 @@ Release builds are produced by `dev/package-release.js` into `release/v<version>
 ## Documentation
 
 - `README.md` - this file: what the extension is, features, install, privacy, layout, development.
-- `INSTALL.md` - loading the unpacked extension, first steps, Cloud connection, troubleshooting.
+- `INSTALL.md` - loading the unpacked extension, first steps, sync setup, troubleshooting.
 - `PRIVACY.md` - what sync stores and what never leaves the browser.
 - `ARCHITECTURE.md` - the central-sync architecture and security model.
 - `CHANGELOG.md` - the user-visible change log.

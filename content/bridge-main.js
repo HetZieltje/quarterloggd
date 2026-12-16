@@ -2,10 +2,10 @@
 // Declared as a "world": "MAIN" content script in the manifest, so Chrome
 // injects it itself — page CSP cannot block it (unlike an inline <script>
 // appended by the isolated-world content script).
-// Exposes window.__bgdQS on the page's main world: synchronous, Map-compatible
-// .state/.previews readers backed by the data-qs-* attributes stamped in
-// paintWidget (DOM is shared across worlds), plus async helpers for the
-// isolated-world ops (submit/clear/scan/all). Async op responses race two
+// Exposes window.__bgdQS on the page's main world: a version reader and
+// harness-only state/preview readers backed by the data-qs-* attributes stamped
+// in paintWidget (DOM is shared across worlds), plus async helpers for the
+// isolated-world ops. Async op responses race two
 // channels: postMessage and a per-request DOM attribute on <html>
 // (data-qs-resp-<reqId>) that the content script writes after every op — the
 // attribute is the reliable one, since cross-world MessageEvent delivery proved
@@ -23,10 +23,10 @@
     // isolated script (extension updated mid-tab) fails loudly instead of an
     // 'unknown op' string being mistaken for a result.
     var PROTO_VERSION = 2;
-    // reqIds are a closure counter over a random per-instance base: the page can
-    // no longer rewind a shared counter on window to make two callers poll the
-    // same id, and two bridge instances cannot collide. Still all digits, which
-    // the isolated side validates.
+    // Request ids and nonces correlate concurrent callers; both request channels
+    // are page-writable, so they do not authenticate messages against page code.
+    // The per-instance counter also prevents accidental collisions between bridge
+    // instances, and ids remain numeric for isolated-side validation.
     var reqBase = (function () {
       var buf = new Uint32Array(2);
       try { (window.crypto || {}).getRandomValues(buf); } catch (_) { buf[0] = Math.floor(Math.random() * 4294967296); buf[1] = Math.floor(Math.random() * 4294967296); }
@@ -56,14 +56,16 @@
           // response already arrived; cancelling it too armed the late-restamp
           // suppression for ids that can no longer answer.
           if (cancelled) {
-            try { window.postMessage({ __bgdQSReq: true, reqId: reqId, op: "cancel" }, "*"); } catch (_) {}
+            try { window.postMessage({ __bgdQSReq: true, reqId: reqId, op: "cancel", proto: PROTO_VERSION, nonce: nonce }, "*"); } catch (_) {}
           }
           // v1.11.6: request channel cleanup (DOM attribute variant).
           try { document.documentElement.removeAttribute(reqAttr); } catch (_) {}
           window.removeEventListener("message", onMsg);
-          // v1.3.13: clean up our own response attribute so the document does not
-          // accumulate one per call over a long session.
-          try { document.documentElement.removeAttribute(respAttr); } catch (_) {}
+          // Let the isolated responder finish its postMessage/stamp sequence
+          // before removing the attribute, so its later stamp cannot be orphaned.
+          setTimeout(function () {
+            try { document.documentElement.removeAttribute(respAttr); } catch (_) {}
+          }, 0);
           resolve(value);
         }
         // A response is only ours when BOTH the reqId and the op match, and its
@@ -88,7 +90,7 @@
           accept(d);
         }
         // Reliable channel: the content script stamps documentElement with
-        // data-qs-resp-<reqId> = {reqId, op, proto, result} after every op. DOM
+        // data-qs-resp-<reqId> = {reqId, op, proto, result, nonce} after every op. DOM
         // attributes cross worlds by definition, so this works even where
         // cross-world MessageEvent delivery does not (observed in headless
         // testing). Per-reqId keys mean concurrent calls never overwrite each
@@ -149,11 +151,11 @@
   var api = {
     bridge: true,
     get version() { return document.documentElement.dataset.bgdQsVersion || null; },
-    state: { get: readState, has: function (g) { return !!field(g); } },
-    previews: { get: readPreview, has: function (g) { var w = field(g); return !!(w && w.dataset.qsPreview != null); } },
     scan: function () { return call("scan", {}); },
   };
   if (harness) {
+    api.state = { get: readState, has: function (g) { return !!field(g); } };
+    api.previews = { get: readPreview, has: function (g) { var w = field(g); return !!(w && w.dataset.qsPreview != null); } };
     api.all = function () { return call("all", {}); };
     api.submit = function (gameId, stars) { return call("submit", { gameId: String(gameId), stars: stars }); };
     api.clear = function (gameId) { return call("clear", { gameId: String(gameId) }); };
@@ -254,8 +256,7 @@
             if (!xhr.__qsSaveHooked) {
               xhr.__qsSaveHooked = true;
               xhr.addEventListener('loadend', function () {
-                var p = (this.__qsPendingQueue && this.__qsPendingQueue.length) ? this.__qsPendingQueue.shift() : this.__qsPending;
-                this.__qsPending = null;
+                var p = (this.__qsPendingQueue && this.__qsPendingQueue.length) ? this.__qsPendingQueue.shift() : null;
                 if (!p) return;
                 try { stamp(p.url, p.body, this.status >= 200 && this.status < 400 ? 'ok' : 'fail', p.rid); } catch (_) {}
               });

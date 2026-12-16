@@ -424,6 +424,172 @@ test('pull records lastError when the 100k page guard truncates', async function
   assert.equal((await rig.store.getSettings()).lastError, 'ratings_guard');
 });
 
+test('malformed successful ratings pages fail without advancing the pull watermark', async function () {
+  const malformed = [null, { ratings: 'not-an-array' }, { more: true, cursor: 'next' }, { ratings: [], more: true, cursor: '' }];
+  for (const body of malformed) {
+    const rig = createRig({
+      fetch: async function () { return { status: 200, body: body }; },
+    });
+    await rig.store.updateSettings({ storageMode: 'sync' });
+    await rig.bind('acct', { deviceId: 'd1' });
+    await rig.seed({ 'bgd_qs_stars_acct_111': 3.5 });
+    const serverAt = rig.clock.now - 1000;
+    await rig.store.setLastPullMeta('acct', serverAt, rig.clock.now);
+    const res = await rig.engine.pull();
+    assert.equal(res.ok, false);
+    assert.equal(await rig.store.getStars('acct', '111'), 3.5, 'guard applies no ratings');
+    assert.deepEqual(await rig.store.getLastPullMeta('acct'), {
+      serverAt: serverAt,
+      wallAt: rig.clock.now,
+    });
+    assert.equal((await rig.store.getSettings()).lastError, 'ratings_guard');
+  }
+});
+
+test('an exact LWW tie with different values applies the server value', async function () {
+  const rig = createRig({
+    fetch: async function () {
+      return {
+        status: 200,
+        body: { ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'd1' }] },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.apply('acct', '111', 3, {
+    updatedAt: rig.clock.now, deviceId: 'd1', syncedAt: rig.clock.now,
+  });
+  await rig.engine.pull();
+  assert.equal(await rig.store.getStars('acct', '111'), 4);
+});
+
+test('revoked migration clears its binding without scheduling a drain', async function () {
+  const rig = createRig({
+    fetch: async function () { return { status: 401, body: { error: 'revoked_device' } }; },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.enableSync();
+  assert.equal(await rig.store.getDevice('acct'), null);
+  assert.equal(rig.engine.getState(), 'unbound');
+  assert.equal(rig.timers.size(), 0);
+});
+
+test('pull queue_full is not cleared by the same successful pull', async function () {
+  const rig = createRig({
+    fetch: async function () {
+      return {
+        status: 200,
+        body: { ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'srv' }] },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.apply('acct', '111', 3, {
+    updatedAt: rig.clock.now + 1000, deviceId: 'd1', syncedAt: null,
+  });
+  const queue = {};
+  for (let i = 0; i < QS2Sync.QUEUE_CAP; i++) {
+    queue[String(i + 1000)] = { stars: 1, updatedAt: 1, deviceId: 'd1' };
+  }
+  await rig.seed({ [rig.QS2Store.queueKey('acct')]: queue });
+  await rig.engine.pull();
+  assert.equal((await rig.store.getSettings()).lastError, 'queue_full');
+});
+
+test('successful pushes preserve a pull error and dead entries remain visible as an error', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.store.upsertQueue('acct', '111', {
+    stars: 4, updatedAt: rig.clock.now, deviceId: 'd1',
+  }, QS2Sync.QUEUE_CAP);
+  await rig.store.setLastError('ratings_guard');
+  await rig.engine.drain();
+  assert.equal((await rig.store.getSettings()).lastError, 'ratings_guard');
+
+  await rig.seed({
+    [rig.QS2Store.queueKey('acct')]: {
+      '222': { stars: 2, updatedAt: rig.clock.now, deviceId: 'd1', dead: true, lastError: 'invalid_updated_at' },
+    },
+  });
+  await rig.store.setLastError(null);
+  await rig.engine.drain();
+  assert.equal((await rig.store.getSettings()).lastError, 'push_rejected: invalid_updated_at');
+});
+
+test('server failures arm durable pull retry and keep pull and push timers separate', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'GET') return { status: 503, body: { error: 'server_down' } };
+      return { status: 200, body: { accepted: 0, rejected: [{ gameId: '111', reason: 'invalid_updated_at' }] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.store.upsertQueue('acct', '111', {
+    stars: 4, updatedAt: rig.clock.now, deviceId: 'd1',
+  }, QS2Sync.QUEUE_CAP);
+
+  await rig.engine.pull();
+  assert.ok(rig.chrome._alarmCalls.active[QS2Sync.RETRY_ALARM]);
+  await rig.engine.drain();
+  assert.equal(rig.timers.size(), 2);
+
+  const postsBeforeRetry = postCalls(rig).length;
+  await rig.engine.handleAlarm({ name: QS2Sync.RETRY_ALARM });
+  assert.equal(postCalls(rig).length, postsBeforeRetry, 'a failed pull does not start a push');
+});
+
+test('share reconciliation keeps failed PATCH visible and clears revoked bindings', async function () {
+  const failedPatch = createRig({
+    fetch: async function (call) {
+      if (call.method === 'PATCH') return { status: 500, body: { error: 'share_write_failed' } };
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await failedPatch.store.updateSettings({ storageMode: 'sync' });
+  await failedPatch.bind('acct', { deviceId: 'd1' });
+  await failedPatch.store.setSharePushPending(true);
+  await failedPatch.engine.refreshMode();
+  await failedPatch.engine.handleAlarm({ name: QS2Sync.PULL_ALARM });
+  assert.equal(await failedPatch.store.getSharePushPending(), true);
+  assert.equal((await failedPatch.store.getSettings()).lastError, 'share_write_failed');
+
+  const revokedPatch = createRig({
+    fetch: async function (call) {
+      if (call.method === 'PATCH') return { status: 401, body: { error: 'revoked_device' } };
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await revokedPatch.store.updateSettings({ storageMode: 'sync' });
+  await revokedPatch.bind('acct', { deviceId: 'd1' });
+  await revokedPatch.store.setSharePushPending(true);
+  await revokedPatch.engine.refreshMode();
+  await revokedPatch.engine.handleAlarm({ name: QS2Sync.PULL_ALARM });
+  assert.equal(await revokedPatch.store.getDevice('acct'), null);
+  assert.equal((await revokedPatch.store.getSettings()).lastError, 'device_revoked');
+});
+
+test('Retry-After is capped and requests explicitly omit credentials', async function () {
+  assert.equal(QS2Sync.parseRetryAfter({ 'Retry-After': '999999999' }), QS2Sync.BACKOFF_MAX_MS);
+  const options = {};
+  await QS2Sync.fetchJson('https://sync.example', '/v1/me', {
+    fetchImpl: async function (_url, opts) {
+      Object.assign(options, opts);
+      return {
+        status: 200, ok: true, headers: {},
+        text: async function () { return '{}'; },
+      };
+    },
+  });
+  assert.equal(options.credentials, 'omit');
+});
+
 test('enableSync does not repeat the full pull right after migration', async function () {
   let ratingsGets = 0;
   const rig = createRig({

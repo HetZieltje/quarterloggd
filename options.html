@@ -14,12 +14,12 @@
       <p class="lede">Your quarter-star ratings for Backloggd games, saved on this computer and, if you like, synced to the server so they follow you to your other computers.</p>
     </header>
 
-    <div id="attention" class="attention hidden" role="alert"></div>
+    <div id="attention" class="attention" role="alert" aria-live="assertive"></div>
 
     <section class="card" aria-labelledby="ratings-title">
       <h2 id="ratings-title">Your ratings</h2>
       <p id="status-connected" class="status-line" role="status" tabindex="-1">Not syncing yet.</p>
-      <p id="connect-result" class="result hidden" role="status"></p>
+      <p id="sync-result" class="result" role="status" aria-live="polite" tabindex="-1"></p>
       <div class="field hidden" id="computer-name-row">
         <label for="computer-name">Name this computer</label>
         <div class="row">
@@ -28,24 +28,19 @@
         </div>
         <p class="hint">Optional. You can skip this.</p>
       </div>
-      <p id="status-line" class="status-line hidden" role="status"></p>
-      <p id="status-sub" class="status-line muted-line hidden" role="status"></p>
       <p id="status-synced" class="status-line muted-line" role="status"></p>
-      <p id="key-storage-warning" class="disclosure hidden" role="status"></p>
+      <p id="key-storage-warning" class="disclosure" role="status"></p>
       <div class="field">
-        <label>Where should your ratings live?</label>
-        <div class="seg" role="group" aria-label="Where should your ratings live?">
+        <span class="label" id="storage-mode-label">Where should your ratings live?</span>
+        <div class="seg" role="group" aria-labelledby="storage-mode-label">
           <button type="button" id="choice-local" aria-pressed="false" data-tip="Your ratings stay on this computer only. They are never sent to the server.">Just on this computer</button>
           <button type="button" id="choice-sync" aria-pressed="true" data-tip="Your ratings appear on all your computers and are kept if you reset this computer. Syncing sends your exact ratings to the Quarterloggd server.">Synced to the server</button>
         </div>
-        <select id="storage-mode" class="hidden" aria-hidden="true" tabindex="-1"><option value="local">Just on this computer</option><option value="sync">Synced to the server</option></select>
       </div>
       <div class="row actions hidden" id="sync-actions">
         <button id="refresh-status" type="button" class="secondary" data-tip="Checks the server for changes and updates the status above.">Check sync status</button>
         <button id="disconnect" type="button" class="danger" data-tip="Keeps the ratings saved on this computer; only stops this computer syncing." data-tip-align="right">Turn off sync</button>
       </div>
-      <p id="sync-result" class="result hidden" role="status"></p>
-      <p id="settings-result" class="result hidden" role="status" aria-live="polite"></p>
     </section>
 
     <section class="card hidden" id="connect-card" aria-labelledby="connect-title">
@@ -53,10 +48,9 @@
       <p class="hint">To sync your ratings we need to check the account is really yours. It takes a minute, and we never ask for your password.</p>
       <ol class="steps" id="setup-steps">
         <li>Type your Backloggd username and press <strong>Get a code</strong>.</li>
-        <li>Open <a href="https://backloggd.com" target="_blank" rel="noopener">Backloggd</a> to make a <strong>public</strong> list with the code as its title.</li>
+        <li>Open <a href="https://backloggd.com" target="_blank" rel="noopener">Backloggd<span class="visually-hidden"> (opens in a new tab)</span></a> to make a <strong>public</strong> list with the code as its title.</li>
       </ol>
       <p class="hint" id="setup-hint"><a href="https://backloggd.com" target="_blank" rel="noopener">Open Backloggd in a new tab</a> and make the list there while this page stays open here.</p>
-      <div id="connect-box">
       <div class="field">
         <label for="username-input">Your Backloggd username</label>
         <div class="row">
@@ -64,12 +58,11 @@
           <button id="start-challenge" type="button" data-tip="Gets a short one-time code to use as the title of a public Backloggd list." data-tip-align="right">Get a code</button>
         </div>
       </div>
-      </div>
       <div id="challenge-box" class="challenge hidden">
-        <p class="challenge-line">Your code: <code id="challenge-token-display"></code></p>
+        <p class="challenge-line" id="challenge-code-line" tabindex="-1">Your code: <code id="challenge-token-display"></code></p>
         <p id="challenge-expiry" class="hint">This code works once and expires after 15 minutes.</p>
         <ol class="steps">
-          <li>On <a href="https://backloggd.com" target="_blank" rel="noopener">Backloggd</a>, create a <strong>public</strong> list whose title is exactly this code.</li>
+          <li>On <a href="https://backloggd.com" target="_blank" rel="noopener">Backloggd<span class="visually-hidden"> (opens in a new tab)</span></a>, create a <strong>public</strong> list whose title is exactly this code.</li>
           <li>Keep the list public until the check passes. You can delete it afterwards.</li>
           <li>Press <strong>Check</strong> below. If the list is not visible yet, wait a moment and try again.</li>
         </ol>
@@ -105,20 +98,17 @@
 
     <section class="card" aria-labelledby="accounts-title">
       <h2 id="accounts-title">Your accounts</h2>
-      <p class="hint">Open an account to manage it. The buttons below download a backup, restore a file or remove ratings.</p>
-      <div id="account-list"></div>
-      <ul id="account-data-list" class="device-list hidden"><li class="muted">No saved ratings on this computer yet.</li></ul>
-      <ul id="scope-list" class="device-list hidden"></ul>
+      <p class="hint">Open an account to manage it. The buttons below download a copy, restore a file or remove ratings.</p>
+      <div id="account-list" tabindex="-1"></div>
       <div class="row">
-        <button id="export-button" type="button" data-tip="With two or more accounts, first asks which accounts to include; with one account, saves the file straight away.">Download backup</button>
+        <button id="export-button" type="button" aria-expanded="false" aria-controls="export-accounts" data-tip="With two or more accounts, first asks which accounts to include; with one account, saves the file straight away.">Download backup</button>
         <label class="file-button" for="import-input" data-tip="With two or more accounts in the file, first asks which accounts to restore. With one, restores straight away. If both the file and this computer have a rating for the same game, the newer one wins. Nothing is sent to Backloggd.">Restore from a file<input id="import-input" type="file" accept=".json,application/json"></label>
       </div>
-      <div id="export-accounts" class="challenge hidden"><p class="hint" id="export-pick-hint"></p><div id="export-accounts-rows"></div><div class="row"><button id="export-confirm" type="button" data-tip="Saves the file with the ticked accounts.">Download</button></div></div>
-      <div id="import-accounts" class="challenge hidden"><p class="hint" id="import-pick-hint"></p><div id="import-accounts-rows"></div><div class="row"><button id="import-confirm" type="button" data-tip="Restores the selected accounts from the file to this computer.">Restore</button></div></div>
-      <p id="backup-result" class="result hidden" role="status"></p>
+      <div id="export-accounts" class="challenge hidden" role="group" aria-labelledby="export-pick-hint"><p class="hint" id="export-pick-hint"></p><div id="export-accounts-rows"></div><div class="row"><button id="export-confirm" type="button" data-tip="Saves the file with the ticked accounts.">Download</button></div></div>
+      <div id="import-accounts" class="challenge hidden" role="group" aria-labelledby="import-pick-hint"><p class="hint" id="import-pick-hint"></p><div id="import-accounts-rows"></div><div class="row"><button id="import-confirm" type="button" data-tip="Restores the selected accounts from the file to this computer.">Restore</button></div></div>
+      <p id="backup-result" class="result" role="status" aria-live="polite" tabindex="-1"></p>
       <div class="row actions">
         <button id="delete-all-local" type="button" class="danger" data-tip="Removes every account's saved ratings from this computer. Ratings on the server stay." data-tip-align="up">Remove all ratings from this computer</button>
-        <button id="delete-all-data" type="button" class="danger hidden">Remove all ratings from this computer</button>
         <button id="delete-cloud" type="button" class="danger" data-tip="Permanently deletes your account and every rating on the server. Ratings on this computer stay, but syncing stops until you set up sync again." data-tip-align="right up">Delete everything from the server</button>
       </div>
     </section>
@@ -127,7 +117,7 @@
       <h2 id="advanced-title">Advanced</h2>
       <p class="hint">For fixing problems and removing old computers. Most people never need this section.</p>
       <details class="advanced">
-        <summary aria-label="Expand or collapse advanced settings"></summary>
+        <summary aria-label="Advanced settings"></summary>
         <div class="adv-group">
           <h3>Sync status details</h3>
           <p class="hint">More detail behind the sync status at the top of this page.</p>
@@ -141,7 +131,7 @@
         <div class="adv-group">
           <h3>Computers</h3>
           <p class="hint">Each row is one computer and the account it syncs. Removing a row stops that computer syncing that account. Its saved ratings stay on that computer. If the server can't be reached, an error appears at the top and the row stays. Try Remove again.</p>
-          <ul id="device-list" class="device-list"><li class="muted">No computers connected yet.</li></ul>
+          <ul id="device-list" class="device-list" tabindex="-1"><li class="muted">No computers set up for sync yet.</li></ul>
         </div>
         <div class="adv-group">
           <h3>Help with a problem</h3>
@@ -150,13 +140,14 @@
             <div><label for="verbose-debug">Let Quarterloggd save a troubleshooting log</label><p class="hint">The log stays on this computer only. Passwords and cookies are never included. Repeat the problem on Backloggd, then copy the log below and send it to whoever is helping you.</p></div>
           </div>
           <div class="row hidden" id="copy-debug-row"><button id="copy-debug" type="button" class="secondary small" data-tip="Copies the troubleshooting log so you can send it to whoever is helping you.">Copy the troubleshooting log</button></div>
-          <p id="debug-result" class="result hidden" role="status"></p>
+          <p id="debug-result" class="result" role="status" aria-live="polite" tabindex="-1"></p>
         </div>
       </details>
     </section>
 
     <footer class="page-footer"><p>Quarterloggd keeps the exact quarter-star ratings Backloggd cannot store. Other players see your ratings only when you choose to show them above.</p></footer>
   </main>
+  <div id="busy-status" class="visually-hidden" role="status" aria-live="polite"></div>
   <script src="background/debug.js" defer></script>
   <script src="options/export-core.js" defer></script>
   <script src="options/connect-flow.js" defer></script>

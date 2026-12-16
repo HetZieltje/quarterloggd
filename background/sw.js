@@ -11,7 +11,9 @@
 //   qs2_getProfileRatings {username},
 //   qs2_pollList {token}, qs2_verifyPowBegin {token, carrier?},
 //   qs2_verifyPowSolve {randomData, difficulty},
-//   qs2_verifyPowComplete {token, carrier?, pow}
+//   qs2_verifyPowComplete {token, carrier?, pow},
+//   qs2_checkSync, qs2_deleteCloudAccount, qs2_getDebugLog,
+//   claimNewAccount (optional flag on bind-capable verify requests)
 // Every response is {ok, error?}; an unknown type is
 // {ok:false, error:'unknown_type'}. qs2_getProfileRatings answers
 // {ok:true, ratings, cached?, disabled?, notShared?}.
@@ -73,8 +75,8 @@
 
   const PROFILE_CACHE_POSITIVE_MS = 5 * 60 * 1000;
   const PROFILE_CACHE_NEGATIVE_MS = 60 * 1000;
-  // A long-lived service worker could otherwise grow the cache without
-  // bound while the user browses many profiles in one session.
+  // MV3 workers are routinely killed; these caches are deliberately
+  // memory-only, bounded, and rebuilt from requests after each wake.
   const PROFILE_CACHE_MAX = 200;
   const QUEUE_CAP = 5000;
   const profileCache = new Map();
@@ -89,8 +91,8 @@
       profileCache.delete(oldest);
     }
   }
-  // username (lowercased) -> { id, at } so a later lookup can use the
-  // id-keyed cache entry before the request is made. Capped and short-lived:
+  // Username-to-ID hints are memory-only and revalidated by a real request.
+  // Capped and short-lived:
   // a renamed user frees the name for a new owner, so the mapping is only
   // trusted briefly before it is revalidated by a real request.
   const PROFILE_IDS_MAX = PROFILE_CACHE_MAX;
@@ -185,6 +187,7 @@
   }
 
   async function startChallenge(msg) { dbg('connect.start', { username: msg && msg.username });
+    await powStateReady;
     const username = msg && msg.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_username' };
     const settings = await store.getSettings();
@@ -216,22 +219,28 @@
     }
     const token = res.json && res.json.token;
     if (typeof token !== 'string' || !token) return { ok: false, error: 'invalid_challenge_response' };
-    const expiresAt = Number(res.json && res.json.expiresAt) || 0;
+    const createdAt = now();
+    const serverExpiry = Number(res.json && res.json.expiresAt);
+    const expiresAt = Number.isFinite(serverExpiry) && serverExpiry > 0
+      ? serverExpiry : createdAt + 15 * 60 * 1000;
     // Under the pending lock: a concurrent bind/unbind must not interleave
     // with storing the new challenge (an old verify could clear it otherwise).
-    await store.withPendingLock(function () {
-      return store.setPending({
+    await store.withPendingLock(async function () {
+      // This bearer token is single-use and bounded by the challenge TTL.
+      await store.setPending({
         token: token,
         username: username,
         deviceId: deviceId,
         serverUrl: serverUrl,
         expiresAt: expiresAt,
-        createdAt: now(),
+        createdAt: createdAt,
         deviceSource: reuseDecision && reuseDecision.reuse ? 'reuse' : 'fresh',
         reuseSid: reuseDecision && reuseDecision.reuse ? (reuseDecision.sid || null) : null,
         reuseUserId: reuseDecision && reuseDecision.reuse ? (reuseDecision.userId || null) : null,
         reuseReason: reuseDecision ? reuseDecision.reason : 'no_alias',
       });
+      await store.remove('bgd_qs2_issued_pow');
+      issuedPow = null;
     });
     return {
       ok: true,
@@ -350,7 +359,13 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (!res.ok) return { ok: false, error: apiError(res, 'verify_failed') };
+    if (!res.ok) return {
+      ok: false,
+      error: res.status === 0 ? 'fetch_unavailable' : apiError(res, 'verify_failed'),
+      retryAfterSeconds: res.json && typeof res.json.retryAfterSeconds === 'number'
+        ? res.json.retryAfterSeconds
+        : (res.retryAfterMs > 0 ? res.retryAfterMs / 1000 : undefined),
+    };
     const username = res.json && res.json.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
     return adoptBinding(res.json, pending, signed.settings);
@@ -360,11 +375,29 @@
   // receive the worker-issued Anubis challenge for the extension to solve.
   // The issued challenge is remembered so a solve cannot be driven with
   // arbitrary caller-chosen work, and only one solve runs at a time.
+  const ISSUED_POW_KEY = 'bgd_qs2_issued_pow';
   let issuedPow = null;
   let powSolving = false;
   const POW_BINDING_TTL_MS = 5 * 60 * 1000;
+  const powStateReady = (async function () {
+    const items = await store.get(ISSUED_POW_KEY);
+    const saved = items && items[ISSUED_POW_KEY];
+    if (saved && typeof saved.id === 'string' && typeof saved.randomData === 'string' &&
+        Number.isFinite(saved.difficulty) && typeof saved.token === 'string' &&
+        Number.isFinite(saved.at) && Number.isFinite(saved.solvedAt) &&
+        Number.isFinite(saved.elapsedMs)) {
+      issuedPow = saved;
+    }
+  })();
+  async function saveIssuedPow(record) {
+    if (record) await store.set({ [ISSUED_POW_KEY]: record });
+    else await store.remove(ISSUED_POW_KEY);
+    issuedPow = record;
+  }
 
   async function verifyPowBegin(msg) {
+    await powStateReady;
+    if (powSolving) return { ok: false, error: 'pow_busy' };
     const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
     const gated = await loadPendingForVerify(token);
     if (gated.error) return { ok: false, error: gated.error };
@@ -382,7 +415,7 @@
       return { ok: false, error: 'invalid_pow_challenge' };
     }
     const difficulty = Number(challenge.difficulty) || 0;
-    issuedPow = {
+    const nextPow = {
       id: challenge.id,
       randomData: challenge.randomData,
       difficulty: difficulty,
@@ -391,6 +424,14 @@
       solvedAt: 0,
       elapsedMs: 0,
     };
+    const saved = await store.withPendingLock(async function () {
+      const current = await store.getPending();
+      if (!current || current.token !== token) return false;
+      await store.set({ [ISSUED_POW_KEY]: nextPow });
+      return true;
+    });
+    if (!saved) return { ok: false, error: 'challenge_superseded' };
+    issuedPow = nextPow;
     return {
       ok: true,
       challenge: {
@@ -405,6 +446,7 @@
   // Relayed Read B, step 2: solve the PoW locally. The chunked pure-JS
   // sha256 yields between batches, so the worker keeps serving messages.
   async function verifyPowSolve(msg) {
+    await powStateReady;
     if (!powApi) return { ok: false, error: 'pow_unavailable' };
     if (powSolving) return { ok: false, error: 'pow_busy' };
     const randomData = msg && typeof msg.randomData === 'string' ? msg.randomData : '';
@@ -413,23 +455,38 @@
     if (!Number.isFinite(difficulty) || difficulty < 1 || difficulty > 32) {
       return { ok: false, error: 'invalid_pow_challenge' };
     }
-    // When a challenge was issued by verifyPowBegin, solve exactly that one:
-    // the caller cannot pick an easier/harder input or burn CPU on arbitrary
-    // data. A stale issue expires like the server-side challenge does.
-    if (issuedPow) {
-      if (now() - issuedPow.at > POW_BINDING_TTL_MS) {
-        issuedPow = null;
-      } else if (issuedPow.randomData !== randomData || issuedPow.difficulty !== difficulty) {
-        return { ok: false, error: 'invalid_pow_challenge' };
-      }
+    // Only solve a challenge persisted by verifyPowBegin; a missing or stale
+    // record must never turn caller-provided work into a trusted solution.
+    if (!issuedPow) return { ok: false, error: 'invalid_pow_challenge' };
+    if (now() - issuedPow.at > POW_BINDING_TTL_MS) {
+      await saveIssuedPow(null);
+      return { ok: false, error: 'invalid_pow_challenge' };
     }
+    if (issuedPow.randomData !== randomData || issuedPow.difficulty !== difficulty) {
+      return { ok: false, error: 'invalid_pow_challenge' };
+    }
+    const solvingId = issuedPow.id;
     powSolving = true;
     try {
       const solved = await powApi.solve(randomData, difficulty);
-      if (issuedPow && issuedPow.randomData === randomData) {
-        issuedPow.solvedAt = now();
-        issuedPow.elapsedMs = Math.max(1, issuedPow.solvedAt - issuedPow.at);
-      }
+      if (!issuedPow || issuedPow.id !== solvingId) return { ok: false, error: 'invalid_pow_challenge' };
+      const solvedAt = now();
+      const updated = Object.assign({}, issuedPow, {
+        solvedAt: solvedAt,
+        elapsedMs: Math.max(1, solvedAt - issuedPow.at),
+      });
+      const saved = await store.withPendingLock(async function () {
+        const current = await store.getPending();
+        const record = await store.get(ISSUED_POW_KEY);
+        const persisted = record && record[ISSUED_POW_KEY];
+        if (!current || current.token !== updated.token || !persisted || persisted.id !== solvingId) {
+          return false;
+        }
+        await store.set({ [ISSUED_POW_KEY]: updated });
+        return true;
+      });
+      if (!saved) return { ok: false, error: 'invalid_pow_challenge' };
+      issuedPow = updated;
       return { ok: true, nonce: solved.nonce, response: solved.response, hashes: solved.hashes };
     } catch (err) {
       return { ok: false, error: String(err && err.message || err) === 'pow_timeout' ? 'pow_timeout' : 'pow_failed' };
@@ -440,6 +497,7 @@
 
   // Relayed Read B, step 3: redeem the solution server-side and bind.
   async function verifyPowComplete(msg) {
+    await powStateReady;
     const token = msg && typeof msg.token === 'string' ? msg.token.trim() : '';
     const gated = await loadPendingForVerify(token);
     if (gated.error) return { ok: false, error: gated.error };
@@ -451,14 +509,17 @@
     if (pow.id.length > 128 || pow.nonce.length > 64 || pow.response.length > 128) {
       return { ok: false, error: 'invalid_pow' };
     }
-    // When this SW issued the challenge, only a solved one may be redeemed and
-    // the elapsed time is the SW's measurement, not the caller's claim.
-    let elapsedTimeMs = Number(pow.elapsedTimeMs) > 0 ? Math.floor(Number(pow.elapsedTimeMs)) : 1;
-    if (issuedPow) {
-      if (pow.id !== issuedPow.id) return { ok: false, error: 'invalid_pow' };
-      if (!issuedPow.solvedAt) return { ok: false, error: 'invalid_pow' };
-      elapsedTimeMs = Math.max(1, issuedPow.elapsedMs);
+    // Completion is bound to the persisted, worker-measured solve; caller
+    // elapsedTimeMs is never trusted, including after a worker restart.
+    if (!issuedPow) return { ok: false, error: 'invalid_pow_challenge' };
+    if (now() - issuedPow.at > POW_BINDING_TTL_MS) {
+      await saveIssuedPow(null);
+      return { ok: false, error: 'invalid_pow_challenge' };
     }
+    if (issuedPow.token !== token || pow.id !== issuedPow.id || !issuedPow.solvedAt) {
+      return { ok: false, error: 'invalid_pow_challenge' };
+    }
+    const elapsedTimeMs = Math.max(1, issuedPow.elapsedMs);
     const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : 'bio';
     const signed = await signVerifyBody(token, gated.pending);
     const res = await http(signed.serverUrl, '/v1/verify-pow/complete', {
@@ -477,7 +538,7 @@
     if (!res.ok) return { ok: false, error: apiError(res, 'pow_complete_failed'), retryAfterMs: res.retryAfterMs || 0 };
     const username = res.json && res.json.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
-    if (issuedPow && issuedPow.id === pow.id) issuedPow = null;
+    if (issuedPow && issuedPow.id === pow.id) await saveIssuedPow(null);
     return adoptBinding(res.json, gated.pending, signed.settings);
   }
 
@@ -497,7 +558,10 @@
         cache: 'no-store',
         headers: { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
       });
-      if (!res.ok) return { ok: true, visible: false, httpStatus: res.status };
+      if (!res.ok) {
+        if (res.status === 404) return { ok: true, visible: false, httpStatus: res.status };
+        return { ok: false, error: 'http_' + res.status };
+      }
       const html = await res.text();
       return { ok: true, visible: connectApi.listVisible(connectApi.parseTurboListMatches(html), token) };
     } catch (err) {
@@ -974,19 +1038,19 @@
   const CONTENT_SCRIPT_TYPES = {
     bgd_qs2_session: true,
     qs2_getProfileRatings: true,
-    qs2_getStatus: true,
   };
 
-  // Missing sender = an internal call (onInstalled) or a unit test; real
-  // content scripts always carry sender.url (the page) and sender.tab.
+  // Missing sender is accepted only for internal calls and unit-test rigs;
+  // runtime messages always include a sender.
   function isExtensionSender(sender) {
     if (!sender) return true;
     const runtimeId = chromeApi && chromeApi.runtime && chromeApi.runtime.id;
-    if (runtimeId && sender.id && sender.id !== runtimeId) return false;
+    if (runtimeId && sender.id !== runtimeId) return false;
     const url = typeof sender.url === 'string' ? sender.url : '';
     if (url) return /^chrome-extension:\/\//.test(url);
-    // No URL: an extension page has no tab, a content script always does.
-    return !sender.tab;
+    // Extension pages without a URL must still identify this extension and
+    // have no tab; a missing URL alone is not an extension marker.
+    return !!runtimeId && sender.id === runtimeId && !sender.tab;
   }
 
   async function deleteCloudAccount(msg) {
@@ -998,6 +1062,7 @@
   }
   async function getDebugLog() {
     const settings = await store.getSettings().catch(function () { return {}; });
+    if (settings.verboseDebug !== true) return { ok: true, text: '' };
     const status = await engine.status().catch(function () { return {}; });
     let events = [];
     try {
@@ -1065,7 +1130,8 @@
         default: return { ok: false, error: 'unknown_type' };
       }
     } catch (err) {
-      return { ok: false, error: String(err && err.message || err) };
+      dbg('sw.error', { message: String(err && err.message || err) });
+      return { ok: false, error: 'internal_error' };
     }
   }
 
@@ -1091,6 +1157,7 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   const engine = QS2Sync.createEngine({ store: store, identity: identity, chrome: chrome });
   let registryReady = Promise.resolve();
   const devices = QS2Devices.createDevices({ store: store, engine: engine });
+  let engineStartPromise = null;
   const router = __QS2CreateRouter({
     store: store,
     identity: identity,
@@ -1105,14 +1172,17 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   });
 
   chrome.storage.onChanged.addListener(function (changes, areaName) {
-    engine.handleStorageChanged(changes, areaName);
+    registryReady.then(function () { return engine.handleStorageChanged(changes, areaName); })
+      .catch(function (err) { dbg('sw.storage_error', { message: String(err && err.message || err) }); });
   });
   chrome.alarms.onAlarm.addListener(function (alarm) {
-    engine.handleAlarm(alarm);
+    registryReady.then(function () { return engine.handleAlarm(alarm); })
+      .catch(function (err) { dbg('sw.alarm_error', { message: String(err && err.message || err) }); });
   });
   chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     router.handle(msg, sender).then(sendResponse, function (err) {
-      sendResponse({ ok: false, error: String(err && err.message || err) });
+      dbg('sw.message_error', { message: String(err && err.message || err) });
+      sendResponse({ ok: false, error: 'internal_error' });
     });
     return true; // async response
   });
@@ -1127,5 +1197,13 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   registryReady = store.ensureScopeRegistry().catch(function (err) {
     return store.setLastError('scope_registry_failed');
   });
-  registryReady.then(function () { return engine.start(); }).catch(function () {});
+  function startEngine() {
+    if (engineStartPromise) return;
+    engineStartPromise = registryReady.then(function () { return engine.start(); })
+      .catch(function (err) {
+        dbg('sw.start_error', { message: String(err && err.message || err) });
+      });
+  }
+  chrome.runtime.onStartup.addListener(startEngine);
+  chrome.runtime.onInstalled.addListener(startEngine);
 }

@@ -2,41 +2,43 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <title>Quarterloggd</title>
   <link rel="stylesheet" href="options/popup.css">
 </head>
 <body>
   <main class="popup">
     <header class="pp-header">
-      <span class="pp-title">Quarterloggd</span>
+      <h1 class="pp-title">Quarterloggd</h1>
       <span class="pp-version">v<span id="pp-version">?</span></span>
     </header>
 
     <section class="pp-mode" role="group" aria-label="Where should your ratings live?">
       <button id="pp-mode-local" type="button" class="pp-seg" aria-pressed="false" data-tip="Your ratings stay on this computer only. They are never sent to the server.">Just on this computer</button>
-      <button id="pp-mode-cloud" type="button" class="pp-seg" aria-pressed="false" data-tip="Your ratings appear on all your computers and are kept if you reset this computer. Syncing sends your exact ratings to the Quarterloggd server.">Synced to the server</button>
+      <button id="pp-mode-cloud" type="button" class="pp-seg" aria-pressed="false" aria-describedby="pp-cloud-tip" data-tip-align="right" data-tip="Your ratings appear on all your computers and are kept if you reset this computer. Syncing sends your exact ratings to the Quarterloggd server.">Synced to the server</button>
+      <span id="pp-cloud-tip" class="pp-sr-only">Your ratings appear on all your computers and are kept if you reset this computer. Syncing sends your exact ratings to the Quarterloggd server.</span>
     </section>
 
-    <p id="pp-msg" class="pp-msg hidden" role="status"></p>
+    <p id="pp-msg" class="pp-msg hidden" role="status" tabindex="-1"></p>
 
-    <section id="pp-main" class="pp-main hidden">
-      <p id="pp-status" class="pp-status"></p>
+    <section id="pp-main" class="pp-main hidden" aria-labelledby="pp-status">
+      <p id="pp-status" class="pp-status" role="status" aria-live="polite"></p>
       <p id="pp-status-sub" class="pp-status pp-muted-line hidden"></p>
       <p id="pp-last-error" class="pp-hint pp-warn hidden" role="status"></p>
-      <p id="pp-session" class="pp-status hidden"></p>
+      <p id="pp-session" class="pp-status hidden" role="status" aria-live="polite"></p>
       <p id="pp-session-remembered" class="pp-status hidden"></p>
       <p id="pp-cleanup" class="pp-cleanup hidden" role="status">
         <span id="pp-cleanup-text"></span>
         <a id="pp-cleanup-link" class="pp-link" href="https://backloggd.com/lists" target="_blank" rel="noreferrer"></a>
       </p>
       <div class="pp-check">
-        <span class="pp-switch"><input type="checkbox" id="pp-show-others"><span class="pp-track"></span></span>
+        <span class="pp-switch"><input type="checkbox" role="switch" aria-checked="true" id="pp-show-others"><span class="pp-track"></span></span>
         <div>
           <label for="pp-show-others">Show other players' ratings when I visit</label>
           <p class="pp-hint">This only looks up public ratings on the profile you are viewing. It works whether your ratings are synced or not.</p>
         </div>
       </div>
       <div class="pp-check" id="pp-share-row">
-        <span class="pp-switch"><input type="checkbox" id="pp-share"><span class="pp-track"></span></span>
+        <span class="pp-switch"><input type="checkbox" role="switch" aria-checked="true" id="pp-share"><span class="pp-track"></span></span>
         <div>
           <label for="pp-share">Let other players see my exact ratings</label>
           <p class="pp-hint">Only works while your ratings are synced. When it is off, other players see no quarter-star ratings on your profile. Your own computers still show them.</p>
@@ -48,12 +50,13 @@
       </div>
     </section>
 
-    <section id="pp-wizard" class="pp-wizard hidden">
+    <section id="pp-wizard" class="pp-wizard hidden" aria-label="Set up sync">
       <div id="pp-step-user">
         <ol class="pp-steps">
           <li>Type your Backloggd username and press <strong>Get a code</strong>.</li>
           <li>Open Backloggd to make a <strong>public</strong> list with the code as its title.</li>
         </ol>
+        <label class="pp-username-label" for="pp-username">Backloggd username</label>
         <div class="pp-row">
           <input id="pp-username" type="text" placeholder="For example, TestUser" maxlength="32" spellcheck="false" autocomplete="off" aria-label="Your Backloggd username">
           <button id="pp-start" type="button" data-tip="Gets a short one-time code to use as the title of a public Backloggd list." data-tip-align="right">Get a code</button>
@@ -62,7 +65,7 @@
       </div>
       <div id="pp-step-token" class="hidden">
         <p id="pp-auto-fail" class="pp-hint pp-warn hidden" role="status"></p>
-        <p class="pp-hint">Your code: <code id="pp-token" class="pp-token" tabindex="0" aria-label="Your one-time code"></code></p>
+        <p id="pp-code-line" class="pp-hint" tabindex="-1" role="status" aria-live="polite">Your code: <code id="pp-token" class="pp-token"></code></p>
         <div class="pp-row">
           <button id="pp-copy" type="button" aria-label="Copy code">Copy code</button>
           <a id="pp-newlist-link" class="pp-link" href="https://backloggd.com/" target="_blank" rel="noreferrer">Open Backloggd</a>
@@ -93,7 +96,6 @@
       <button id="pp-open-options" type="button" class="pp-link">Full settings</button>
     </footer>
   </main>
-  <script src="background/debug.js" defer></script>
   <script src="background/connect.js" defer></script>
   <script src="options/connect-flow.js" defer></script>
   <script src="options/error-copy.js" defer></script>

@@ -76,7 +76,9 @@ export async function gateSignedPerIp(request, env, now) {
   );
   if (!limit.allowed) {
     return {
-      error: jsonError('rate_limited', request, env, 429, {}, {
+      error: jsonError('rate_limited', request, env, 429, {
+        retryAfterSeconds: limit.retryAfter,
+      }, {
         'retry-after': String(limit.retryAfter),
       }),
     };
@@ -221,7 +223,9 @@ export async function authenticate(request, env, now) {
       .run();
     return {
       ok: false,
-      response: jsonError('device_rate_limited', request, env, 429, {}, {
+      response: jsonError('device_rate_limited', request, env, 429, {
+        retryAfterSeconds: limit.retryAfter,
+      }, {
         'retry-after': String(limit.retryAfter),
       }),
     };

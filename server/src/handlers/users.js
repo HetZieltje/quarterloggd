@@ -1,8 +1,8 @@
 // GET /v1/users/{username}/ratings - the anonymous read tier
 // (ARCHITECTURE.md sections 5.4, 7).
 //
-// Allowed anonymously (CORS restricted to the extension origins and
-// backloggd.com; no credentials) with strict limits: 30 reads/hour and 10
+// The service-worker fetch is covered by host permissions; CORS governs
+// direct browser callers. No credentials. Strict limits: 30 reads/hour and 10
 // distinct usernames/hour per IP; signed devices get higher limits (120/hour,
 // 30 usernames/hour). Returns 404-shaped emptiness when the target is
 // unverified or has sharing off - the same shape for every denial reason so
@@ -48,14 +48,19 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
   const hourStart = windowStart(now);
   const reads = await checkAndIncrement(env.DB, `r:${key}:${hourStart}`, now, readLimit);
   if (!reads.allowed) {
-    return jsonError('too_many_reads', request, env, 429, {}, {
+    return jsonError('too_many_reads', request, env, 429, {
+      retryAfterSeconds: reads.retryAfter,
+    }, {
       'retry-after': String(reads.retryAfter),
     });
   }
   const distinct = await checkDistinctUsername(env.DB, key, usernameKey, now, userLimit);
   if (!distinct.allowed) {
-    return jsonError('too_many_usernames', request, env, 429, {}, {
-      'retry-after': String(distinct.retryAfter || retryAfterSeconds(now)),
+    const retryAfter = distinct.retryAfter || retryAfterSeconds(now);
+    return jsonError('too_many_usernames', request, env, 429, {
+      retryAfterSeconds: retryAfter,
+    }, {
+      'retry-after': String(retryAfter),
     });
   }
 
@@ -91,8 +96,7 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
   }
 
   // Cursor pagination, same scheme as the owner pull.
-  const url = new URL(request.url);
-  const cursor = url.searchParams.get('cursor');
+  const cursor = query.get('cursor');
   if (cursor != null && cursor !== '' && !/^[0-9]{1,12}$/.test(cursor)) {
     return jsonError('invalid_cursor', request, env, 400);
   }

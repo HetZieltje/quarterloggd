@@ -3,7 +3,7 @@
 // Hard-deletes all rows for the user immediately: ratings, devices, the user
 // row, plus that user's challenges and nonces (5.3: used challenge rows are
 // purged within 24 h; on account deletion immediately, along with all
-// nonces).
+// nonces). Shared per-IP rate buckets are left for the normal expiry purge.
 
 import { json } from '../http.js';
 

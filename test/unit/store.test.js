@@ -65,6 +65,8 @@ test('settings patch merges and rejects junk', async function () {
   assert.equal(settings.shareEnabled, false);
   settings = await rig.store.setLastError('boom');
   assert.equal(settings.lastError, 'boom');
+  settings = await rig.store.setLastError('another');
+  assert.equal(settings.lastError, 'another');
   await rig.store.setLastPullAt('acct', 12345);
   assert.equal(await rig.store.getLastPullAt('acct'), 12345);
   assert.equal(await rig.store.getLastPullAt('other'), 0);
@@ -196,9 +198,12 @@ test('v2-keys exports the same constants and key strings the store re-exports', 
   assert.equal(QS2Keys.PENDING_KEY, QS2Store.PENDING_KEY);
   assert.equal(QS2Keys.metaKey('acct', '111'), 'bgd_qs2_meta_acct_111');
   assert.equal(QS2Keys.devKey('acct'), 'bgd_qs2_dev_acct');
+  assert.equal(QS2Keys.invalidQueueKey('acct'), 'bgd_qs2_invalid_queue_acct');
   assert.equal(QS2Keys.retiredKey('dev1'), 'bgd_qs2_retired_dev1');
   assert.deepEqual(QS2Keys.parseAccountKey('bgd_qs2_queue_acct'),
     { family: 'queue', account: 'acct' });
+  assert.deepEqual(QS2Keys.parseAccountKey('bgd_qs2_invalid_queue_acct'),
+    { family: 'invalid_queue', account: 'acct' });
   // The park slot and the removal signer are removed: no park APIs remain,
   // and a stale park record no longer blocks reuse.
   const rig = createRig();
@@ -223,4 +228,139 @@ test('stale apply markers do not suppress a later real edit', async function () 
   rig.clock.now += QS2Store.ECHO_TTL_MS + 1;
   const store2 = QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
   assert.equal(await store2.isEcho('acct', 'bgd_qs_stars_acct_111', 4.25), false);
+});
+
+test('quota failures use a stable error and persist it in settings', async function () {
+  const rig = createRig();
+  const local = rig.chrome.storage.local;
+  const originalGet = local.get;
+  const originalSet = local.set;
+  local.get = function (keys, cb) {
+    setImmediate(function () { originalGet(keys, cb); });
+  };
+  local.set = function (items, cb) {
+    if (items[QS2Store.queueKey('acct')]) {
+      setImmediate(function () {
+        rig.chrome.runtime.lastError = { message: 'QUOTA_BYTES quota exceeded' };
+        cb();
+        rig.chrome.runtime.lastError = null;
+      });
+      return;
+    }
+    return originalSet(items, cb);
+  };
+  await assert.rejects(rig.store.set({ [QS2Store.queueKey('acct')]: {} }), /storage_quota_exceeded/);
+  assert.equal((await rig.store.getSettings()).lastError, 'storage_quota_exceeded');
+});
+
+test('device and meta reads reject corrupt data and meta writes normalize their shape', async function () {
+  const rig = createRig();
+  await rig.seed({
+    [QS2Store.devKey('Bad')]: [],
+    [QS2Store.devKey('Good')]: {
+      userId: 7, username: 'Good', deviceId: 'good-device-00000000001', boundAt: 1,
+    },
+    [QS2Store.metaKey('acct', '1')]: { updatedAt: 'bad', deviceId: {}, syncedAt: -1, extra: true },
+  });
+  assert.equal(await rig.store.getDevice('Bad'), null);
+  assert.deepEqual((await rig.store.listDevices()).map(function (device) { return device.account; }), ['Good']);
+  assert.deepEqual(await rig.store.getMeta('acct', '1'),
+    { updatedAt: 0, deviceId: null, syncedAt: null });
+  await rig.store.setMeta('acct', '2', 'invalid');
+  assert.deepEqual(await rig.store.getMeta('acct', '2'),
+    { updatedAt: 0, deviceId: null, syncedAt: null });
+});
+
+test('pending challenge records are validated and capped at fifteen minutes', async function () {
+  const rig = createRig();
+  await rig.store.setPending({
+    token: 'challenge', username: 'Alice', deviceId: 'device-id-000000000000000001',
+    serverUrl: 'https://qs-sync.qs-sync.workers.dev',
+    createdAt: rig.clock.now, expiresAt: rig.clock.now + 60 * 60 * 1000,
+    extra: 'dropped',
+  });
+  const pending = await rig.store.getPending();
+  assert.equal(pending.expiresAt, rig.clock.now + 15 * 60 * 1000);
+  assert.equal(pending.extra, undefined);
+  await assert.rejects(rig.store.setPending({ token: 'arbitrary' }), /invalid_pending_challenge/);
+  await rig.seed({ [QS2Store.PENDING_KEY]: { token: 'bad', expiresAt: rig.clock.now + 1000 } });
+  assert.equal(await rig.store.getPending(), null);
+  assert.equal((await rig.store.get(null))[QS2Store.PENDING_KEY], undefined);
+});
+
+test('queue reads quarantine invalid values and return only normalized entries', async function () {
+  const rig = createRig();
+  await rig.seed({
+    [QS2Store.queueKey('acct')]: {
+      '111': { stars: 4, updatedAt: 10, deviceId: 'd1', extra: 'drop' },
+      '222': { stars: 3.1, updatedAt: 11, deviceId: 'd1' },
+      invalid: { stars: 4, updatedAt: 12, deviceId: 'd1' },
+    },
+  });
+  assert.deepEqual(await rig.store.getQueue('acct'),
+    { '111': { stars: 4, updatedAt: 10, deviceId: 'd1' } });
+  const dump = await rig.store.get(null);
+  assert.equal(dump[QS2Store.queueKey('acct')]['222'], undefined);
+  assert.equal(dump[QS2Store.invalidQueueKey('acct')]['222'].value.stars, 3.1);
+  await rig.seed({ [QS2Store.queueKey('array')]: [{ stars: 4, updatedAt: 10, deviceId: 'd' }] });
+  assert.deepEqual(await rig.store.getQueue('array'), {});
+  assert.ok((await rig.store.get(null))[QS2Store.invalidQueueKey('array')].__container__);
+});
+
+test('capture star reads omit corrupt values', async function () {
+  const rig = createRig();
+  await rig.seed({
+    'bgd_qs_stars_acct_111': 4.25,
+    'bgd_qs_stars_acct_222': 3.1,
+    'bgd_qs_stars_acct_333': '5',
+  });
+  assert.equal(await rig.store.getStars('acct', '111'), 4.25);
+  assert.equal(await rig.store.getStars('acct', '222'), undefined);
+  assert.deepEqual(await rig.store.listStars('acct'), { '111': 4.25 });
+});
+
+test('migration marker writes versioned state and accepts the legacy boolean', async function () {
+  const rig = createRig();
+  await rig.seed({ [QS2Store.migratedKey('legacy')]: true });
+  assert.equal(await rig.store.isMigrated('legacy'), true);
+  await rig.store.setMigrated('new');
+  assert.deepEqual((await rig.store.get(null))[QS2Store.migratedKey('new')],
+    { v: 1, at: rig.clock.now });
+});
+
+test('fresh bind clears migration and pull state so prior local ratings can be requeued', async function () {
+  const rig = createRig();
+  await rig.seed({
+    'bgd_qs_stars_Alice_111': 4,
+    [QS2Store.metaKey('Alice', '111')]: { updatedAt: 10, deviceId: 'old', syncedAt: 11 },
+    [QS2Store.migratedKey('Alice')]: { v: 1, at: 11 },
+    [QS2Store.lastPullKey('Alice')]: { serverAt: 11, wallAt: 11 },
+  });
+  const plan = await rig.store.planBind({
+    verified: { userId: 7, publicId: null, username: 'Alice' },
+    device: { deviceId: 'device-id-000000000000000001', serverUrl: 'https://qs-sync.qs-sync.workers.dev' },
+  });
+  assert.equal(plan.batch[QS2Store.migratedKey('Alice')], false);
+  assert.equal(plan.batch[QS2Store.lastPullKey('Alice')], 0);
+  await rig.store.commitBind(plan);
+  assert.equal(await rig.store.isMigrated('Alice'), false);
+  assert.equal(await rig.store.getLastPullAt('Alice'), 0);
+});
+
+test('dead queue entries are evicted before a full-live queue is refused', async function () {
+  const rig = createRig();
+  await rig.seed({
+    [QS2Store.queueKey('acct')]: {
+      '1': { stars: 3, updatedAt: 1, deviceId: 'd' },
+      '2': { stars: 4, updatedAt: 2, deviceId: 'd' },
+      '3': { stars: 0, updatedAt: 3, deviceId: 'd', dead: true },
+    },
+  });
+  const result = await rig.store.upsertQueue('acct', '4',
+    { stars: 5, updatedAt: 4, deviceId: 'd' }, 2);
+  assert.deepEqual(result, { ok: false, reason: 'queue_full', size: 2 });
+  assert.deepEqual(await rig.store.getQueue('acct'), {
+    '1': { stars: 3, updatedAt: 1, deviceId: 'd' },
+    '2': { stars: 4, updatedAt: 2, deviceId: 'd' },
+  });
 });

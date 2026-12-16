@@ -257,6 +257,7 @@
             block.set(tail.subarray(0, tailLen));
             block[tailLen] = 0x80;
             for (var z = tailLen + 1; z < 56; z++) block[z] = 0;
+            // randomData is capped at 512 bytes, so totalLen * 8 stays below 2^32.
             dv.setUint32(56, 0);
             dv.setUint32(60, (totalLen * 8) >>> 0);
             for (var k = 0; k < 16; k++) w2[k] = dv.getUint32(k * 4);

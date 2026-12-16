@@ -182,6 +182,21 @@ describe('POST /v1/verify-pow/begin', () => {
     expect(row.pow_id).toBeNull();
   });
 
+  it('503s anubis_blocked when the challenge exceeds the extension solver limit', async () => {
+    const username = nextUsername('powhighdifficulty');
+    const seeded = await seedList(username, { anubis: { difficulty: 33 } });
+    const { res, data } = await beginFor(seeded, 'list_title');
+
+    expect(res.status).toBe(503);
+    expect(data.error).toBe('anubis_blocked');
+    expect(res.headers.get('retry-after')).toBe('5');
+    const row = await testEnv.DB
+      .prepare('SELECT pow_id FROM verify_challenges WHERE token = ?')
+      .bind(seeded.token)
+      .first();
+    expect(row.pow_id).toBeNull();
+  });
+
   it('404s token_not_found when the pinned target does not exist', async () => {
     const username = nextUsername('powmissing');
     const seeded = await seedChallenge(username); // no list fixture at all
@@ -216,7 +231,9 @@ describe('POST /v1/verify-pow/begin', () => {
     const res = await postJson('/v1/verify-pow/begin', { token: freshToken(), deviceId: 'dev_x', signature: 'AAAA' });
 
     expect(res.status).toBe(429);
-    expect((await res.json()).error).toBe('rate_limited');
+    const data = await res.json();
+    expect(data.error).toBe('rate_limited');
+    expect(data.retryAfterSeconds).toBe(Number(res.headers.get('retry-after')));
     const requests = await adminRequests();
     expect(requests.length).toBe(0);
   });
@@ -230,6 +247,7 @@ describe('POST /v1/verify-pow/begin', () => {
 
     expect(res.status).toBe(429);
     expect(data.error).toBe('rate_limited');
+    expect(data.retryAfterSeconds).toBe(Number(res.headers.get('retry-after')));
     const requests = await adminRequests();
     expect(requests.length).toBe(0);
   });
@@ -328,6 +346,22 @@ describe('POST /v1/verify-pow/complete', () => {
       .bind(run.seeded.token)
       .first();
     expect(row.pow_spent).toBeNull();
+  });
+
+  it('rejects difficulty above the extension solver limit before fetching', async () => {
+    const username = nextUsername('powdifficulty');
+    const run = await beginAndSolve(await seedList(username), 'list_title');
+    await testEnv.DB
+      .prepare('UPDATE verify_challenges SET pow_difficulty = 33 WHERE token = ?')
+      .bind(run.seeded.token)
+      .run();
+    const before = (await adminRequests()).length;
+
+    const { res, data } = await completeFor(run, { carrier: 'list_title' });
+
+    expect(res.status).toBe(400);
+    expect(data.error).toBe('invalid_pow');
+    expect((await adminRequests()).length).toBe(before);
   });
 
   it('rejects a solution for a stale challenge id (re-begin invalidates the old one)', async () => {

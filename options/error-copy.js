@@ -9,15 +9,15 @@
  *    Delegates to BGDQSConnectFlow.friendlyError (options/connect-flow.js)
  *    looked up at call time, so script load order between the two modules
  *    never matters; returns null when that module is absent or the code is
- *    one it does not know, leaving the caller to fall back to its own
- *    wording (with the raw code).
+ *    one it does not know, leaving the caller to use its plain fallback
+ *    wording.
  *  - explainError(code): the options-page plain-language map,
  *    {what happened, what to do next}. The ERROR_MESSAGES table wins, then
  *    the connect-flow wording, then the fetch/http fallbacks; null for
- *    unrecognised codes. The popup deliberately does NOT use this layer:
- *    its friendly() result (or the raw code) is what it has always printed.
+ *    unknown codes. The popup uses friendly() and its own plain fallback
+ *    wording.
  *  - codeText(code, fallback): result-line text - the explainError headline
- *    for a known code, else the raw code, else the caller's fallback.
+ *    for a known code, else the caller's plain fallback.
  */
 (function (root, factory) {
   'use strict';
@@ -37,14 +37,40 @@
   }
 
   // Plain-language map for sync/status errors: {what happened, what to do next}.
-  // The raw code is never the headline; it stays only in the Advanced tile
-  // fallback for unrecognised codes and in the diagnostic log.
+  // Error codes stay out of visible messages; unknown codes use plain fallback text.
   var ERROR_MESSAGES = {
+    identity_storage_error: ['Quarterloggd could not read this computer\u2019s sync setup.', 'Reload the extension and try again. Your ratings stay saved on this computer.'],
+    device_rate_limited: ['The server is limiting new sync requests right now.', 'Wait a moment, then choose "Check sync status" in Your ratings.'],
+    too_many_reads: ['This account has reached its read limit for a short time.', 'Wait a moment, then try again.'],
+    unverified_account: ['This account has not finished checking yet.', 'Finish setting up sync for this account and try again.'],
+    user_cap: ['This account has reached the sync server limit.', 'Wait a moment, then try again.'],
+    batch_too_large: ['Too many ratings were sent at once.', 'Leave sync on. The server will receive the changes in smaller groups.'],
+    invalid_stars: ['One of the ratings could not be sent.', 'Reload the extension and try again.'],
+    verify_failed: ['The check could not finish.', 'Check your connection, then try again.'],
+    challenge_superseded: ['This code was replaced by a newer one.', 'Get a new code and try again.'],
+    cancelled: ['The check was stopped.', 'Try again when you are ready.'],
+    no_response: ['Quarterloggd did not get a reply.', 'Reload the extension and try again.'],
+    delete_account_failed: ['Your account could not be deleted from the server.', 'Check your connection, then try again.'],
+    invalid_patch: ['Your settings could not be saved.', 'Reload the extension and try again.'],
+    invalid_storage_mode: ['Your settings could not be saved.', 'Reload the extension and try again.'],
+    invalid_show_others: ['Your settings could not be saved.', 'Reload the extension and try again.'],
+    invalid_share_enabled: ['Your sharing setting could not be saved.', 'Reload the extension and try again.'],
+    invalid_device_id: ['This computer could not be identified for sync.', 'Reload the extension and try again.'],
+    invalid_account: ['That account could not be found.', 'Check the account name and try again.'],
+    invalid_import: ['That file could not be restored.', 'Choose a Quarterloggd backup file and try again.'],
+    invalid_json: ['That file could not be read.', 'Choose a Quarterloggd backup file and try again.'],
+    invalid_format: ['That file is not a Quarterloggd backup.', 'Choose another file and try again.'],
+    invalid_sender: ['Quarterloggd could not complete that request.', 'Reload the extension and try again.'],
+    profile_lookup_failed: ['The account could not be checked.', 'Check your connection, then try again.'],
+    pending_expired_clear_failed: ['The finished check could not be cleared.', 'Reload the extension and try again.'],
+    scope_repair_failed: ['Your sync accounts could not be read.', 'Reload the extension and try again.'],
+    scope_registry_failed: ['Your sync accounts could not be read.', 'Reload the extension and try again.'],
+    retry_alarm_failed: ['Sync could not be scheduled to try again.', 'Leave sync on and check again in a moment.'],
+    push_rejected: ['Some ratings could not be sent to the server.', 'Your ratings stay saved on this computer. Choose "Check sync status" in Your ratings.'],
     invalid_signature: ['The server no longer recognises this computer.', 'Reload the extension, or set up sync on this computer again below.'],
     device_revoked: ['This computer was removed from the sync account and can no longer sync.', 'Set up sync for this computer again if you still want to use it.'],
     revoked_device: ['This computer was removed from the sync account and can no longer sync.', 'Set up sync for this computer again if you still want to use it.'],
     unknown_device: ['The server does not recognise this computer.', 'Set up sync for this computer again below.'],
-    save_boom: ['Your settings could not be saved.', 'Change the setting again. If it keeps failing, reload the extension at chrome://extensions.'],
     invalid_verbose_debug: ['The logging setting could not be saved.', 'Turn it off and on again, or reload the extension.'],
     queue_full: ['Too many changes are waiting to sync.', 'Your ratings stay saved on this computer. Leave sync on and they will be sent when the server catches up.'],
     ratings_guard: ['The server sent more ratings than expected, so Quarterloggd stopped safely.', 'Choose "Check sync status" in Your ratings. If it keeps happening, reload the extension.'],
@@ -63,6 +89,9 @@
   };
   function explainError(error) {
     var code = String(error || '');
+    if (code.indexOf('identity_') === 0 || code.indexOf('indexeddb_') === 0) return ERROR_MESSAGES.identity_storage_error;
+    if (code.indexOf('push_rejected:') === 0) return ERROR_MESSAGES.push_rejected;
+    if (code.indexOf('scope_') === 0 && code.slice(-7) === '_failed') return ERROR_MESSAGES.scope_repair_failed;
     if (ERROR_MESSAGES[code]) return ERROR_MESSAGES[code];
     var flowText = friendly(code);
     if (flowText) return [flowText, ''];
@@ -71,8 +100,7 @@
     return null;
   }
 
-  // Result lines for service-worker failures: a known code reads as its plain
-  // headline, and only an unknown code ever prints bare.
+  // Result lines for service-worker failures never print an unknown code.
   function codeText(code, fallback) {
     var ex = explainError(code);
     if (ex) return ex[0];

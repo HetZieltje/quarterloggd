@@ -346,6 +346,8 @@ Files:
     background/devices.js        device list / revoke
     background/pow.js            Anubis proof-of-work solver
     background/debug.js          opt-in verbose diagnostics (QS2Debug)
+    options/connect-flow.js      setup flow and user-facing sync messages
+    options/error-copy.js        plain-language sync error messages
     content/client.js            entry point: surface detection, single
                                  MutationObserver/Turbo router, toggle wiring
     content/own-profile.js       own surface: capture widgets, modal, filters,
@@ -379,6 +381,8 @@ pushing -> idle | error(backoff)`.
 
 - User edit (removal or value change detected in the SW) -> meta update, queue upsert,
   2 s debounce, push.
+- When local accounts resolve to the same server account, they join silently in the
+  background; the newer rating wins.
 - Pull on SW start, on focus, and on a `chrome.alarms` timer every 5 min while in sync
   mode (MV3 workers cannot hold timers; the `alarms` permission is declared);
   `since=lastPullAt`, full pull when retention may have expired tombstones.
@@ -410,9 +414,11 @@ Cross-user display (`content/foreign.js`):
 
 Export/import (`options.js`, always available in every mode): JSON format carries
 `updatedAt` per rating and import honors it (LWW), so importing never fabricates
-timestamps that would clobber newer values. Format: `{ format: 'bgd-qs-ratings',
-version: 1, exportedAt, exportedBy, extensionVersion, ratings: [{ gameId, title?, stars,
-updatedAt }] }`; strict validation on import; never touches log ids.
+timestamps that would clobber newer values. New exports use format version 2, grouped by
+account in `accounts: [{ account, userId, publicId, ratings }]`. Version 1 flat exports
+remain importable as a single unscoped account. Both formats carry the envelope metadata
+and per-rating timestamps; strict validation applies on import and log ids are never
+included.
 
 ## 9. Backend architecture
 

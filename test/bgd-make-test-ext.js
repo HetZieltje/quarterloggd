@@ -2,59 +2,252 @@
 // so the harness page can be loaded headlessly. Shipping manifest stays clean.
 // Builds from the checkout this script lives in (QS_SRC_DIR overrides), so it
 // works identically in the main checkout and in worktrees.
-// host_permissions rationale (kept out of manifest.json: a "//..." note written
-// as a manifest key made Chrome warn "Unrecognized manifest key" on every
-// load): https://qs-sync.qs-sync.workers.dev is the production sync server;
-// backloggd.com + www.backloggd.com let the service worker run the Anubis-free
-// Read A pre-poll (the list search) cross-origin. The local dev API origin
-// (http://localhost:8787) is added below, mirror-only.
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 
 const SRC = process.env.QS_SRC_DIR || path.join(__dirname, '..');
 const DST = path.join(__dirname, 'extension-test');
 
-fs.rmSync(DST, { recursive: true, force: true });
-fs.mkdirSync(DST, { recursive: true });
-fs.cpSync(path.join(SRC, 'content'), path.join(DST, 'content'), { recursive: true });
-fs.cpSync(path.join(SRC, 'icons'), path.join(DST, 'icons'), { recursive: true });
-// Background/options files referenced by the manifest must exist or Chrome refuses the unpacked load.
-// Guarded so the script also works when those folders are absent.
-for (const p of ['background', 'options']) {
-  if (fs.existsSync(path.join(SRC, p))) fs.cpSync(path.join(SRC, p), path.join(DST, p), { recursive: true });
-}
-for (const p of ['options.html', 'options.js', 'popup.html', 'popup.js']) {
-  if (fs.existsSync(path.join(SRC, p))) fs.cpSync(path.join(SRC, p), path.join(DST, p));
+const ROOT_FILES = [
+  'manifest.json',
+  'popup.html',
+  'popup.js',
+  'options.html',
+  'options.js',
+];
+const EXTRA_FILES = [
+  'options/options.css',
+  'options/popup.css',
+  'options/export-core.js',
+  'options/connect-flow.js',
+  'options/error-copy.js',
+];
+const FOLDERS = [
+  { dir: 'content', exts: ['.js', '.css'] },
+  { dir: 'background', exts: ['.js'] },
+  { dir: 'icons', exts: ['.png'] },
+];
+const FORBIDDEN = [
+  /(^|\/)(test|server|dev|node_modules|\.git)(\/|$)/,
+  /\.md$/i,
+];
+
+function rel(abs, root) {
+  return path.relative(root, abs).split(path.sep).join('/');
 }
 
-const manifest = JSON.parse(fs.readFileSync(path.join(SRC, 'manifest.json'), 'utf8'));
-for (const cs of manifest.content_scripts || []) {
-  // The harness page (http://127.0.0.1:8765) needs BOTH worlds injected: the
-  // MAIN-world bridge (window.__bgdQS, driven by the content suite) AND the
-  // isolated-world content scripts. file:// is not used by any test, so it is
-  // not added - the bridge never lands on file pages.
-  cs.matches = [...new Set([...(cs.matches || []), 'http://127.0.0.1/*', 'http://localhost/*'])];
+function walkFiles(absDir) {
+  const out = [];
+  const entries = fs.readdirSync(absDir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const abs = path.join(absDir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(abs));
+    else if (entry.isFile()) out.push(abs);
+  }
+  return out;
 }
-// The dev API origin ships only in the mirror - never in the real extension.
-manifest.host_permissions = [...new Set([...(manifest.host_permissions || []), 'http://localhost:8787/*'])];
 
-// Every path the manifest references must exist in the mirror: Chrome refuses
-// the whole unpacked load (opaque error) when one is missing, so fail loudly here.
-const refs = [];
-for (const cs of manifest.content_scripts || []) {
-  for (const f of cs.js || []) refs.push(f);
-  for (const f of cs.css || []) refs.push(f);
+function collectShipped() {
+  const shipped = new Set();
+  for (const file of [...ROOT_FILES, ...EXTRA_FILES]) {
+    const abs = path.join(SRC, file);
+    if (!fs.existsSync(abs)) throw new Error(`shipping file is missing: ${file}`);
+    shipped.add(file);
+  }
+  for (const { dir, exts } of FOLDERS) {
+    const absDir = path.join(SRC, dir);
+    if (!fs.existsSync(absDir)) throw new Error(`shipping folder is missing: ${dir}/`);
+    for (const abs of walkFiles(absDir)) {
+      if (!exts.includes(path.extname(abs).toLowerCase())) {
+        throw new Error(`unsupported file type in shipping folder: ${rel(abs, SRC)}`);
+      }
+      shipped.add(rel(abs, SRC));
+    }
+  }
+  return shipped;
 }
-if (manifest.background && manifest.background.service_worker) refs.push(manifest.background.service_worker);
-if (manifest.action && manifest.action.default_popup) refs.push(manifest.action.default_popup);
-if (manifest.options_ui && manifest.options_ui.page) refs.push(manifest.options_ui.page);
-for (const f of Object.values(manifest.icons || {})) refs.push(f);
-const missing = refs.filter(f => !fs.existsSync(path.join(DST, f)));
-if (missing.length) {
-  console.error('test extension is incomplete - manifest references missing from the build:');
-  for (const f of missing) console.error('  ' + f);
+
+function manifestRefs(manifest) {
+  const refs = [];
+  const push = (value) => {
+    if (typeof value === 'string' && value) refs.push(value);
+  };
+  for (const script of manifest.content_scripts || []) {
+    (script.js || []).forEach(push);
+    (script.css || []).forEach(push);
+  }
+  if (manifest.background) push(manifest.background.service_worker);
+  if (manifest.action) push(manifest.action.default_popup);
+  if (manifest.options_ui) push(manifest.options_ui.page);
+  if (manifest.side_panel) push(manifest.side_panel.default_path);
+  if (manifest.devtools_page) push(manifest.devtools_page);
+  if (manifest.icons) Object.values(manifest.icons).forEach(push);
+  if (manifest.action && manifest.action.default_icon) {
+    const icon = manifest.action.default_icon;
+    if (typeof icon === 'string') push(icon);
+    else Object.values(icon).forEach(push);
+  }
+  for (const entry of manifest.web_accessible_resources || []) {
+    if (typeof entry === 'string') push(entry);
+    else (entry.resources || []).forEach(push);
+  }
+  return refs;
+}
+
+function htmlRefs(htmlAbs) {
+  const text = fs.readFileSync(htmlAbs, 'utf8');
+  const refs = [];
+  const re = /\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const value = (match[1] !== undefined ? match[1] : match[2]).trim();
+    if (!value || value.startsWith('#') || value.startsWith('//')) continue;
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(value)) continue;
+    refs.push(value.split(/[?#]/)[0]);
+  }
+  return refs;
+}
+
+function validate(buildDir, manifest, shipped) {
+  const errors = [];
+  const manifestAbs = path.join(buildDir, 'manifest.json');
+  let copy;
+  try {
+    copy = JSON.parse(fs.readFileSync(manifestAbs, 'utf8'));
+  } catch (err) {
+    throw new Error(`test manifest.json does not parse: ${err.message}`);
+  }
+  if (copy.manifest_version !== 3) errors.push(`manifest_version must be 3, got ${copy.manifest_version}`);
+  if (copy.version !== manifest.version) errors.push(`test mirror version ${copy.version} != source version ${manifest.version}`);
+
+  for (const ref of manifestRefs(copy)) {
+    if (!fs.existsSync(path.join(buildDir, ref.replace(/\\/g, '/')))) {
+      errors.push(`manifest references missing file: ${ref}`);
+    }
+  }
+  for (const page of ['popup.html', 'options.html']) {
+    const pageAbs = path.join(buildDir, page);
+    if (!fs.existsSync(pageAbs)) continue;
+    for (const ref of htmlRefs(pageAbs)) {
+      if (!fs.existsSync(path.resolve(path.dirname(pageAbs), ref))) {
+        errors.push(`${page} references missing file: ${ref}`);
+      }
+    }
+  }
+
+  const actual = walkFiles(buildDir).map((abs) => rel(abs, buildDir));
+  for (const file of shipped) {
+    if (!actual.includes(file)) errors.push(`shipping file was not copied: ${file}`);
+  }
+  for (const file of actual) {
+    if (file === '.mirror-manifest.json') continue;
+    if (!shipped.has(file)) errors.push(`unexpected file in test mirror: ${file}`);
+    if (FORBIDDEN.some((re) => re.test(file))) errors.push(`forbidden file in test mirror: ${file}`);
+  }
+
+  const jsFiles = actual.filter((file) => file.endsWith('.js')).sort();
+  for (const file of jsFiles) {
+    if (file === '.mirror-manifest.json') continue;
+    const res = spawnSync(process.execPath, ['--check', path.join(buildDir, file)], { encoding: 'utf8' });
+    if (res.error) {
+      errors.push(`${file}: node --check could not run: ${res.error.message}`);
+    } else if (res.status !== 0) {
+      errors.push(`${file}: node --check failed`);
+    }
+  }
+  if (errors.length) {
+    throw new Error(`test mirror validation failed (${errors.length} problem${errors.length === 1 ? '' : 's'}):\n  - ${errors.join('\n  - ')}`);
+  }
+}
+
+function mirrorHash(buildDir, shipped) {
+  const hash = crypto.createHash('sha256');
+  for (const file of [...shipped].sort()) {
+    hash.update(file);
+    hash.update('\0');
+    hash.update(fs.readFileSync(path.join(buildDir, file)));
+  }
+  return hash.digest('hex');
+}
+
+function build(buildDir, manifest, shipped) {
+  fs.rmSync(buildDir, { recursive: true, force: true });
+  fs.mkdirSync(buildDir, { recursive: true });
+  for (const file of [...shipped].sort()) {
+    const dest = path.join(buildDir, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.join(SRC, file), dest);
+  }
+
+  const mirrorManifest = JSON.parse(JSON.stringify(manifest));
+  for (const cs of mirrorManifest.content_scripts || []) {
+    cs.matches = [...new Set([...(cs.matches || []), 'http://127.0.0.1/*', 'http://localhost/*'])];
+  }
+  mirrorManifest.host_permissions = [...new Set([
+    ...(mirrorManifest.host_permissions || []),
+    'http://localhost:8787/*',
+  ])];
+  fs.writeFileSync(path.join(buildDir, 'manifest.json'), JSON.stringify(mirrorManifest, null, 2));
+  validate(buildDir, manifest, shipped);
+
+  fs.writeFileSync(path.join(buildDir, '.mirror-manifest.json'), JSON.stringify({
+    version: manifest.version,
+    fileCount: shipped.size,
+    sha256: mirrorHash(buildDir, shipped),
+  }, null, 2) + '\n');
+}
+
+function compareBuild(buildDir, checkDir) {
+  const left = walkFiles(buildDir)
+    .map((abs) => rel(abs, buildDir))
+    .filter((file) => file !== '.mirror-manifest.json')
+    .sort();
+  const right = walkFiles(checkDir)
+    .map((abs) => rel(abs, checkDir))
+    .filter((file) => file !== '.mirror-manifest.json')
+    .sort();
+  if (JSON.stringify(left) !== JSON.stringify(right)) return false;
+  for (const file of left) {
+    if (!fs.readFileSync(path.join(buildDir, file)).equals(fs.readFileSync(path.join(checkDir, file)))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const manifestPath = path.join(SRC, 'manifest.json');
+let manifest;
+try {
+  manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+} catch (err) {
+  console.error(`cannot read manifest.json: ${err.message}`);
+  process.exit(1);
+}
+if (!manifest.version) {
+  console.error('manifest.json has no version field');
   process.exit(1);
 }
 
-fs.writeFileSync(path.join(DST, 'manifest.json'), JSON.stringify(manifest, null, 2));
-console.log('test extension written to', DST);
+try {
+  const shipped = collectShipped();
+  if (process.argv.includes('--check')) {
+    if (!fs.existsSync(DST)) throw new Error(`test mirror is missing at ${DST}`);
+    const checkDir = path.join(__dirname, '.extension-test-check');
+    build(checkDir, manifest, shipped);
+    const fresh = compareBuild(DST, checkDir);
+    fs.rmSync(checkDir, { recursive: true, force: true });
+    if (!fresh) throw new Error('test mirror is stale - run node test/bgd-make-test-ext.js');
+    console.log(`test mirror is fresh: Quarterloggd v${manifest.version}, ${shipped.size} shipping files`);
+  } else {
+    build(DST, manifest, shipped);
+    const stamp = JSON.parse(fs.readFileSync(path.join(DST, '.mirror-manifest.json'), 'utf8'));
+    console.log(`test extension written to ${DST}`);
+    console.log(`Quarterloggd v${manifest.version}, ${stamp.fileCount} shipping files, sha256 ${stamp.sha256}`);
+  }
+} catch (err) {
+  console.error(`test mirror: FAILED - ${err.message}`);
+  process.exitCode = 1;
+}

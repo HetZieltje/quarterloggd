@@ -21,99 +21,68 @@
 Backloggd itself only keeps floored/half values. The exact quarter is stored by the
 extension in this browser and, in Cloud mode, on the sync server.
 
-## The popup
+## Choose where ratings are saved
 
-Click the toolbar icon.
+Click the toolbar icon or open **Full settings**.
 
-Local/Cloud switch:
+- **Just on this computer** keeps ratings local. They are not sent to the server.
+- **Synced to the server** syncs ratings across your computers. Set up sync first.
 
-- **Local** (default): ratings stay in this browser. Nothing of yours is uploaded and the
-  server is not written to.
-- **Cloud**: ratings are backed up to the sync server and can be shared with other
-  Quarterloggd users. Cloud needs a connected account first.
+The settings page also lets you choose whether to share your ratings and whether to show
+other players' ratings. Sharing is available only when ratings are synced.
 
-Checkboxes:
+The popup and settings page show **Turn off sync** when sync is set up. This keeps local
+ratings on this computer.
 
-- **Share my ratings**: only enabled in Cloud mode, default on. Off means other users see
-  nothing for your profile; your own devices still see your data.
-- **Show others' ratings**: default on. Whether you see other users' exact values on their
-  profile pages (read-only lookups).
+## Set up sync
 
-The popup also has **Disconnect this browser** (when connected) and **Full options**.
+1. In the popup or settings page, enter your Backloggd username and choose **Get a code**.
+2. On Backloggd, create a public list whose title is exactly the code. Keep the list
+   public until the check passes; you can delete it afterwards.
+3. The popup checks for the list automatically. On the settings page, press **Check**.
+   If it is not visible yet, wait a moment and try again.
+4. If you cannot use a public list, the popup offers **Use a public profile text instead**.
+   Put the code somewhere public on your profile, then choose **Check profile text**.
 
-## Connect for Cloud sync
+The code works once and expires after 15 minutes. The setup screens use the word “code”;
+the server protocol uses “token”.
 
-### Automatic (recommended)
-
-1. Open https://backloggd.com in a tab and make sure you are logged in.
-2. Click **Cloud** in the popup (or set Storage mode to "Sync with server" on the options
-   page).
-3. The popup detects your username from the tab and connects: it adds a one-time token
-   to your profile bio, verifies it, turns on sync and puts your original bio back.
-   Nothing has to be pasted by hand.
-4. If the automatic step cannot reach the tab or the profile form, the popup falls back
-   to the manual steps below with the same token (or click **Connect manually instead**).
-
-### Manual fallback
-
-1. Click **Cloud** and, if the username field is empty, enter your Backloggd username,
-   then click **Start**.
-2. Copy the one-time token (format `BQDQS-XXXXXXXX`).
-3. Paste it anywhere public on your profile - bio, a status, or a public review. The
-   popup links to https://backloggd.com/settings (the profile edit page).
-4. Leave it visible and click **Verify and connect**.
-5. Delete the token from your profile afterwards.
-
-The token is single use and expires 15 minutes after it is created. After a successful
-verify the extension stores the binding (user id, username, device id, server URL) and
-signs its requests with this device's key.
-
-What can fail (the popup shows the server's error code):
+The following codes are diagnostic references; the app shows a plain-language message
+in its attention area instead of displaying these codes:
 
 | Error | Meaning | What to do |
 |---|---|---|
-| `expired_token` / `challenge_expired` | The token is older than 15 minutes. | Start a new challenge. |
-| `token_used` | The token was already consumed. | Start a new challenge. |
-| `token_not_found` | The token was not found on the public profile under that username: not pasted, not public, wrong username, or pasted on someone else's profile. | Check the token is visible and the username is right, then Verify again. |
-| `username_changed` | The profile resolves to a different display name. | Re-check the username. |
-| `retry_later` | The Backloggd profile fetch failed or was blocked. The challenge is not consumed. | Try again later. |
-| `rate_limited` / `challenges_outstanding` | Too many challenge requests. | Wait for the window to pass. |
+| `expired_token` / `challenge_expired` | The code is older than 15 minutes. | Get a new code. |
+| `token_used` | The code was already used. | Get a new code. |
+| `token_not_found` | The public list or profile text does not show the code for that username. | Check that it is public and the username is right, then try again. |
+| `username_changed` | The profile resolves to a different display name. | Check the username. |
+| `retry_later` | The Backloggd profile could not be checked. The code is still available. | Try again later. |
+| `rate_limited` / `challenges_outstanding` | Too many setup attempts were made. | Wait, then try again. |
 | `invalid_username` | Only letters, digits, `_` and `-`, up to 32 characters. | Fix the username. |
+| `invalid_signature` | The server no longer recognises this computer. | Reload the extension or set up sync for this computer again. |
+| `queue_full` | Too many changes are waiting to sync. Ratings remain saved here. | Leave sync on; changes will sync when the server catches up. |
 
-## Sharing semantics
+## Accounts and computers
 
-- **Share my ratings** (default on): when on, anyone can read your ratings through the
-  read tier by looking up your username. When off, the read endpoint returns a
-  404-shaped empty answer (`{ratings: [], cursor: null, more: false}`) to everyone except
-  your own signed devices.
-- **Show others' ratings** (default on): controls only what you fetch. Off means no
-  profile lookups from this browser.
-- Both toggles are in the popup and in the full options page (Storage & privacy card).
-  The share checkbox is disabled outside Cloud mode.
-
-## Managing devices (full options page)
-
-Open **Full options** in the popup (or `chrome://extensions` -> Details -> Extension
+Open **Full settings** in the popup (or `chrome://extensions` -> Details -> Extension
 options).
 
-- **Sync account** shows Bound user, Last pull, Last error and Queue depth.
-- **Authorized devices** lists every device bound to the account (short id, last seen).
-  **Revoke** any other device; that device has to reconnect.
-- **Disconnect this browser** unbinds this browser and best-effort revokes the device
-  server-side. Local ratings survive - they are not deleted.
-- **Export / import** JSON works in every storage mode.
+- **Your accounts** holds saved ratings and backup controls.
+- **Advanced > Computers** lists computers that sync an account. Remove a computer to
+  stop it syncing that account; its local ratings stay on that computer.
+- **Turn off sync** keeps local ratings but stops this computer syncing.
+- **Delete everything from the server** removes the server account and its ratings; the
+  local copy on this computer stays.
+- **Download backup** and **Restore from a file** work in every storage mode.
 
 ## Troubleshooting
 
-- **"Not connected" (options page) or the connect wizard in the popup**: no device is
-  bound. Connect under Cloud, or stay in Local.
-- **401 after revoking elsewhere**: the server answers `revoked_device` or
-  `unknown_device`. The extension clears the stale binding, stops retrying and falls back
-  to anonymous reads. Reconnect to sync again.
-- **Queue depth > 0**: edits are waiting to upload. The queue drains 2 s after an edit and
-  retries with backoff (1 s to 5 min). A permanently high depth means the server is
-  unreachable, rate-limited, or entries are being rejected. The queue is capped at 5000
-  pending games and never drops entries (`queue_full`).
+- **Not syncing yet**: this computer is not set up for sync. Choose **Synced to the
+  server**, then set up sync, or choose **Just on this computer**.
+- **Changes waiting to sync**: edits are waiting to be sent. They are sent 2 seconds
+  after an edit and retried with backoff (1 second to 5 minutes). A high count may mean
+  the server is unavailable or entries are being rejected. The limit is 5,000 pending
+  games; entries are not dropped.
 - **Server unreachable**: Last error shows the failure; the extension backs off and
   retries, and profile pages simply look native meanwhile. Default server:
   `https://qs-sync.qs-sync.workers.dev`.

@@ -52,7 +52,7 @@ function encodePng(width, height, rgba) {
 }
 
 const maskPath = path.join(__dirname, 'star-mask.b64');
-if (!fs.existsSync(maskPath)) throw new Error('dev/star-mask.b64 is missing');
+if (!fs.existsSync(maskPath)) throw new Error('dev/star-mask.b64 is missing: capture a 128x128 alpha mask of FontAwesome U+F005 from the live rating widget');
 const MASK = Buffer.from(fs.readFileSync(maskPath, 'utf8').trim(), 'base64');
 if (MASK.length !== 128 * 128) throw new Error('star mask must be 128x128, got ' + MASK.length);
 
@@ -115,9 +115,28 @@ function draw(size) {
   return encodePng(size, size, out);
 }
 
+const manifestPath = path.join(__dirname, '..', 'manifest.json');
+let manifest;
+try {
+  manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+} catch (err) {
+  throw new Error(`cannot read manifest.json: ${err.message}`);
+}
+const iconSizes = Object.keys(manifest.icons || {}).map((size) => Number(size));
+if (!iconSizes.length || iconSizes.some((size) => !Number.isInteger(size) || size <= 0)) {
+  throw new Error('manifest.json icons keys must contain positive integer sizes');
+}
+for (const size of iconSizes) {
+  const ref = manifest.icons[String(size)];
+  if (ref !== `icons/icon${size}.png`) {
+    throw new Error(`manifest icon size ${size} has unexpected path: ${ref}`);
+  }
+}
+iconSizes.sort((a, b) => a - b);
+
 const dest = path.join(__dirname, '..', 'icons');
 fs.mkdirSync(dest, { recursive: true });
-for (const size of [16, 48, 128]) {
+for (const size of iconSizes) {
   const png = draw(size);
   fs.writeFileSync(path.join(dest, `icon${size}.png`), png);
   console.log(`icons/icon${size}.png  ${png.length} bytes`);

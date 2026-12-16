@@ -72,7 +72,9 @@ function collectShipped() {
     const absDir = path.join(ROOT, dir);
     if (!fs.existsSync(absDir)) throw new Error(`shipping folder is missing: ${dir}/`);
     for (const abs of walkFiles(absDir)) {
-      if (!exts.includes(path.extname(abs).toLowerCase())) continue;
+      if (!exts.includes(path.extname(abs).toLowerCase())) {
+        throw new Error(`unsupported file type in shipping folder: ${rel(abs)}`);
+      }
       shipped.add(rel(abs));
     }
   }

@@ -174,8 +174,8 @@
   // (index 1..20 = 0.25-star..5-star). Returns the number of painted
   // (non-zero) quarters, 0 when the column is skipped or malformed.
   // opts.fillBars: create bars until the column holds two (own-profile
-  // caller); without it a single bar is created and a column that still
-  // lacks two drops its marks untouched (foreign-profile caller).
+  // caller); without it, add one bar if needed. If a column still lacks two,
+  // remove only the bars this pass added and leave the column untouched.
   // opts.cacheTip / opts.onClickIntent: see wireHover.
   function treatColumn(col, qc, opts) {
     opts = opts || {};
@@ -185,17 +185,20 @@
     const n = m ? parseInt(m[1], 10) : 0;
     if (n < 1 || n > 10) return 0;
     a.__qsQc = qc; // current snapshot for the hover handler
-    a.setAttribute('data-qs-quarters', '1'); // layout hook on the EXISTING anchor
+    if (a.getAttribute('data-qs-quarters') !== '1') a.setAttribute('data-qs-quarters', '1');
     let bars = [...a.querySelectorAll('.bar-h')];
+    const initialBarCount = bars.length;
     // Undo contract: preserve the native first-bar shape before the first
     // treatment write. Node properties - the nodes live and die with the
     // document and Turbo restores neither properties nor listeners.
-    if (!a.__qsGraphSeed && bars[0]) {
+    if (!a.__qsGraphSeed) {
       a.__qsGraphSeed = {
-        height: bars[0].style.height || '',
-        empty: bars[0].classList.contains('empty'),
-        width: bars[0].style.width || '',
-        left: bars[0].style.left || '',
+        synthetic: bars.length === 0,
+        height: bars[0] ? bars[0].style.height || '' : '',
+        empty: bars[0] ? bars[0].classList.contains('empty') : false,
+        width: bars[0] ? bars[0].style.width || '' : '',
+        left: bars[0] ? bars[0].style.left || '' : '',
+        colFlex: col.style.flex || '',
       };
     }
     if (opts.fillBars) {
@@ -214,8 +217,9 @@
       bars = [...a.querySelectorAll('.bar-h')];
     }
     if (!bars[0] || !bars[1]) {
-      // Malformed column (no native bars to treat): drop the marks and
-      // leave it untouched instead of throwing out of the whole pass.
+      // Malformed column: remove any synthetic bar added above and leave the
+      // column untouched instead of throwing out of the whole pass.
+      bars.slice(initialBarCount).forEach(b => b.remove());
       a.removeAttribute('data-qs-quarters');
       delete a.__qsQc;
       delete a.__qsGraphSeed;
@@ -249,13 +253,14 @@
     // in half - left quarter on the left half, right quarter on the right
     // half - matching the hover hitbox's half split.
     setBarStyle(bars[0], 'display', '');
+    setBarStyle(bars[1], 'display', '');
     // Stock box model: the site's columns flex to fill the widget (the same
     // width the axis legend spans) and each stock bar fills its column minus
     // a 2 px seam. The quarter bars copy that model exactly inside the same
-    // columns: each takes calc(50% - 2px) of the column, the left bar flush at
-    // the column's left edge and the right bar at the column midpoint, so the
-    // seam inside a column and between columns is the stock 2 px everywhere
-    // while the bars still scale with the column and fill the axis.
+    // columns: each takes calc(50% - 2px) of a full column, the left bar flush
+    // at the column's left edge and the right bar at the column midpoint. The
+    // half-width lowest column uses calc(100% - 2px), keeping every rendered
+    // bar the same width and preserving the stock 2px seams.
     setBarStyle(bars[0], 'width', 'calc(50% - 2px)');
     setBarStyle(bars[0], 'left', '0');
     setBarStyle(bars[1], 'width', 'calc(50% - 2px)');
@@ -272,18 +277,24 @@
     // site's own flex behaviour untouched, so the whole graph fills the widget
     // and the axis exactly like the stock histogram does at every width.
     // The half grow is written INLINE so it beats every site rule on every
-    // surface (the home widget included), and cleared for full columns.
-    col.style.flex = n === 1 ? '0.5 1 0' : '';
-    col.classList.add('qs-eq-col');
+    // surface (the home widget included). Full columns keep their native flex.
+    const hasHalfFlex = col.style.flexGrow === '0.5' &&
+      col.style.flexShrink === '1' &&
+      (col.style.flexBasis === '0px' || col.style.flexBasis === '0');
     if (n === 1) {
-      col.classList.add('qs-half-col');
+      if (!hasHalfFlex) col.style.flex = '0.5 1 0';
+    } else if (hasHalfFlex) {
+      const originalFlex = a.__qsGraphSeed ? a.__qsGraphSeed.colFlex : '';
+      if (col.style.flex !== originalFlex) col.style.flex = originalFlex;
+    }
+    if (!col.classList.contains('qs-eq-col')) col.classList.add('qs-eq-col');
+    if (n === 1) {
       // The half column's single 0.5 bar fills the column minus the stock
       // seam, so the seam to the next column stays 2 px like every other.
       setBarStyle(bars[0], 'width', 'calc(100% - 2px)');
       setBarStyle(bars[0], 'left', '0');
       setBarStyle(bars[1], 'width', '0');
-    } else {
-      col.classList.remove('qs-half-col');
+      setBarStyle(bars[1], 'left', '0');
     }
     if (!a.__qsTipWired) wireHover(a, col, qc, opts);
     return painted;
@@ -314,8 +325,9 @@
     });
   }
 
-  // Undo the treatment to the native shape: the second bar removed, the
-  // first bar's preserved height/empty class/width/left restored (display
+  // This document-wide sweep is currently used by the foreign surface;
+  // own-profile has no treatment toggle-off path. Remove added bars and
+  // restore the native first-bar height/empty class/width/left (display
   // cleared, as the native inline shape carries none), the column marks
   // and node guards dropped with their listeners, and the axis legend
   // back to the site's 1-star minimum. axisRow is the caller's located
@@ -324,11 +336,13 @@
     document.querySelectorAll('[data-qs-quarters="1"]').forEach(a => {
       const seed = a.__qsGraphSeed;
       const bars = [...a.querySelectorAll('.bar-h')];
-      bars.slice(1).forEach(b => b.remove());
-      const bar = bars[0];
+      if (seed && seed.synthetic) bars.forEach(b => b.remove());
+      else bars.slice(1).forEach(b => b.remove());
+      const bar = seed && seed.synthetic ? null : bars[0];
       if (bar) {
-        bar.style.height = seed && seed.height ? seed.height : '1%';
+        bar.style.height = seed ? seed.height : '1%';
         bar.classList.toggle('empty', seed ? seed.empty : true);
+        bar.classList.remove('qs-hover');
         bar.style.display = '';
         bar.style.width = seed && seed.width ? seed.width : '';
         bar.style.left = seed && seed.left ? seed.left : '';
@@ -337,8 +351,8 @@
       // inline fixed share and the equal-share mark go with it.
       const col = a.closest('.top-tooltip');
       if (col) {
-        col.style.flex = '';
-        col.classList.remove('qs-half-col');
+        const originalFlex = seed ? seed.colFlex : '';
+        if (col.style.flex !== originalFlex) col.style.flex = originalFlex;
         col.classList.remove('qs-eq-col');
       }
       // Drop the listeners with the guard: re-wiring on the next treatment

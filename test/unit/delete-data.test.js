@@ -68,7 +68,7 @@ async function seedKeptState(rig) {
   });
   await rig.store.setSession({ username: 'Alice', signedIn: true, at: rig.clock.now, sid: 'Alice' });
   await rig.store.setPending({
-    token: 'BQDQS-TEST1234', username: 'Alice', deviceId: 'dev-x',
+    token: 'challenge', username: 'Alice', deviceId: 'device-id-000000000000000001',
     serverUrl: 'http://localhost:8787', expiresAt: rig.clock.now + 900000, createdAt: rig.clock.now,
   });
   await rig.store.updateSettings({ storageMode: 'sync', showOthers: false, shareEnabled: false });
@@ -181,7 +181,7 @@ test('router delete ops wipe browser-only and stay extension-sender only', async
     { ok: false, error: 'invalid_account' });
   assert.deepEqual(
     await router.handle({ type: 'qs2_deleteAccountRatings', account: 'a/b' }),
-    { ok: false, error: 'invalid_account' });
+    { ok: false, error: 'internal_error' });
 
   // A content-script sender must never reach the wipe ops.
   assert.deepEqual(

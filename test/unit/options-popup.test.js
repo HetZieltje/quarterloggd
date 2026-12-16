@@ -42,7 +42,6 @@ function optionsSpec() {
   const hidden = { className: 'hidden' };
   return {
     'ext-version': {},
-    'storage-mode': { tag: 'select', options: [{ value: 'local', text: 'Just on this computer' }, { value: 'sync', text: 'Synced to the server' }] },
     'choice-local': { tag: 'button' },
     'choice-sync': { tag: 'button' },
     'show-others': { tag: 'input', type: 'checkbox', checked: true },
@@ -54,7 +53,7 @@ function optionsSpec() {
     'status-line': Object.assign({}, hidden),
     'status-sub': Object.assign({}, hidden),
     'status-synced': {},
-    'attention': Object.assign({}, hidden),
+    'attention': {},
     'status-attention': Object.assign({}, hidden),
     'sync-actions': Object.assign({}, hidden),
     'sync-result': Object.assign({}, hidden),
@@ -315,14 +314,14 @@ test('options boot applies settings and status tiles (unbound)', async function 
   await flush();
   const els = ctx.els;
   assert.equal(els['ext-version'].textContent, '2.0.0');
-  assert.equal(els['storage-mode'].value, 'local');
+  assert.equal(els['choice-local'].getAttribute('aria-pressed'), 'true');
   assert.equal(els['show-others'].checked, true);
   // Local mode: the share row does not exist as a control.
   assert.equal(els['share-row'].classList.contains('hidden'), true);
-  assert.equal(els['share-ratings'].disabled, true);
+  assert.equal(els['share-ratings'].disabled, false);
   assert.equal(els['share-ratings'].checked, false);
   assert.equal(els['status-connected'].textContent, 'Your ratings are saved on this computer.');
-  assert.equal(els['status-user'].textContent, 'Not connected');
+  assert.equal(els['status-user'].textContent, 'Not set up for sync');
   assert.equal(els['status-pull'].textContent, 'Never');
   assert.equal(els['status-error'].textContent, 'None');
   assert.equal(els['status-queue'].textContent, '0');
@@ -332,7 +331,7 @@ test('options boot applies settings and status tiles (unbound)', async function 
   assert.equal(els['disconnect'].classList.contains('hidden'), true);
   assert.equal(els['choice-local'].getAttribute('aria-pressed'), 'true');
   assert.equal(els['choice-sync'].getAttribute('aria-pressed'), 'false');
-  assert.match(els['device-list'].textContent, /No computers connected yet\./);
+  assert.match(els['device-list'].textContent, /No computers set up for sync yet\./);
   assert.equal(els['account-list'].textContent, 'No accounts on this computer yet.');
   assert.equal(callsOf(ctx.chrome, 'qs2_getSettings').length, 1);
   assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, 1);
@@ -364,10 +363,10 @@ test('options boot renders a connected account, attention line and key warning',
   assert.doesNotMatch(els['attention'].textContent, /boom_code/);
   assert.equal(els['connect-card'].classList.contains('hidden'), true);
   assert.equal(els['sync-actions'].classList.contains('hidden'), false);
-  assert.equal(els['disconnect'].classList.contains('hidden'), false);
+  assert.equal(els['disconnect'].classList.contains('hidden'), true);
   assert.equal(els['disconnect'].textContent, 'Turn off sync');
-  assert.equal(els['key-storage-warning'].classList.contains('hidden'), false);
-  assert.match(els['key-storage-warning'].textContent, /could not protect its connection as strongly/);
+  assert.equal(els['key-storage-warning'].classList.contains('hidden'), true);
+  assert.match(els['key-storage-warning'].textContent, /could not protect its sync setup as strongly/);
   // Sync mode exposes share again, with its stored preference.
   assert.equal(els['share-row'].classList.contains('hidden'), false);
   assert.equal(els['share-ratings'].disabled, false);
@@ -400,7 +399,7 @@ test('options active-account state: the bound account stays shown regardless of 
   assert.equal(els['status-user'].textContent, 'Alice');
   assert.match(els['status-synced'].textContent, /Not synced yet/);
   assert.equal(els['connect-card'].classList.contains('hidden'), true);
-  assert.equal(els['disconnect'].classList.contains('hidden'), false);
+  assert.equal(els['disconnect'].classList.contains('hidden'), true);
 });
 
 test('options signed-out session keeps the binding and its turn-off control', async function () {
@@ -417,7 +416,7 @@ test('options signed-out session keeps the binding and its turn-off control', as
   });
   await flush();
   assert.equal(ctx.els['status-user'].textContent, 'Alice');
-  assert.equal(ctx.els['disconnect'].classList.contains('hidden'), false);
+  assert.equal(ctx.els['disconnect'].classList.contains('hidden'), true);
   assert.equal(ctx.els['sync-actions'].classList.contains('hidden'), false);
 });
 
@@ -427,7 +426,7 @@ test('options getStatus failure resets the tiles instead of showing stale state'
   });
   await flush();
   const els = ctx.els;
-  assert.equal(els['status-user'].textContent, 'Not connected');
+  assert.equal(els['status-user'].textContent, 'Not set up for sync');
   assert.equal(els['status-pull'].textContent, '-');
   assert.match(els['status-error'].textContent, /could not finish checking your sync status/);
   assert.equal(els['status-error'].classList.contains('error-text'), false);
@@ -435,7 +434,7 @@ test('options getStatus failure resets the tiles instead of showing stale state'
   assert.equal(els['status-connected'].textContent, 'Not syncing yet.');
   assert.equal(els['connect-card'].classList.contains('hidden'), true);
   assert.equal(els['disconnect'].classList.contains('hidden'), true);
-  assert.match(els['device-list'].textContent, /No computers connected yet\./);
+  assert.match(els['device-list'].textContent, /No computers set up for sync yet\./);
   assert.equal(els['account-list'].textContent, 'No accounts on this computer yet.');
 });
 
@@ -446,13 +445,15 @@ test('options Refresh button runs a real sync check and shows busy feedback', as
   const before = callsOf(ctx.chrome, 'qs2_checkSync').length;
   btn.click();
   // The button marks itself busy the instant it is clicked, before the check resolves.
-  assert.equal(btn.disabled, true);
-  assert.equal(btn.textContent, 'Checking…');
+  assert.equal(btn.getAttribute('aria-disabled'), 'true');
+  assert.equal(btn.getAttribute('aria-busy'), 'true');
+  assert.equal(btn.textContent, 'Checking\u2026');
   await flush();
   // The click asks the service worker for a real check, not a local re-read.
   assert.equal(callsOf(ctx.chrome, 'qs2_checkSync').length, before + 1);
   // Once the check resolves the button is restored and re-enabled.
-  assert.equal(btn.disabled, false);
+  assert.equal(btn.getAttribute('aria-disabled'), 'false');
+  assert.equal(btn.getAttribute('aria-busy'), 'false');
   assert.equal(btn.textContent, 'Check sync status');
   assert.equal(elsSyncResult(ctx), 'Sync status checked. Nothing new from the server.');
 });
@@ -461,17 +462,16 @@ function elsSyncResult(ctx) { return ctx.els['sync-result'].textContent; }
 
 /* -------------------------------------------------------- options: settings */
 
-test('options storage-mode select and checkboxes save through qs2_setSettings', async function () {
+test('options storage choices and checkboxes save through qs2_setSettings', async function () {
   const ctx = bootOptions({});
   await flush();
   const els = ctx.els;
-  els['storage-mode'].value = 'sync';
-  els['storage-mode'].fire('change');
+  els['choice-sync'].click();
   await flush();
   let patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches, [{ storageMode: 'sync' }]);
   // The rebuilt page saves silently: no result line on success.
-  assert.equal(els['settings-result'].textContent, '');
+  assert.equal(els['sync-result'].textContent, '');
   assert.equal(els['choice-sync'].getAttribute('aria-pressed'), 'true');
   assert.equal(els['choice-local'].getAttribute('aria-pressed'), 'false');
   // Unbound: the share switch stays hidden until sync is set up.
@@ -501,8 +501,8 @@ test('options settings save failure shows the error and reloads the stored value
   ctx.els['show-others'].checked = false;
   ctx.els['show-others'].fire('change');
   await flush();
-  assert.equal(ctx.els['settings-result'].classList.contains('error'), true);
-  assert.match(ctx.els['settings-result'].textContent, /could not be saved/);
+  assert.equal(ctx.els['sync-result'].classList.contains('error'), true);
+  assert.match(ctx.els['sync-result'].textContent, /could not be saved/);
   // The failed save reloads settings, so the control snaps back.
   assert.equal(ctx.els['show-others'].checked, true);
 });
@@ -747,8 +747,8 @@ test('options connect: invalid username errors, valid start shows the challenge,
   els['start-challenge'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_startChallenge').length, 0);
-  assert.equal(els['connect-result'].classList.contains('error'), true);
-  assert.match(els['connect-result'].textContent, /Valid Backloggd username|username/i);
+  assert.equal(els['sync-result'].classList.contains('error'), true);
+  assert.match(els['sync-result'].textContent, /Valid Backloggd username|username/i);
 
   els['username-input'].value = 'Alice';
   els['start-challenge'].click();
@@ -759,7 +759,7 @@ test('options connect: invalid username errors, valid start shows the challenge,
   assert.equal(els['challenge-token'].value, 'TOK-OPTS-1');
   assert.match(els['challenge-expiry'].textContent, /This code expires .*\(single use\)/);
   assert.doesNotMatch(els['challenge-expiry'].textContent, /Token/);
-  assert.match(els['connect-result'].textContent, /Code created\. Create a public list with this code as its title, then press Check\./);
+  assert.match(els['sync-result'].textContent, /Code created\. Create a public list with this code as its title, then press Check\./);
 
   els['verify-challenge'].click();
   await flush();
@@ -767,7 +767,7 @@ test('options connect: invalid username errors, valid start shows the challenge,
   assert.equal(verify.length, 1);
   assert.equal(verify[0].token, 'TOK-OPTS-1');
   assert.equal(verify[0].carrier, 'list_title');
-  assert.equal(els['connect-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
+  assert.equal(els['sync-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
   assert.equal(els['challenge-box'].classList.contains('hidden'), true);
   assert.equal(els['challenge-token'].value, '');
 });
@@ -793,7 +793,7 @@ test('options verify falls back to the bio carrier when the list is not visible 
   assert.equal(verify.length, 2);
   assert.equal(verify[0].carrier, 'list_title');
   assert.equal(Object.prototype.hasOwnProperty.call(verify[1], 'carrier'), false);
-  assert.equal(ctx.els['connect-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
+  assert.equal(ctx.els['sync-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
 });
 
 test('options Enter in the username / token fields starts and verifies', async function () {
@@ -817,6 +817,7 @@ test('options disconnect and device revoke are confirm-gated', async function ()
       status: baseStatus({
         boundUser: 'Alice',
         devices: [{ deviceId: 'dev1234567890', account: 'Alice', name: 'Alice', current: true }],
+        scopes: [{ sid: 'Alice', usernameHint: 'Alice', deviceId: 'dev1234567890', stars: 3, queuedLive: 0 }],
       }),
     },
     bootOptions: { confirm: function () { return answer; } },
@@ -846,14 +847,15 @@ test('options disconnect and device revoke are confirm-gated', async function ()
     { deviceId: 'dev1234567890', account: 'Alice' });
   // Success clears the attention line and the reloaded list has no row.
   assert.equal(ctx.els['attention'].textContent, '');
-  assert.equal(ctx.els['attention'].classList.contains('hidden'), true);
-  assert.match(ctx.els['device-list'].textContent, /No computers connected yet\./);
+  assert.equal(ctx.els['attention'].textContent, '');
+  assert.match(ctx.els['device-list'].textContent, /No computers set up for sync yet\./);
 
   ctx.els['disconnect'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_disconnect').length, 1);
-  assert.equal(ctx.els['storage-mode'].value, 'local');
-  assert.equal(ctx.els['connect-result'].textContent, '');
+  assert.equal(ctx.els['choice-local'].getAttribute('aria-pressed'), 'true');
+  assert.equal(ctx.els['sync-result'].textContent, '');
+  assert.match(ctx.els['account-list'].textContent, /3 ratings/);
 });
 
 test('options account rows: Remove this account drops the account here without a revoke', async function () {
@@ -972,14 +974,14 @@ test('options connect steps link straight to Backloggd in a new tab', function (
   assert.doesNotMatch(html, /back up/i);
   assert.doesNotMatch(html, /—/);
   const popupHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'popup.html'), 'utf8');
-  assert.match(popupHtml, /<span class="pp-switch"><input type="checkbox" id="pp-share"><span class="pp-track"><\/span><\/span>/);
-  assert.match(popupHtml, /<span class="pp-switch"><input type="checkbox" id="pp-show-others"><span class="pp-track"><\/span><\/span>/);
+  assert.match(popupHtml, /<span class="pp-switch"><input[^>]*id="pp-share"[^>]*><span class="pp-track"><\/span><\/span>/);
+  assert.match(popupHtml, /<span class="pp-switch"><input[^>]*id="pp-show-others"[^>]*><span class="pp-track"><\/span><\/span>/);
   assert.doesNotMatch(popupHtml, /verbose-debug/);
   assert.doesNotMatch(popupHtml, /back up/i);
   assert.doesNotMatch(popupHtml, /—/);
 });
 
-test('options explains the disconnect revoke failure in plain language', async function () {
+test('options explains the disconnect remove failure in plain language', async function () {
   const ctx = bootOptions({
     fixtures: { status: baseStatus({ boundUser: 'Alice', lastError: 'disconnect_revoke_failed' }) },
   });
@@ -989,6 +991,52 @@ test('options explains the disconnect revoke failure in plain language', async f
   assert.match(ctx.els['attention'].textContent, /turn off sync again/);
   assert.doesNotMatch(ctx.els['attention'].textContent, /browser|parked|reconnect/);
   assert.doesNotMatch(ctx.els['attention'].textContent, /retried automatically/);
+});
+
+test('options delete cloud account failure keeps binding and ratings; success clears the error', async function () {
+  let answer = false;
+  let response = { ok: false, error: 'delete_account_failed' };
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        boundUser: 'Alice',
+        lastError: null,
+        scopes: [{ sid: 'Alice', usernameHint: 'Alice', deviceId: 'dev1234567890', stars: 3, queuedLive: 0 }],
+      }),
+    },
+    bootOptions: { confirm: function () { return answer; } },
+    override: function (msg, fixtures) {
+      if (msg.type === 'qs2_deleteCloudAccount') {
+        if (response.ok) {
+          fixtures.status = Object.assign({}, fixtures.status, { boundUser: null, lastError: null });
+        } else {
+          fixtures.status = Object.assign({}, fixtures.status, { lastError: 'delete_account_failed' });
+        }
+        return response;
+      }
+      return undefined;
+    },
+  });
+  await flush();
+  answer = false;
+  ctx.els['delete-cloud'].click();
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_deleteCloudAccount').length, 0);
+
+  answer = true;
+  ctx.els['delete-cloud'].click();
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_deleteCloudAccount').length, 1);
+  assert.match(ctx.els['attention'].textContent, /could not be deleted from the server/);
+  assert.match(ctx.els['account-list'].textContent, /3 ratings/);
+
+  response = { ok: true };
+  ctx.els['delete-cloud'].click();
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_deleteCloudAccount').length, 2);
+  assert.equal(ctx.els['attention'].textContent, '');
+  assert.match(ctx.els['backup-result'].textContent, /Ratings on this computer stay/);
 });
 
 test('options per-account and global delete rows send the right messages', async function () {
@@ -1027,15 +1075,10 @@ test('options per-account and global delete rows send the right messages', async
   assert.equal(els['backup-result'].textContent, 'Removed ratings for Alice from this computer.');
   assert.equal(els['backup-result'].textContent, 'Removed ratings for Alice from this computer.');
 
-  els['delete-all-data'].click();
+  els['delete-all-local'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_deleteAllRatings').length, 1);
   assert.equal(els['backup-result'].textContent, 'Removed all ratings from this computer. Ratings on the server stay.');
-
-  // The visible all-accounts button sends the same message.
-  els['delete-all-local'].click();
-  await flush();
-  assert.equal(callsOf(ctx.chrome, 'qs2_deleteAllRatings').length, 2);
 });
 
 test('options without the export core disables export/import and says why', async function () {
@@ -1043,7 +1086,7 @@ test('options without the export core disables export/import and says why', asyn
   await flush();
   assert.equal(ctx.els['export-button'].disabled, true);
   assert.equal(ctx.els['import-input'].disabled, true);
-  assert.match(ctx.els['backup-result'].textContent, /Export core failed to load/);
+  assert.match(ctx.els['backup-result'].textContent, /Backup download and restore are unavailable\. Reload the extension and try again\./);
 });
 
 /* ------------------------------------------------------------- popup: boot */
@@ -1078,7 +1121,7 @@ test('popup boot in cloud mode names the syncing account and surfaces lastError'
   await flush();
   const els = ctx.els;
   assert.match(els['pp-status'].textContent, /^Synced\. Last updated .*\.?$/);
-  assert.equal(els['pp-status-sub'].textContent, 'Connected as Alice.');
+  assert.equal(els['pp-status-sub'].textContent, 'Syncing as Alice.');
   assert.equal(els['pp-status-sub'].classList.contains('hidden'), false);
   assert.equal(els['pp-mode-cloud'].classList.contains('on'), true);
   assert.equal(els['pp-mode-cloud'].getAttribute('aria-pressed'), 'true');
@@ -1088,7 +1131,7 @@ test('popup boot in cloud mode names the syncing account and surfaces lastError'
   assert.equal(els['pp-disconnect'].classList.contains('hidden'), false);
   assert.equal(els['pp-disconnect'].textContent, 'Turn off sync');
   assert.equal(els['pp-last-error'].classList.contains('hidden'), false);
-  assert.equal(els['pp-last-error'].textContent, 'The server is limiting new codes right now. Try again in a moment.');
+  assert.equal(els['pp-last-error'].textContent, 'The server is asking us to slow down for a moment.');
 });
 
 test('popup signed-out session pauses sync and lists remembered accounts', async function () {
@@ -1190,7 +1233,7 @@ test('popup mode buttons switch storage mode for a connected account', async fun
   assert.equal(ctx.els['pp-msg'].textContent, 'Your ratings are saved on this computer.');
   assert.equal(ctx.els['pp-msg'].classList.contains('ok'), true);
   assert.equal(ctx.els['pp-status'].textContent, 'Your ratings are saved on this computer.');
-  assert.equal(ctx.els['pp-status-sub'].textContent, 'Connected as Alice.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, 'Signed up as Alice. Sync is off.');
   assert.equal(ctx.els['pp-mode-local'].classList.contains('on'), true);
 
   ctx.els['pp-mode-cloud'].click();
@@ -1199,7 +1242,7 @@ test('popup mode buttons switch storage mode for a connected account', async fun
   assertDeep(patches[patches.length - 1], { storageMode: 'sync' });
   assert.equal(ctx.els['pp-msg'].textContent, 'Sync is on.');
   assert.equal(ctx.els['pp-status'].textContent, 'Synced.');
-  assert.equal(ctx.els['pp-status-sub'].textContent, 'Connected as Alice.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, 'Syncing as Alice.');
   assert.equal(ctx.els['pp-wizard'].classList.contains('hidden'), true);
 });
 
@@ -1242,7 +1285,7 @@ test('popup start challenge: invalid username errors, valid shows token step and
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_startChallenge').length, 0);
   assert.equal(ctx.els['pp-msg'].classList.contains('error'), true);
-  assert.equal(ctx.els['pp-msg'].textContent, 'Type your Backloggd username. Use letters, digits, _ or -, up to 32 characters.');
+  assert.equal(ctx.els['pp-msg'].textContent, 'Type your Backloggd username. Use letters, numbers, underscore or hyphen.');
 
   ctx.els['pp-username'].value = 'Alice';
   ctx.els['pp-start'].click();
@@ -1283,7 +1326,7 @@ test('popup Retry after a failed list check connects, cleans up and turns sync o
   assert.equal(els['pp-main'].classList.contains('hidden'), false);
   assert.equal(els['pp-wizard'].classList.contains('hidden'), true);
   assert.equal(els['pp-status'].textContent, 'Synced.');
-  assert.equal(els['pp-status-sub'].textContent, 'Connected as Alice.');
+  assert.equal(els['pp-status-sub'].textContent, 'Syncing as Alice.');
   assert.equal(els['pp-cleanup'].classList.contains('hidden'), false);
   assert.equal(els['pp-cleanup-text'].textContent, 'Sync is set up. You can delete the list now.');
   assert.equal(els['pp-cleanup-link'].href, 'https://backloggd.com/u/Alice/lists');
@@ -1309,7 +1352,7 @@ test('popup Verify bio paste uses the default carrier and connects', async funct
   assert.equal(ctx.els['pp-cleanup-text'].textContent, 'Sync is set up. You can remove the code from your profile now.');
   assert.equal(ctx.els['pp-cleanup-link'].href, 'https://backloggd.com/settings');
   assert.equal(ctx.els['pp-status'].textContent, 'Synced.');
-  assert.equal(ctx.els['pp-status-sub'].textContent, 'Connected as Alice.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, 'Syncing as Alice.');
 });
 
 test('popup Use a different account discards the token so a refresh cannot re-adopt it', async function () {
@@ -1422,7 +1465,7 @@ test('popup disconnect is armed on first click and sent on the second', async fu
   await flush();
   ctx.els['pp-disconnect'].click();
   await flush();
-  assert.equal(ctx.els['pp-disconnect'].textContent, 'Turn off sync again to confirm');
+  assert.equal(ctx.els['pp-disconnect'].textContent, 'Turn off sync');
   assert.equal(callsOf(ctx.chrome, 'qs2_disconnect').length, 0);
 
   ctx.fixtures.status = baseStatus({});

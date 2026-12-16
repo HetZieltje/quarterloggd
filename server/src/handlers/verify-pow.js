@@ -53,6 +53,7 @@ import {
 
 const POW_RESPONSE_RE = /^[0-9a-f]{64}$/;
 const POW_NONCE_RE = /^\d{1,20}$/;
+const MAX_POW_DIFFICULTY = 32;
 
 /** The pinned target page for a carrier (always worker-chosen). */
 function targetUrlFor(env, carrier, usernameKey, token) {
@@ -165,6 +166,13 @@ export async function handleVerifyPowBegin(request, env, now) {
     // extension should use the plain /v1/verify read path instead.
     return jsonError('anubis_not_required', request, env, 409);
   }
+  if (
+    !Number.isInteger(parsed.challenge.difficulty) ||
+    parsed.challenge.difficulty > MAX_POW_DIFFICULTY
+  ) {
+    logRun({ phase: 'begin', carrier, outcome: 'unsupported_difficulty', anubisVersion: parsed.anubisVersion });
+    return jsonError('anubis_blocked', request, env, 503, {}, { 'retry-after': '5' });
+  }
 
   // Persist the challenge for complete's local sanity + atomic spend.
   // Overwriting (and resetting pow_spent) is safe: only the newest solution
@@ -245,7 +253,8 @@ export async function handleVerifyPowComplete(request, env, now) {
   // repeat() prefix from a row value: a corrupt/legacy row must not allocate
   // an unbounded string or truncate a non-integer.
   const difficulty = row.pow_difficulty;
-  if (!Number.isInteger(difficulty) || difficulty <= 0 || difficulty > 64) {
+  // Keep the worker's ceiling aligned with the extension's local solver cap.
+  if (!Number.isInteger(difficulty) || difficulty <= 0 || difficulty > MAX_POW_DIFFICULTY) {
     return jsonError('invalid_pow', request, env, 400);
   }
   const digest = await sha256HexOfString(row.pow_random_data + pow.nonce);

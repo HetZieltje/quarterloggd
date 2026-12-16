@@ -28,7 +28,7 @@
     SESSION_KEY, SHARE_PUSH_PENDING_KEY, LEGACY_BIO_MARKER_KEY, DEFAULT_SERVER_URL,
     ECHO_TTL_MS, DEFAULT_SETTINGS, isLoopbackHost, isAllowedServerUrl,
     serverOriginOf, normalizeServerUrl, normalizeSettings, starsKey,
-    logKey, metaKey, queueKey, devKey,
+    logKey, metaKey, queueKey, invalidQueueKey, devKey,
     migratedKey, applyKey, lastPullKey, parseStarsKey,
     REGISTRY_V, REUSE_MAX_AGE_MS, PROOF_READ_TTL_MS, PROOF_DEVICE_TTL_MS,
     COMBINE_GC_MS, ACTIVE_SCOPE_KEY, SCOPE_BOOT_KEY, COMBINE_PLAN_KEY,
@@ -67,9 +67,36 @@
       return new Promise(function (resolve, reject) {
         local.set(items, function () {
           const err = runtimeError();
-          if (err) reject(new Error(err.message));
+          if (err && /quota|MAX_WRITE_OPERATIONS/i.test(String(err.message || err))) {
+            persistQuotaError().then(function () {
+              reject(new Error('storage_quota_exceeded'));
+            });
+          } else if (err) reject(new Error(err.message));
           else resolve();
         });
+      });
+    }
+    // Keep a stable error visible even when the failed write was essential.
+    // This small settings write is best-effort because the same quota may
+    // prevent it; callers still receive storage_quota_exceeded either way.
+    function persistQuotaError() {
+      return new Promise(function (resolve) {
+        try {
+          local.get(SETTINGS_KEY, function (items) {
+            if (runtimeError()) { resolve(false); return; }
+            const settings = normalizeSettings((items || {})[SETTINGS_KEY]);
+            settings.lastError = 'storage_quota_exceeded';
+            try {
+              local.set({ [SETTINGS_KEY]: settings }, function () {
+                resolve(!runtimeError());
+              });
+            } catch (_) {
+              resolve(false);
+            }
+          });
+        } catch (_) {
+          resolve(false);
+        }
       });
     }
     function remove(keys) {
@@ -99,7 +126,11 @@
     function withLock(name, fn) {
       const prev = locks.get(name) || Promise.resolve();
       const next = prev.then(fn, fn);
-      locks.set(name, next.then(function () {}, function () {}));
+      const tail = next.then(function () {}, function () {});
+      locks.set(name, tail);
+      tail.then(function () {
+        if (locks.get(name) === tail) locks.delete(name);
+      });
       return next;
     }
     // Shared per-account lock: the sync engine holds it around a pull-apply
@@ -210,7 +241,7 @@
       if (!account) return null;
       const k = devKey(account);
       const items = await get(k);
-      return items[k] || null;
+      return isUsableDeviceRecord(items[k]) ? items[k] : null;
     }
     async function setDevice(account, record) {
       await set({ [devKey(account)]: record });
@@ -243,7 +274,7 @@
       Object.keys(all).forEach(function (k) {
         if (k.indexOf(prefix) !== 0) return;
         const rec = all[k];
-        if (!rec || typeof rec !== 'object') return;
+        if (!isUsableDeviceRecord(rec)) return;
         out.push(Object.assign({ account: k.slice(prefix.length) }, rec));
       });
       return out;
@@ -297,29 +328,54 @@
       return set({ [SESSION_KEY]: record });
     }
 
-    /* ---------------- pending challenge (no secrets) ---------------- */
+    /* ---------------- pending challenge (short-lived bearer token) ---------------- */
+
+    const PENDING_MAX_TTL_MS = 15 * 60 * 1000;
+    function normalizePending(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          typeof value.token !== 'string' || !value.token || value.token.length > 2048 ||
+          typeof value.username !== 'string' || !value.username ||
+          typeof value.deviceId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(value.deviceId) ||
+          !isAllowedServerUrl(value.serverUrl)) return null;
+      const createdAt = Number.isFinite(value.createdAt) && value.createdAt > 0
+        ? value.createdAt : (Number.isFinite(value.at) && value.at > 0 ? value.at : 0);
+      const expiresAt = value.expiresAt;
+      if (!createdAt || !Number.isFinite(expiresAt) || expiresAt <= createdAt) return null;
+      const record = {
+        token: value.token,
+        username: value.username,
+        deviceId: value.deviceId,
+        serverUrl: normalizeServerUrl(value.serverUrl),
+        createdAt: createdAt,
+        expiresAt: Math.min(expiresAt, createdAt + PENDING_MAX_TTL_MS),
+      };
+      if (value.deviceSource === 'fresh' || value.deviceSource === 'reuse') record.deviceSource = value.deviceSource;
+      if (isValidSid(value.reuseSid)) record.reuseSid = value.reuseSid;
+      const reuseUserId = validUserId(value.reuseUserId);
+      if (reuseUserId) record.reuseUserId = reuseUserId;
+      if (typeof value.reuseReason === 'string') record.reuseReason = value.reuseReason.slice(0, 64);
+      return record;
+    }
 
     async function getPending() {
       const items = await get(PENDING_KEY);
-      const pending = items[PENDING_KEY] || null;
-      // The challenge token is a bearer credential in plaintext local
-      // storage: enforce its server expiry (and drop long-stale records
-      // past a day even if no expiry was stamped) so it cannot sit
-      // usable indefinitely. clearPending() on use/verify remains the
-      // caller's job; this is the bounds-it half.
-      if (pending && typeof pending === 'object') {
-        const exp = Number(pending.expiresAt);
-        const created = Number(pending.createdAt) || Number(pending.at) || 0;
-        if ((Number.isFinite(exp) && exp > 0 && now() > exp) ||
-            (created > 0 && now() - created > 24 * 60 * 60 * 1000)) {
-          try { await remove(PENDING_KEY); } catch (_) { await setLastError('pending_expired_clear_failed'); }
-          return null;
-        }
+      const pending = normalizePending(items[PENDING_KEY]);
+      // The challenge token is the sole plaintext bearer credential stored
+      // here; it is bounded by server expiry and a 15-minute maximum.
+      if (!pending) {
+        if (items[PENDING_KEY] !== undefined) await remove(PENDING_KEY);
+        return null;
+      }
+      if (now() > pending.expiresAt || now() - pending.createdAt > PENDING_MAX_TTL_MS) {
+        try { await remove(PENDING_KEY); } catch (_) { await setLastError('pending_expired_clear_failed'); }
+        return null;
       }
       return pending;
     }
     async function setPending(pending) {
-      await set({ [PENDING_KEY]: pending });
+      const normalized = normalizePending(pending);
+      if (!normalized || normalized.expiresAt <= now()) throw new Error('invalid_pending_challenge');
+      await set({ [PENDING_KEY]: normalized });
     }
     async function clearPending() {
       await remove(PENDING_KEY);
@@ -330,10 +386,24 @@
     async function getMeta(account, gameId) {
       const k = metaKey(account, gameId);
       const items = await get(k);
-      return items[k] || null;
+      return normalizeMeta(items[k]);
     }
     async function setMeta(account, gameId, meta) {
-      await set({ [metaKey(account, gameId)]: meta });
+      await set({ [metaKey(account, gameId)]: normalizeMetaForWrite(meta) });
+    }
+    function normalizeMetaForWrite(value) {
+      return normalizeMeta(value) || { updatedAt: 0, deviceId: null, syncedAt: null };
+    }
+    function normalizeMeta(value) {
+      if (value === undefined || value === null) return null;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return { updatedAt: 0, deviceId: null, syncedAt: null };
+      }
+      return {
+        updatedAt: Number.isFinite(value.updatedAt) && value.updatedAt > 0 ? value.updatedAt : 0,
+        deviceId: typeof value.deviceId === 'string' && value.deviceId ? value.deviceId : null,
+        syncedAt: Number.isFinite(value.syncedAt) && value.syncedAt > 0 ? value.syncedAt : null,
+      };
     }
     // Bulk meta read for a known id set: one get(keys) instead of one
     // round-trip per game (M5 pull/drain perf).
@@ -343,13 +413,18 @@
       if (!ids.length) return out;
       const keys = ids.map(function (g) { return metaKey(account, g); });
       const items = await get(keys);
-      ids.forEach(function (g) { const v = items[metaKey(account, g)]; if (v !== undefined) out[g] = v; });
+      ids.forEach(function (g) {
+        const v = normalizeMeta(items[metaKey(account, g)]);
+        if (v !== null) out[g] = v;
+      });
       return out;
     }
     // Bulk meta write: one set() for the whole batch (M5).
     async function setMetas(account, entries) {
       const batch = {};
-      (entries || []).forEach(function (e) { if (e && e.gameId !== undefined) batch[metaKey(account, e.gameId)] = e.meta; });
+      (entries || []).forEach(function (e) {
+        if (e && e.gameId !== undefined) batch[metaKey(account, e.gameId)] = normalizeMetaForWrite(e.meta);
+      });
       if (Object.keys(batch).length) await set(batch);
     }
     // Stamp syncedAt for accepted push snapshots in ONE read-modify-write
@@ -394,7 +469,7 @@
         // '_': only a numeric remainder is this account's game id.
         const gameId = k.slice(prefix.length);
         if (!/^\d+$/.test(gameId)) return;
-        out[gameId] = all[k];
+        out[gameId] = normalizeMeta(all[k]);
       });
       return out;
     }
@@ -403,9 +478,68 @@
 
     async function getQueue(account) {
       const k = queueKey(account);
-      const items = await get(k);
-      const q = items[k];
-      return q && typeof q === 'object' ? q : {};
+      const quarantineKey = invalidQueueKey(account);
+      const items = await get([k, quarantineKey]);
+      const raw = items[k];
+      const q = {};
+      const invalid = {};
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        Object.keys(raw).forEach(function (gameId) {
+          const entry = normalizeQueueEntry(gameId, raw[gameId]);
+          if (entry) q[gameId] = entry;
+          else invalid[gameId] = raw[gameId];
+        });
+      } else if (raw !== undefined) {
+        invalid.__container__ = raw;
+      }
+      if (Object.keys(invalid).length) {
+        const archive = items[quarantineKey] && typeof items[quarantineKey] === 'object' &&
+          !Array.isArray(items[quarantineKey]) ? Object.assign({}, items[quarantineKey]) : {};
+        Object.keys(invalid).forEach(function (gameId) {
+          let value = invalid[gameId];
+          try {
+            if (JSON.stringify(value).length > 4096) value = { discarded: 'oversized' };
+          } catch (_) {
+            value = { discarded: 'unserializable' };
+          }
+          archive[gameId] = { at: now(), value: value };
+        });
+        const keys = Object.keys(archive).sort(function (a, b) {
+          return Number(archive[a] && archive[a].at || 0) - Number(archive[b] && archive[b].at || 0);
+        });
+        keys.slice(0, Math.max(0, keys.length - 20)).forEach(function (gameId) {
+          delete archive[gameId];
+        });
+        await set({ [k]: q });
+        try {
+          await set({ [quarantineKey]: archive });
+        } catch (err) {
+          if (!err || err.message !== 'storage_quota_exceeded') throw err;
+        }
+      }
+      return q;
+    }
+    function normalizeQueueEntry(gameId, value) {
+      if (!/^\d{1,12}$/.test(String(gameId)) || !value || typeof value !== 'object' ||
+          Array.isArray(value)) return null;
+      const stars = value.stars;
+      const quarter = stars * 4;
+      if (!Number.isFinite(stars) || !(stars === 0 || (stars >= 0.5 && stars <= 5 &&
+          Math.abs(quarter - Math.round(quarter)) <= 1e-9)) ||
+          !Number.isFinite(value.updatedAt) || value.updatedAt <= 0 ||
+          !(value.deviceId === null || value.deviceId === undefined ||
+            (typeof value.deviceId === 'string' && value.deviceId))) return null;
+      if (value.dead !== undefined && typeof value.dead !== 'boolean') return null;
+      if (value.attempts !== undefined && (!Number.isSafeInteger(value.attempts) || value.attempts < 0)) return null;
+      if (value.retryAt !== undefined && value.retryAt !== null &&
+          (!Number.isFinite(value.retryAt) || value.retryAt <= 0)) return null;
+      if (value.lastError !== undefined && typeof value.lastError !== 'string') return null;
+      const entry = { stars: stars, updatedAt: value.updatedAt, deviceId: value.deviceId || null };
+      if (value.dead === true) entry.dead = true;
+      if (value.attempts !== undefined) entry.attempts = value.attempts;
+      if (value.retryAt !== undefined) entry.retryAt = value.retryAt;
+      if (value.lastError !== undefined) entry.lastError = value.lastError;
+      return entry;
     }
     function isDeadEntry(entry) {
       return !!(entry && entry.dead === true);
@@ -421,7 +555,12 @@
           // first when room is needed: their reason already lives in
           // lastError, and block-never-drop still protects every live entry.
           const live = ids.filter(function (id) { return !isDeadEntry(q[id]); }).length;
-          if (live >= cap) return { ok: false, reason: 'queue_full', size: ids.length };
+          if (live >= cap) {
+            const dead = ids.filter(function (id) { return isDeadEntry(q[id]); });
+            dead.forEach(function (id) { delete q[id]; });
+            if (dead.length) await set({ [queueKey(account)]: q });
+            return { ok: false, reason: 'queue_full', size: live };
+          }
           let need = ids.length - cap + 1;
           for (const id of ids) {
             if (need <= 0) break;
@@ -482,10 +621,11 @@
 
     async function isMigrated(account) {
       const items = await get(migratedKey(account));
-      return items[migratedKey(account)] === true;
+      const value = items[migratedKey(account)];
+      return value === true || !!(value && typeof value === 'object' && value.v === 1);
     }
     async function setMigrated(account) {
-      await set({ [migratedKey(account)]: true });
+      await set({ [migratedKey(account)]: { v: 1, at: now() } });
     }
 
     /* ---------------- capture / apply + echo markers ---------------- */
@@ -498,10 +638,16 @@
 
     function pruneApplies(list) {
       const cutoff = now() - ECHO_TTL_MS;
-      while (list.length && list[0].at < cutoff) list.shift();
+      const fresh = list.filter(function (item) { return item.at >= cutoff; });
+      list.splice(0, list.length);
+      Array.prototype.push.apply(list, fresh);
       return list;
     }
     function rememberApply(key, marker) {
+      recentApplies.forEach(function (items, applyKey) {
+        pruneApplies(items);
+        if (!items.length) recentApplies.delete(applyKey);
+      });
       let list = recentApplies.get(key);
       if (!list) { list = []; recentApplies.set(key, list); }
       list.push(marker);
@@ -546,6 +692,7 @@
     function apply(account, gameId, stars, meta) {
       const sk = starsKey(account, gameId);
       const marker = { key: sk, stars: stars, at: now() };
+      const normalizedMeta = normalizeMetaForWrite(meta);
       return withLock('apply:' + account, async function () {
         // Persist the echo FIFO in the SAME batch as the write (and, for
         // tombstones, in the marker-first batch): an SW suspend between
@@ -574,12 +721,12 @@
         const persistedMarker = Object.assign({}, marker, { recent: list.slice() });
         try {
           if (stars === 0) {
-            await set({ [metaKey(account, gameId)]: meta, [applyKey(account)]: persistedMarker });
+            await set({ [metaKey(account, gameId)]: normalizedMeta, [applyKey(account)]: persistedMarker });
             await remove(sk);
           } else {
             await set({
               [sk]: stars,
-              [metaKey(account, gameId)]: meta,
+              [metaKey(account, gameId)]: normalizedMeta,
               [applyKey(account)]: persistedMarker,
             });
           }
@@ -704,10 +851,16 @@
 
     /* ---------------- capture stars keys ---------------- */
 
+    function normalizeStoredStars(value) {
+      if (!Number.isFinite(value) || value < 0.5 || value > 5) return null;
+      const quarter = value * 4;
+      return Math.abs(quarter - Math.round(quarter)) <= 1e-9 ? value : null;
+    }
     async function getStars(account, gameId) {
       const k = starsKey(account, gameId);
       const items = await get(k);
-      return items[k];
+      const value = normalizeStoredStars(items[k]);
+      return value === null ? undefined : value;
     }
     async function listStars(account) {
       const all = await get(null);
@@ -717,7 +870,8 @@
         if (k.indexOf(prefix) !== 0) return;
         const gameId = k.slice(prefix.length);
         if (!/^\d+$/.test(gameId)) return;
-        out[gameId] = all[k];
+        const value = normalizeStoredStars(all[k]);
+        if (value !== null) out[gameId] = value;
       });
       return out;
     }
@@ -1020,14 +1174,14 @@
         const sids = new Set();
         Object.keys(all).forEach(function (k) {
           const p = parseAccountKey(k);
-          if (p) sids.add(p.account);
+          if (p && p.family !== 'invalid_queue') sids.add(p.account);
         });
         return Array.from(sids).sort().map(function (sid) {
           let stars = 0;
           let meta = 0;
           Object.keys(all).forEach(function (k) {
             const ps = parseStarsKey(k);
-            if (ps && ps.account === sid) stars++;
+            if (ps && ps.account === sid && normalizeStoredStars(all[k]) !== null) stars++;
           });
           const metaPrefix = PREFIX + 'meta_' + sid + '_';
           Object.keys(all).forEach(function (k) {
@@ -1038,13 +1192,17 @@
           let queuedLive = 0;
           let queuedDead = 0;
           Object.keys(qmap).forEach(function (g) {
-            if (qmap[g] && qmap[g].dead === true) queuedDead++;
+            const entry = normalizeQueueEntry(g, qmap[g]);
+            if (!entry) return;
+            if (entry.dead === true) queuedDead++;
             else queuedLive++;
           });
           const lp = all[lastPullKey(sid)];
           const lastPullServerAt = lp && typeof lp === 'object' && Number.isFinite(lp.serverAt) && lp.serverAt > 0
             ? lp.serverAt : 0;
           const dev = devBySid[sid] || null;
+          // Orphan scopes intentionally retain alias/index identity for
+          // recovery; deviceId distinguishes that memory from a live binding.
           const orphan = !dev && !aliasBySid[sid] && !indexBySid[sid];
           return {
             sid: sid,
@@ -1058,7 +1216,8 @@
             queuedLive: queuedLive,
             queuedDead: queuedDead,
             lastPullServerAt: lastPullServerAt,
-            migrated: all[migratedKey(sid)] === true,
+            migrated: all[migratedKey(sid)] === true ||
+              !!(all[migratedKey(sid)] && all[migratedKey(sid)].v === 1),
             orphan: orphan,
             conflict: groups.conflictSids.has(sid),
           };
@@ -1116,6 +1275,7 @@
       games.forEach(function (g) { add(metaKey(account, g)); });
       logKeysFor(all, account).forEach(add);
       add(queueKey(account));
+      add(invalidQueueKey(account));
       for (let i = 0; i < removals.length; i += 500) {
         await remove(removals.slice(i, i + 500));
       }
@@ -1177,7 +1337,7 @@
         };
         Object.keys(all).forEach(function (k) {
           const ps = parseStarsKey(k);
-          if (ps && ps.account) ensure(ps.account).ratings++;
+          if (ps && ps.account && normalizeStoredStars(all[k]) !== null) ensure(ps.account).ratings++;
         });
         Object.keys(all).forEach(function (k) {
           if (k.indexOf(PREFIX + 'queue_') !== 0) return;
@@ -1185,7 +1345,9 @@
           if (!acct) return;
           const q = all[k];
           if (!q || typeof q !== 'object' || Array.isArray(q)) return;
-          const n = Object.keys(q).length;
+          const n = Object.keys(q).filter(function (gameId) {
+            return !!normalizeQueueEntry(gameId, q[gameId]);
+          }).length;
           // Queue-only accounts (pending edits, no stars left) still hold
           // local rating data the user may want gone.
           if (n || byAccount[acct]) ensure(acct).queued = n;
@@ -1197,7 +1359,7 @@
               indexNameBySid[acct] || displayNameFor(acct),
             ratings: byAccount[acct].ratings,
             queued: byAccount[acct].queued,
-            bound: !!all[devKey(acct)],
+            bound: isUsableDeviceRecord(all[devKey(acct)]),
           };
         });
       });
@@ -1222,7 +1384,7 @@
         // Queue/meta-only scopes (no stars/log keys left) still get cleaned.
         Object.keys(all).forEach(function (k) {
           const p = parseAccountKey(k);
-          if (p && (p.family === 'queue' || p.family === 'meta')) accounts.add(p.account);
+          if (p && (p.family === 'queue' || p.family === 'invalid_queue' || p.family === 'meta')) accounts.add(p.account);
         });
         let deleted = 0;
         const sorted = Array.from(accounts).sort();
@@ -1380,6 +1542,7 @@
       const isFork = canonicalSid.indexOf('u:') === 0;
       const devItems = await get(devKey(canonicalSid));
       const existingDev = devItems[devKey(canonicalSid)];
+      const freshBinding = !isUsableDeviceRecord(existingDev);
       let superseded = null;
       if (existingDev && typeof existingDev === 'object' && !Array.isArray(existingDev) &&
           typeof existingDev.deviceId === 'string' && existingDev.deviceId &&
@@ -1395,6 +1558,12 @@
       };
       const batch = {};
       batch[devKey(canonicalSid)] = newRecord;
+      if (freshBinding) {
+        // A deleted/revoked binding may leave local ratings stamped as
+        // already synced. Force the next migration to revisit them.
+        batch[migratedKey(canonicalSid)] = false;
+        batch[lastPullKey(canonicalSid)] = 0;
+      }
       const idxEntryOut = {
         sid: canonicalSid, userId: userId, publicId: publicId, username: username, at: t,
       };
@@ -1468,12 +1637,16 @@
           var srcSid = id.sids[si];
           if (srcSid === dstSid) continue;
           var srcStars = await listStars(srcSid);
+          var dstStars = await listStars(dstSid);
           var games = Object.keys(srcStars).sort(function (a, b) { return Number(a) - Number(b); });
           for (var i = 0; i < games.length; i++) {
             var g = games[i];
             var sMeta = await getMeta(srcSid, g);
             var dMeta = await getMeta(dstSid, g);
-            if (lwwSrcWins(sMeta, dMeta)) {
+            var unstampedSrcHasNoDestination =
+              (!dMeta || !Number.isFinite(dMeta.updatedAt) || dMeta.updatedAt <= 0) &&
+              dstStars[g] === undefined;
+            if (lwwSrcWins(sMeta, dMeta) || unstampedSrcHasNoDestination) {
               await apply(dstSid, g, srcStars[g], {
                 updatedAt: sMeta && Number.isFinite(sMeta.updatedAt) ? sMeta.updatedAt : now(),
                 deviceId: (sMeta && sMeta.deviceId) || 'autojoin',
@@ -1500,7 +1673,9 @@
           var mergedQ = mergeQueueMaps(srcQ, dstQNow);
           var batch = {};
           batch[queueKey(dstSid)] = mergedQ;
-          if ((await isMigrated(srcSid)) || (await isMigrated(dstSid))) batch[migratedKey(dstSid)] = true;
+          if ((await isMigrated(srcSid)) || (await isMigrated(dstSid))) {
+            batch[migratedKey(dstSid)] = { v: 1, at: now() };
+          }
           var sLp = await getLastPullMeta(srcSid); var dLp = await getLastPullMeta(dstSid);
           batch[lastPullKey(dstSid)] = sLp.serverAt > dLp.serverAt ? { serverAt: sLp.serverAt, wallAt: sLp.wallAt } : { serverAt: dLp.serverAt, wallAt: dLp.wallAt };
           // Repoint alias/index entries that named the source scope.
@@ -1761,6 +1936,10 @@
     }
     function ensureScopeRegistry(opts) {
       const adopt = !opts || opts.adopt !== false;
+      // v1 is the only supported completed schema. Missing/v0 markers rerun
+      // idempotent adoption and repair; a higher version belongs to a newer
+      // extension and must not be rewritten by this one.
+      const supportedVersions = [REGISTRY_V];
       return withRegistryLock(async function () {
         const report = {
           ok: true, adopted: false, indexFixed: [], aliasFixed: [],
@@ -1768,8 +1947,16 @@
         };
         let all = await get(null);
         const boot = all[SCOPE_BOOT_KEY];
-        const bootOk = !!(boot && typeof boot === 'object' && !Array.isArray(boot) &&
-          Number(boot.v) >= REGISTRY_V);
+        const hasBootVersion = !!(boot && typeof boot === 'object' && !Array.isArray(boot) &&
+          Object.prototype.hasOwnProperty.call(boot, 'v'));
+        const bootVersion = hasBootVersion && Number.isSafeInteger(boot.v) ? boot.v : NaN;
+        if (hasBootVersion && !Number.isSafeInteger(boot.v)) {
+          throw new Error('scope_registry_version_unsupported');
+        }
+        if (Number.isFinite(bootVersion) && bootVersion > REGISTRY_V) {
+          throw new Error('scope_registry_version_unsupported');
+        }
+        const bootOk = supportedVersions.indexOf(bootVersion) !== -1;
         const setBatch = {};
         const removeList = [];
         try {
@@ -1792,6 +1979,8 @@
           // boot was interrupted mid-copy: the source keys still exist then).
           await autoJoinSameIdentityLocked();
           if (!bootOk && adopt) {
+            // Registry migrations must remain idempotent and resumable: this
+            // marker is written last, after adoption, repair and auto-join.
             await set({ [SCOPE_BOOT_KEY]: { v: REGISTRY_V, at: now() } });
           }
         } catch (err) {
@@ -1902,6 +2091,7 @@
     logKey: logKey,
     metaKey: metaKey,
     queueKey: queueKey,
+    invalidQueueKey: invalidQueueKey,
     devKey: devKey,
     migratedKey: migratedKey,
     applyKey: applyKey,

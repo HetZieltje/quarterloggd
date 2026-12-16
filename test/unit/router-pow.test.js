@@ -39,6 +39,28 @@ async function seedPending(rig, router, fetchHandler) {
   assert.equal(res.ok, true, 'startChallenge failed: ' + JSON.stringify(res));
 }
 
+async function preparePow(rig, router, completeResponse) {
+  await seedPending(rig, router, function (call) {
+    if (call.url.indexOf('/v1/verify-pow/begin') >= 0) {
+      return { status: 200, body: { challenge: CHALLENGE, anubisVersion: 'v1.28.2' } };
+    }
+    if (call.url.indexOf('/v1/verify-pow/complete') >= 0 && completeResponse) return completeResponse;
+    if (call.url.indexOf('/v1/challenge') >= 0) {
+      return { status: 200, body: { token: TOKEN, expiresAt: rig.clock.now + 900000 } };
+    }
+    return { status: 200, body: {} };
+  });
+  const begun = await router.handle({ type: 'qs2_verifyPowBegin', token: TOKEN });
+  assert.equal(begun.ok, true);
+  const solved = await router.handle({
+    type: 'qs2_verifyPowSolve',
+    randomData: CHALLENGE.randomData,
+    difficulty: CHALLENGE.difficulty,
+  });
+  assert.equal(solved.ok, true);
+  return solved;
+}
+
 function turboHtml(owner, slug) {
   return [
     '<turbo-stream action="append" target="search-results"><template>',
@@ -66,7 +88,17 @@ test('qs2_pollList fetches the turbo search without credentials and reports visi
 
   rig.setFetch(function () { return { status: 500, body: 'error' }; });
   const res3 = await router.handle({ type: 'qs2_pollList', token: TOKEN });
-  assert.deepEqual(res3, { ok: true, visible: false, httpStatus: 500 });
+  assert.deepEqual(res3, { ok: false, error: 'http_500' });
+  rig.setFetch(function () { return { status: 404, body: 'missing' }; });
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_pollList', token: TOKEN }),
+    { ok: true, visible: false, httpStatus: 404 },
+  );
+  rig.setFetch(function () { return { status: 429, body: { error: 'rate_limited' } }; });
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_pollList', token: TOKEN }),
+    { ok: false, error: 'http_429' },
+  );
 });
 
 test('qs2_pollList validates the token shape', async function () {
@@ -130,6 +162,7 @@ test('qs2_verifyPowBegin surfaces server errors', async function () {
 test('qs2_verifyPowSolve solves with the real pure-JS solver', async function () {
   const rig = createRig();
   const router = makeRouter(rig);
+  await preparePow(rig, router);
   const res = await router.handle({
     type: 'qs2_verifyPowSolve',
     randomData: CHALLENGE.randomData,
@@ -157,6 +190,14 @@ test('qs2_verifyPowSolve rejects bad input and a missing solver', async function
     (await router.handle({ type: 'qs2_verifyPowSolve', randomData: 'ab', difficulty: 99 })).error,
     'invalid_pow_challenge',
   );
+  assert.equal(
+    (await router.handle({
+      type: 'qs2_verifyPowSolve',
+      randomData: CHALLENGE.randomData,
+      difficulty: CHALLENGE.difficulty,
+    })).error,
+    'invalid_pow_challenge',
+  );
   // Router built without the pow module (the bootstrap always passes it).
   const rig2 = createRig();
   const router2 = makeRouter(rig2, { pow: null });
@@ -169,20 +210,14 @@ test('qs2_verifyPowSolve rejects bad input and a missing solver', async function
 test('qs2_verifyPowComplete redeems and binds the device', async function () {
   const rig = createRig();
   const router = makeRouter(rig);
-  await seedPending(rig, router, function (call) {
-    if (call.url.indexOf('/v1/verify-pow/complete') >= 0) {
-      return { status: 200, body: { userId: 7, username: 'SomeUser' } };
-    }
-    if (call.url.indexOf('/v1/challenge') >= 0) {
-      return { status: 200, body: { token: TOKEN, expiresAt: rig.clock.now + 900000 } };
-    }
-    return { status: 200, body: {} };
+  const solved = await preparePow(rig, router, {
+    status: 200, body: { userId: 7, username: 'SomeUser' },
   });
   const res = await router.handle({
     type: 'qs2_verifyPowComplete',
     token: TOKEN,
     carrier: 'list_title',
-    pow: { id: CHALLENGE.id, nonce: '7', response: 'f'.repeat(64), elapsedTimeMs: 1234 },
+    pow: { id: CHALLENGE.id, nonce: solved.nonce, response: solved.response, elapsedTimeMs: 1234 },
   });
 
   assert.equal(res.ok, true);
@@ -190,7 +225,11 @@ test('qs2_verifyPowComplete redeems and binds the device', async function () {
   assert.equal(res.userId, 7);
   const completeCall = rig.fetchFn.calls.filter(function (c) { return c.url.indexOf('/v1/verify-pow/complete') >= 0; })[0];
   const sent = JSON.parse(completeCall.body);
-  assert.deepEqual(sent.pow, { id: CHALLENGE.id, nonce: '7', response: 'f'.repeat(64), elapsedTimeMs: 1234 });
+  assert.equal(sent.pow.id, CHALLENGE.id);
+  assert.equal(sent.pow.nonce, solved.nonce);
+  assert.equal(sent.pow.response, solved.response);
+  assert.ok(sent.pow.elapsedTimeMs >= 1);
+  assert.notEqual(sent.pow.elapsedTimeMs, 1234);
   assert.equal(sent.carrier, 'list_title');
   // Binding took: device stored, pending consumed.
   const pending = await rig.store.getPending();
@@ -202,14 +241,8 @@ test('qs2_verifyPowComplete redeems and binds the device', async function () {
 test('qs2_verifyPowComplete forwards server errors with retry-after', async function () {
   const rig = createRig();
   const router = makeRouter(rig);
-  await seedPending(rig, router, function (call) {
-    if (call.url.indexOf('/v1/verify-pow/complete') >= 0) {
-      return { status: 503, body: { error: 'anubis_blocked' }, headers: { 'retry-after': '5' } };
-    }
-    if (call.url.indexOf('/v1/challenge') >= 0) {
-      return { status: 200, body: { token: TOKEN, expiresAt: rig.clock.now + 900000 } };
-    }
-    return { status: 200, body: {} };
+  await preparePow(rig, router, {
+    status: 503, body: { error: 'anubis_blocked' }, headers: { 'retry-after': '5' },
   });
   const res = await router.handle({
     type: 'qs2_verifyPowComplete',
@@ -218,6 +251,54 @@ test('qs2_verifyPowComplete forwards server errors with retry-after', async func
   });
   assert.equal(res.ok, false);
   assert.equal(res.error, 'anubis_blocked');
+});
+
+test('persisted PoW binding survives a router restart and missing state is rejected', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  const solved = await preparePow(rig, router, {
+    status: 200, body: { userId: 7, username: 'SomeUser' },
+  });
+  const afterRestart = makeRouter(rig);
+  const completed = await afterRestart.handle({
+    type: 'qs2_verifyPowComplete',
+    token: TOKEN,
+    pow: { id: CHALLENGE.id, nonce: solved.nonce, response: solved.response, elapsedTimeMs: 999999 },
+  });
+  assert.equal(completed.ok, true);
+  const completeCall = rig.fetchFn.calls.filter(function (call) {
+    return call.url.indexOf('/v1/verify-pow/complete') >= 0;
+  })[0];
+  assert.notEqual(JSON.parse(completeCall.body).pow.elapsedTimeMs, 999999);
+
+  const rig2 = createRig();
+  const router2 = makeRouter(rig2);
+  await preparePow(rig2, router2);
+  await rig2.store.remove('bgd_qs2_issued_pow');
+  const restartedWithoutState = makeRouter(rig2);
+  const rejected = await restartedWithoutState.handle({
+    type: 'qs2_verifyPowComplete',
+    token: TOKEN,
+    pow: { id: CHALLENGE.id, nonce: '1', response: 'f'.repeat(64), elapsedTimeMs: 1 },
+  });
+  assert.deepEqual(rejected, { ok: false, error: 'invalid_pow_challenge' });
+});
+
+test('expired issued PoW challenges cannot be solved or completed', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  const solved = await preparePow(rig, router);
+  rig.clock.now += 5 * 60 * 1000 + 1;
+  assert.deepEqual(await router.handle({
+    type: 'qs2_verifyPowSolve',
+    randomData: CHALLENGE.randomData,
+    difficulty: CHALLENGE.difficulty,
+  }), { ok: false, error: 'invalid_pow_challenge' });
+  assert.deepEqual(await router.handle({
+    type: 'qs2_verifyPowComplete',
+    token: TOKEN,
+    pow: { id: CHALLENGE.id, nonce: solved.nonce, response: solved.response, elapsedTimeMs: 1 },
+  }), { ok: false, error: 'invalid_pow_challenge' });
 });
 
 test('the relayed trio rejects malformed pow bodies', async function () {

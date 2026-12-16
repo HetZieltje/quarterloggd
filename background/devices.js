@@ -32,6 +32,24 @@
       return !!(res && res.status === 401 && res.json &&
         (res.json.error === 'revoked_device' || res.json.error === 'unknown_device'));
     }
+    async function clearProofForDevice(device, knownProof) {
+      if (!device || typeof store.clearProof !== 'function') return;
+      const username = (knownProof && knownProof.username) || device.username;
+      if (!username) return;
+      const proof = knownProof || (typeof store.getProof === 'function' ? await store.getProof(username) : null);
+      if (proof && Number(proof.userId) === Number(device.userId) &&
+          (!proof.publicId || !device.publicId || proof.publicId === device.publicId)) {
+        await store.clearProof(username);
+      }
+    }
+    async function clearRevokedError() {
+      const settings = await store.getSettings();
+      if (settings.lastError === 'device_revoked' ||
+          settings.lastError === 'revoked_device' ||
+          settings.lastError === 'unknown_device') {
+        await store.setLastError(null);
+      }
+    }
     // Target resolution for disconnect/revoke: proof (for the signed-in
     // session name) -> active_scope -> legacy active_account -> surfaced
     // error. The session NAME alone never selects a device.
@@ -47,11 +65,11 @@
             if (found && found.sid) return { account: found.sid, proof: proof };
           }
           const devices = await store.listDevices();
-          const match = devices.filter(function (d) {
+          const matches = devices.filter(function (d) {
             return Number(d.userId) === Number(proof.userId) &&
               (!proof.publicId || !d.publicId || d.publicId === proof.publicId);
-          })[0];
-          if (match) return { account: match.account, proof: proof };
+          });
+          if (matches.length === 1) return { account: matches[0].account, proof: proof };
         }
       }
       if (typeof store.getActiveScope === 'function') {
@@ -69,26 +87,27 @@
       var account = resolved.account;
       if (!account) return { ok: false, error: 'not_bound' };
       var device = await store.getDevice(account);
-      if (device) {
-        var res = null;
-        try { res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(device.deviceId)); } catch (_) { res = null; }
-        if (!((res && res.ok) || alreadyDead(res))) {
-          var err = apiError(res, 'disconnect_revoke_failed');
-          await store.setLastError(err);
-          return { ok: false, error: err };
-        }
+      if (!device) return { ok: false, error: 'not_bound' };
+      var res = null;
+      try { res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(device.deviceId)); } catch (_) { res = null; }
+      if (!((res && res.ok) || alreadyDead(res))) {
+        var err = apiError(res, 'disconnect_revoke_failed');
+        await store.setLastError(err);
+        return { ok: false, error: err };
       }
-      await store.withPendingLock(async function () {
-        if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
-        else if (account) await store.clearDevice(account);
-        if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
-        await store.clearPending();
-      });
-      if (device && resolved.proof && typeof store.clearProof === 'function') {
-        var uname = resolved.proof.username || device.username;
-        if (uname) await store.clearProof(uname).catch(function () {});
+      try {
+        await store.withPendingLock(async function () {
+          await clearProofForDevice(device, resolved.proof);
+          if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
+          else await store.clearDevice(account);
+          if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
+          await store.clearPending();
+        });
+      } catch (_) {
+        await store.setLastError('local_cleanup_failed');
+        return { ok: false, error: 'local_cleanup_failed' };
       }
-      await store.setLastError(null);
+      await clearRevokedError();
       await engine.refreshMode();
       return { ok: true };
     }
@@ -106,14 +125,18 @@
         await store.setLastError(err);
         return { ok: false, error: err };
       }
-      if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
-      else { await store.clearDevice(account); if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null); }
-      if (device.username && typeof store.clearProof === 'function') {
-        var proof = null;
-        try { proof = await store.getProof(device.username); } catch (_) { proof = null; }
-        if (proof && Number(proof.userId) === Number(device.userId) && (!proof.publicId || !device.publicId || proof.publicId === device.publicId)) await store.clearProof(device.username).catch(function () {});
+      try {
+        await store.withPendingLock(async function () {
+          await clearProofForDevice(device);
+          if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
+          else await store.clearDevice(account);
+          if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
+        });
+      } catch (_) {
+        await store.setLastError('local_cleanup_failed');
+        return { ok: false, error: 'local_cleanup_failed' };
       }
-      await store.setLastError(null);
+      await clearRevokedError();
       await engine.refreshMode();
       return { ok: true };
     }
@@ -126,20 +149,24 @@
       if (!device) return { ok: false, error: 'not_bound' };
       var res;
       try { res = await engine.signedRequest(device, 'DELETE', '/v1/account'); } catch (_) { res = null; }
-      if (!((res && res.ok) || alreadyDead(res))) {
-        var err = apiError(res, 'delete_account_failed');
+      if (!(res && res.ok)) {
+        var err = alreadyDead(res) ? 'device_already_revoked_rebind_to_delete_account' : apiError(res, 'delete_account_failed');
         await store.setLastError(err);
         return { ok: false, error: err };
       }
-      await store.withPendingLock(async function () {
-        if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
-        else await store.clearDevice(account);
-        if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
-        await store.clearPending();
-      });
-      var uname = (proof && proof.username) || device.username;
-      if (uname && typeof store.clearProof === 'function') await store.clearProof(uname).catch(function () {});
-      await store.setLastError(null);
+      try {
+        await store.withPendingLock(async function () {
+          await clearProofForDevice(device, proof);
+          if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
+          else await store.clearDevice(account);
+          if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
+          await store.clearPending();
+        });
+      } catch (_) {
+        await store.setLastError('local_cleanup_failed');
+        return { ok: false, error: 'local_cleanup_failed' };
+      }
+      await clearRevokedError();
       await engine.refreshMode();
       return { ok: true };
     }

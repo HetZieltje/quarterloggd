@@ -117,8 +117,8 @@ test('an invisible list after POLL_MAX polls escalates to the relayed Read B', a
   assert.ok(pow.elapsedTimeMs >= 1);
 });
 
-test('username_changed and rate_limited from Read A are terminal', async function () {
-  for (const error of ['username_changed', 'rate_limited']) {
+test('known terminal Read A verdicts do not enter the PoW path', async function () {
+  for (const error of ['username_changed', 'rate_limited', 'challenge_superseded', 'pubkey_mismatch', 'invalid_token']) {
     const timers = createFakeTimers();
     const { deps, calls } = makeDeps({
       pollList: async function () { return { ok: true, visible: true }; },
@@ -129,6 +129,52 @@ test('username_changed and rate_limited from Read A are terminal', async functio
     assert.deepEqual(run, { ok: false, error: error });
     assert.equal(calls.powBegin.length, 0);
   }
+});
+
+test('Read A rate-limit wait information is retained for the caller', async function () {
+  const timers = createFakeTimers();
+  const { deps, calls } = makeDeps({
+    pollList: async function () { return { ok: true, visible: true }; },
+    verify: async function () {
+      calls.verify.push({ token: TOKEN, carrier: 'list_title' });
+      return { ok: false, error: 'rate_limited', retryAfterSeconds: 120 };
+    },
+  });
+  const connect = QS2Connect.createConnect(Object.assign({
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+  }, deps));
+  assert.deepEqual(await settle(connect.runListConnect({ token: TOKEN }), timers), {
+    ok: false, error: 'rate_limited', retryAfterSeconds: 120,
+  });
+  assert.equal(calls.powBegin.length, 0);
+});
+
+test('all poll failures stop before PoW, while a partial poll failure can still progress', async function () {
+  const timers = createFakeTimers();
+  const failed = makeDeps({
+    pollList: async function () { return { ok: false, error: 'http_503' }; },
+  });
+  const connect = QS2Connect.createConnect(Object.assign({
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+  }, failed.deps));
+  assert.deepEqual(await settle(connect.runListConnect({ token: TOKEN }), timers),
+    { ok: false, error: 'fetch_unavailable' });
+  assert.equal(failed.calls.powBegin.length, 0);
+
+  const timers2 = createFakeTimers();
+  let polls = 0;
+  const partial = makeDeps({
+    pollList: async function () {
+      polls += 1;
+      return polls === 1 ? { ok: false, error: 'http_503' } : { ok: true, visible: false };
+    },
+  });
+  const connect2 = QS2Connect.createConnect(Object.assign({
+    setTimeout: timers2.setTimeout, clearTimeout: timers2.clearTimeout,
+  }, partial.deps));
+  const run = await settle(connect2.runListConnect({ token: TOKEN }), timers2);
+  assert.equal(run.ok, true);
+  assert.equal(partial.calls.powBegin.length, 1);
 });
 
 test('anubis_blocked re-begins after the retry wait and succeeds on a later attempt', async function () {
@@ -174,8 +220,40 @@ test('anubis_blocked on every attempt exhausts the retry cap and fails loudly', 
   const connect = QS2Connect.createConnect(Object.assign({ setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout }, deps));
   const run = await settle(connect.runListConnect({ token: TOKEN }), timers);
 
-  assert.deepEqual(run, { ok: false, error: 'anubis_blocked' });
+  assert.deepEqual(run, { ok: false, error: 'anubis_blocked', retryAfterSeconds: 5 });
   assert.equal(calls.powBegin.length, QS2Connect.POW_ATTEMPT_MAX);
+});
+
+test('rate_limited retries with server wait floors on begin and complete', async function () {
+  const timers = createFakeTimers();
+  const waits = [];
+  let begins = 0;
+  const { deps, calls } = makeDeps({
+    powBegin: async function (token, carrier) {
+      begins += 1;
+      calls.powBegin.push({ token: token, carrier: carrier });
+      if (begins === 1) return { ok: false, error: 'rate_limited', retryAfterMs: 12000 };
+      return { ok: true, challenge: { id: 'ch_' + begins, randomData: 'ab'.repeat(64), difficulty: 2 } };
+    },
+    powComplete: async function (token, carrier, pow) {
+      calls.powComplete.push({ token: token, carrier: carrier, pow: pow });
+      if (calls.powComplete.length === 1) return { ok: false, error: 'rate_limited', retryAfterMs: 9000 };
+      return { ok: true, username: 'Someone' };
+    },
+  });
+  const rawSetTimeout = timers.setTimeout;
+  const connect = QS2Connect.createConnect(Object.assign({
+    setTimeout: function (fn, ms) {
+      if (ms >= QS2Connect.POW_RETRY_MIN_MS) waits.push(ms);
+      return rawSetTimeout(fn, ms);
+    },
+    clearTimeout: timers.clearTimeout,
+  }, deps));
+  const run = await settle(connect.runListConnect({ token: TOKEN }), timers);
+  assert.deepEqual(run, { ok: true, username: 'Someone', via: 'read_b' });
+  assert.deepEqual(waits, [12000, 9000]);
+  assert.equal(calls.powBegin.length, 3);
+  assert.equal(calls.powComplete.length, 2);
 });
 
 test('anubis_not_required on begin falls back to the plain read and takes its verdict', async function () {

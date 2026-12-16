@@ -51,21 +51,31 @@
   }
 
   /* User-facing text for a raw server/extension error code; null when the
-   * caller should fall back to its own wording (with the raw code). opts:
+   * caller should use its plain fallback wording. opts:
    * { carrier: 'list'|'bio', hasToken: bool, retryAfterSeconds }.
    */
   function friendlyError(error, retryAfterSeconds, opts) {
     var code = String(error || '');
     if (!code) return null;
     var o = opts || {};
+    if (code.indexOf('identity_') === 0 || code.indexOf('indexeddb_') === 0) {
+      return 'Quarterloggd could not read this computer\u2019s sync setup. Reload the extension and try again. Your ratings stay saved on this computer.';
+    }
+    if (code === 'verify_failed') return 'The check could not finish. Check your connection, then try again.';
     if (code === 'rate_limited') {
       var mins = retryAfterSeconds > 0 ? Math.max(1, Math.round(retryAfterSeconds / 60)) : null;
       return 'The server is limiting new codes right now' + (mins ? '. Try again in about ' + mins + ' minutes.' : '. Try again in a moment.') + (o.hasToken ? ' Your code is still valid: use it as the list title, then check.' : '');
     }
-    if (code === 'challenges_outstanding') return 'An older code for this username is still active. It expires within 15 minutes; wait for it to expire, then get a new code.';
+    if (code === 'device_rate_limited' || code === 'too_many_reads' || code === 'too_many_usernames' || code === 'batch_too_large') {
+      var wait = retryAfterSeconds > 0 ? ' Try again in about ' + (Math.max(1, Math.round(retryAfterSeconds / 60))) + ' minutes.' : ' Try again in a moment.';
+      return 'The server is limiting sync requests right now.' + wait;
+    }
+    if (code === 'unverified_account') return 'This account has not finished checking yet. Finish setting up sync for this account and try again.';
+    if (code === 'user_cap') return 'This account has reached the sync server limit. Wait a moment, then try again.';
+    if (code === 'invalid_stars') return 'One of the ratings could not be sent. Reload the extension and try again.';
     if (code === 'challenge_expired' || code === 'no_pending_challenge') return 'This code has expired or was already used. Get a new code and try again.';
     if (code === 'invalid_token') return 'That code is not valid. Get a new code and try again.';
-    if (code === 'invalid_username') return 'Enter a valid Backloggd username (letters, digits, _ or -, up to 32 characters).';
+    if (code === 'invalid_username') return 'Enter a valid Backloggd username (letters, numbers, underscore or hyphen, up to 32 characters).';
     if (code === 'username_changed') return 'The username changed during the check. Enter your current username and get a new code.';
     if (code === 'token_not_found') return 'The server cannot see a public list with this code as its title yet. Check that the list is public and the title matches the code exactly, then try again.';
     if (code === 'anubis_blocked') return 'Backloggd is blocking checks right now. Wait a few minutes and try again.' + (o.hasToken ? ' Your code stays valid until it expires.' : '');

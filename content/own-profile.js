@@ -4004,19 +4004,23 @@
   // harness, and attributes are shared across worlds by definition. Deduped by
   // reqId in case both channels deliver.
   const handledBridgeReq = new Set();
+  const bridgeReqNonces = new Map();
   function handleBridgeRequest(d) {
     if (!d || d.__bgdQSReq !== true) return;
     const rid = String(d.reqId);
     if (!/^\d+$/.test(rid)) return;
     // v1.11.7: a cancel is a LATE notice for a reqId we already handled - route
-    // it BEFORE the dedupe, or the Race#10 suppression is never armed on timeout.
+    // it before dedupe only when its protocol and nonce match that request.
     if (d.op === 'cancel') {
+      if (d.proto !== BRIDGE_PROTOCOL || typeof d.nonce !== 'string' || !d.nonce ||
+          bridgeReqNonces.get(rid) !== d.nonce) return;
       cancelledReqIds.set(rid, Date.now()); // never prune: forgetting reopens the late-restamp window
       try { document.documentElement.removeAttribute('data-qs-resp-' + rid); } catch (_) {}
       return;
     }
     if (handledBridgeReq.has(rid)) return;
     handledBridgeReq.add(rid);
+    bridgeReqNonces.set(rid, typeof d.nonce === 'string' ? d.nonce : null);
     // Never prune: a pruned id would let a very late duplicate replay a harness-only mutating op.
     const { op, gameId } = d;
     // Both request channels are page-writable, so mutating/storage ops exist
@@ -4052,8 +4056,7 @@
     } else {
       let result = null;
       try {
-        if (op === 'state') result = state.has(gameId) ? { ...state.get(gameId) } : null;
-        else if (op === 'all') result = harness ? [...state.entries()].map(([k, v]) => [k, { ...v }]) : 'error: forbidden';
+        if (op === 'all') result = harness ? [...state.entries()].map(([k, v]) => [k, { ...v }]) : 'error: forbidden';
         // v2.6 spike diagnostics: the resolved scope and the alias projection.
         // Read-only and harness-only, like `all`.
         else if (op === 'scope') result = harness ? {
@@ -4064,7 +4067,6 @@
           // diagnostics for the §6h spike: the scope-keyed row cache
           staticRow4001: staticRowStars.has('4001') ? staticRowStars.get('4001') : 'absent',
         } : 'error: forbidden';
-        else if (op === 'preview') result = previews.has(gameId) ? previews.get(gameId) : null;
         else if (op === 'scan') { scan(); result = 'ok'; }
         // test/debug hook: re-run a game's init decision path (storage restore +
         // stale revalidation) without a page reload — used by the CDP suite to

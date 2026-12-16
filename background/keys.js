@@ -39,10 +39,10 @@
     showOthers: true,
     shareEnabled: true,
     verboseDebug: false,
+    // Legacy display fallback only; per-account lastpull_ keys drive sync.
     lastPullAt: 0,
     lastError: null,
-    // The API origin is deploy-time configuration; localhost is the dev default
-    // (manifest host_permissions documents the same value).
+    // The shipped default is the workers.dev origin; loopback is permitted for development.
     serverUrl: DEFAULT_SERVER_URL,
   });
 
@@ -85,6 +85,8 @@
     if (typeof raw.showOthers === 'boolean') s.showOthers = raw.showOthers;
     if (typeof raw.shareEnabled === 'boolean') s.shareEnabled = raw.shareEnabled;
     if (typeof raw.verboseDebug === 'boolean') s.verboseDebug = raw.verboseDebug;
+    // Keep the legacy display fallback for rollback compatibility. Sync
+    // watermarks are stored per account and never read from this setting.
     if (Number.isFinite(raw.lastPullAt) && raw.lastPullAt > 0) s.lastPullAt = raw.lastPullAt;
     if (raw.lastError === null || typeof raw.lastError === 'string') s.lastError = raw.lastError;
     if (isAllowedServerUrl(raw.serverUrl)) {
@@ -105,6 +107,7 @@
   }
   function metaKey(account, gameId) { return PREFIX + 'meta_' + account + '_' + gameId; }
   function queueKey(account) { return PREFIX + 'queue_' + account; }
+  function invalidQueueKey(account) { return PREFIX + 'invalid_queue_' + account; }
   function devKey(account) { return PREFIX + 'dev_' + account; }
   function migratedKey(account) { return PREFIX + 'migrated_' + account; }
   function applyKey(account) { return PREFIX + 'apply_' + account; }
@@ -130,14 +133,16 @@
   const REUSE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   const PROOF_READ_TTL_MS = 15 * 60 * 1000;
   const PROOF_DEVICE_TTL_MS = 60 * 1000;
+  // Reserved for tests and legacy merge cleanup; production no longer schedules combine GC.
   const COMBINE_GC_MS = 24 * 60 * 60 * 1000;
   const ACTIVE_SCOPE_KEY = PREFIX + 'active_scope';
   const SCOPE_BOOT_KEY = PREFIX + 'scope_boot';
-  const COMBINE_PLAN_KEY = PREFIX + 'combine_plan';
   const SCOPE_PREFIX = PREFIX + 'scope_';
   const UID_PREFIX = PREFIX + 'uid_';
   const PUB_PREFIX = PREFIX + 'pub_';
   const PROOF_PREFIX = PREFIX + 'proof_';
+  /* ---------------- legacy cleanup keys; repair may delete, never write ---------------- */
+  const COMBINE_PLAN_KEY = PREFIX + 'combine_plan';
   const RETIRED_PREFIX = PREFIX + 'retired_';
   const MERGE_PREFIX = PREFIX + 'merge_';
 
@@ -187,6 +192,7 @@
   function uidKey(userId) { return UID_PREFIX + userId; }
   function pubKey(publicId) { return PUB_PREFIX + publicId; }
   function proofKey(nk) { return PROOF_PREFIX + nk; }
+  // Legacy cleanup builders only; current registry code never creates these.
   function retiredKey(deviceId) { return RETIRED_PREFIX + deviceId; }
   function mergeKey(srcSid) { return MERGE_PREFIX + srcSid; }
   function isRegistryKey(key) {
@@ -241,6 +247,7 @@
     }
     const whole = [
       [PREFIX + 'queue_', 'queue'],
+      [PREFIX + 'invalid_queue_', 'invalid_queue'],
       [PREFIX + 'dev_', 'dev'],
       [PREFIX + 'migrated_', 'migrated'],
       [PREFIX + 'apply_', 'apply'],
@@ -274,6 +281,7 @@
     logKey: logKey,
     metaKey: metaKey,
     queueKey: queueKey,
+    invalidQueueKey: invalidQueueKey,
     devKey: devKey,
     migratedKey: migratedKey,
     applyKey: applyKey,

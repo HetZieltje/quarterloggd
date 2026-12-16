@@ -27,6 +27,18 @@
 
 * { box-sizing: border-box; }
 
+.pp-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 body {
   margin: 0;
   width: 320px;
@@ -36,8 +48,8 @@ body {
   background-image: none;
 }
 
-.popup { padding: 10px 12px 8px; }
-.popup :last-child, .popup > :has(+ .hidden) { margin-bottom: 0; }
+.popup { padding: 12px; }
+.popup :last-child, .popup :has(+ .hidden) { margin-bottom: 0; }
 
 .pp-header {
   display: flex;
@@ -52,7 +64,6 @@ body {
   display: flex;
   gap: 8px;
 }
-.pp-mode .pp-seg,
 .pp-seg {
   flex: 1;
   padding: var(--space-3);
@@ -64,7 +75,7 @@ body {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.pp-seg.on, .pp-seg[aria-pressed="true"] {
+.pp-seg[aria-pressed="true"] {
   background: var(--pp-accent-soft);
   color: var(--pp-accent-bright);
   border-color: var(--pp-accent);
@@ -171,6 +182,13 @@ body {
   align-items: center;
   margin-bottom: 8px;
 }
+.pp-username-label {
+  display: block;
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pp-text);
+}
 .pp-row input[type="text"],
 input[type="text"] {
   flex: 1;
@@ -192,7 +210,6 @@ input[type="text"] {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
-button.small { padding: var(--space-2); }
 .pp-row button {
   color: #fff;
   background: var(--pp-accent);
@@ -248,7 +265,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .pp-link {
   align-self: flex-start;
-  padding: 0;
+  padding: 4px 0;
+  min-height: 24px;
   font: inherit;
   font-size: 12px;
   color: var(--pp-accent-bright);
@@ -257,33 +275,29 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   cursor: pointer;
   text-decoration: underline;
 }
-.pp-note { font-size: 11px; color: var(--pp-muted); }
-
 .hidden { display: none !important; }
 
 /* Hover detail: tooltips carry the explanation, buttons carry only the label. */
 [data-tip] { position: relative; }
-[data-tip]:hover::after, [data-tip]:focus-visible::after, [data-tip]:focus-within::after {
+[data-tip]:hover::after, [data-tip]:focus-visible::after {
   content: attr(data-tip);
   position: absolute; left: 0; top: calc(100% + 6px); z-index: 5;
-  width: max-content; max-width: 300px; padding: 8px 10px;
+  width: max-content; max-width: min(300px, calc(100vw - 24px)); padding: var(--space-2);
   color: var(--muted); font-size: var(--text-sm); font-weight: 400; line-height: 1.45; text-align: left;
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
   box-shadow: 0 8px 20px rgba(0, 0, 0, .35); pointer-events: none;
 }
-[data-tip-align~="right"]:hover::after, [data-tip-align~="right"]:focus-visible::after, [data-tip-align~="right"]:focus-within::after { left: auto; right: 0; }
-[data-tip-align~="up"]:hover::after, [data-tip-align~="up"]:focus-visible::after, [data-tip-align~="up"]:focus-within::after { top: auto; bottom: calc(100% + 6px); }
+[data-tip-align~="right"]:hover::after, [data-tip-align~="right"]:focus-visible::after { left: auto; right: 0; }
+[data-tip-align~="up"]:hover::after, [data-tip-align~="up"]:focus-visible::after { top: auto; bottom: calc(100% + 6px); }
 
 /* Focus rings only on keyboard focus. */
+input[type="text"]:focus { outline: none; }
 .pp-seg:focus-visible,
 button:focus-visible,
 a:focus-visible,
 summary:focus-visible,
 [tabindex]:focus-visible,
-select:focus-visible,
 input[type="text"]:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
-select:focus, input[type="text"]:focus { outline: none; }
-.pp-mode .pp-seg:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }

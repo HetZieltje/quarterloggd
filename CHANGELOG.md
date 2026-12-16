@@ -2,6 +2,20 @@
 
 ### Changed
 
+- (2.8.1) The all-ember megaswarm fix wave: every audit finding across
+  the whole codebase is fixed. The settings page and popup are rebuilt
+  with plain language, pill switches, and consolidated account lists.
+  Sync semantics are tightened: turning off sync and removing a computer
+  clear the local binding only after the server confirms; the parked
+  queue, the unfinished-merge journals and the combine controls are gone;
+  two local accounts that resolve to the same server account now merge
+  silently in the background with newer-rating-wins. The rating histogram
+  now uses the site's own column flex model, so the graph fills the
+  bottom axis and scales with the widget at every window width while
+  every seam keeps the stock 2 px spacing. Vocabulary throughout: computer
+  instead of browser or device, set up sync instead of connect, code
+  instead of challenge or token, check instead of verify.
+
 - (2.8.0) The settings page and the popup are rebuilt in plain language:
   the page now runs header, Your ratings, Set up sync, What other people
   see, Your accounts, Advanced, footer; binary states are pill switches;

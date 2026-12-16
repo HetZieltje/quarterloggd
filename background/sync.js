@@ -5,8 +5,9 @@
 //
 // The MV3 service worker is the single arbiter: this engine owns the queue, all
 // signing and all server I/O. It is driven by chrome.storage.onChanged events
-// (capture stars keys), a 2 s debounce, a dirty-flag re-drain loop after pushes, and
-// a chrome.alarms periodic pull. All HTTP goes through fetchJson().
+// (capture stars keys), a 2 s debounce, a dirty-flag re-drain loop after pushes,
+// and a chrome.alarms periodic pull. Pull, push, merge and share errors surface
+// through lastError; RETRY_ALARM durably shadows the in-memory retry timers.
 //
 // v2.4.0 session-follow: when a browser session was reported (content script
 // -> bgd_qs2_session), it decides which device binding drives sync - only the
@@ -55,9 +56,9 @@
     else value = headers['Retry-After'] || headers['retry-after'];
     if (value === null || value === undefined) return 0;
     const text = String(value).trim();
-    if (/^\d+$/.test(text)) return Number(text) * 1000;
+    if (/^\d+$/.test(text)) return Math.min(BACKOFF_MAX_MS, Number(text) * 1000);
     const at = Date.parse(text);
-    return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0;
+    return Number.isFinite(at) ? Math.min(BACKOFF_MAX_MS, Math.max(0, at - Date.now())) : 0;
   }
 
   // The ONE HTTP entry point: every request in the extension goes through it,
@@ -76,6 +77,7 @@
       const res = await fetchFn(url, {
         method: o.method || 'GET',
         headers: o.headers || {},
+        credentials: 'omit',
         body: o.body === undefined || o.body === '' ? undefined : o.body,
         signal: controller ? controller.signal : undefined,
       });
@@ -189,7 +191,8 @@
 
     let state = 'disabled';
     let debounceTimer = null;
-    let retryTimer = null;
+    let retryTimerPull = null;
+    let retryTimerPush = null;
     // Pull and push keep independent backoff counters: a successful push must
     // not reset a failing pull's backoff (or the reverse).
     const attempts = { pull: 0, push: 0 };
@@ -260,10 +263,13 @@
       return Math.max(BACKOFF_BASE_MS, Math.min(BACKOFF_MAX_MS, delay));
     }
 
-    function scheduleRetry(delayMs) {
-      if (retryTimer) clearTimer(retryTimer);
-      retryTimer = setTimer(function () {
-        retryTimer = null;
+    function scheduleRetry(delayMs, kind) {
+      const slot = kind === 'push' ? 'push' : 'pull';
+      const timer = slot === 'push' ? retryTimerPush : retryTimerPull;
+      if (timer) clearTimer(timer);
+      const scheduled = setTimer(function () {
+        if (slot === 'push') retryTimerPush = null;
+        else retryTimerPull = null;
         // Returning the promise is ignored by real timers but lets the unit
         // tests await the whole retry cycle. Re-arm the durable shadow after
         // the retry so a stale RETRY_ALARM cannot run the cycle a second time.
@@ -271,6 +277,8 @@
           return ensureRetryAlarm();
         });
       }, delayMs);
+      if (slot === 'push') retryTimerPush = scheduled;
+      else retryTimerPull = scheduled;
     }
 
     // Per-entry push backoff: 1 s, 2 s, 4 s ... capped at BACKOFF_MAX_MS.
@@ -386,9 +394,19 @@
 
     async function handleRevokedDevice(dev) {
       if (!dev || !dev.account) return;
-      await store.clearDevice(dev.account);
-      const active = await store.getActiveAccount();
-      if (active === dev.account) await store.setActiveAccount(null);
+      await store.withPendingLock(async function () {
+        if (dev.username && typeof store.getProof === 'function' && typeof store.clearProof === 'function') {
+          const proof = await store.getProof(dev.username);
+          if (proof && Number(proof.userId) === Number(dev.userId) &&
+              (!proof.publicId || !dev.publicId || proof.publicId === dev.publicId)) {
+            await store.clearProof(dev.username);
+          }
+        }
+        if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(dev.account);
+        else await store.clearDevice(dev.account);
+        if ((await store.getActiveAccount()) === dev.account) await store.setActiveAccount(null);
+        if (typeof store.clearPending === 'function') await store.clearPending();
+      });
       await store.setLastError('device_revoked');
       await refreshState();
     }
@@ -398,7 +416,8 @@
     function disableSync() {
       syncEpoch++; // in-flight pull/drain loops see this and abort
       if (debounceTimer) { clearTimer(debounceTimer); debounceTimer = null; }
-      if (retryTimer) { clearTimer(retryTimer); retryTimer = null; }
+      if (retryTimerPull) { clearTimer(retryTimerPull); retryTimerPull = null; }
+      if (retryTimerPush) { clearTimer(retryTimerPush); retryTimerPush = null; }
       drainRequested = false;
       attempts.pull = 0;
       attempts.push = 0;
@@ -456,16 +475,18 @@
       const active = target ? target.account : await store.getActiveAccount();
       let migratedNow = false;
       let migrationFailed = false;
+      let revokedDuringMigration = false;
       if (active) {
         const migration = await migrateIfNeeded(active);
         migratedNow = !!(migration && migration.ok);
         migrationFailed = !!(migration && migration.ok === false);
+        revokedDuringMigration = !!(migration && migration.revoked);
       }
       // migrateIfNeeded already did a full pull and merged it; pulling again
       // immediately would just repeat the same request. A FAILED migration
       // already armed its backoff: an immediate pull would bypass it.
       if (!migratedNow && !migrationFailed) await pull();
-      scheduleDrain(0);
+      if (!revokedDuringMigration) scheduleDrain(0);
     }
 
     async function start() {
@@ -591,6 +612,7 @@
       return fetchJson(serverUrl, path, {
         method: method,
         headers: headers,
+        credentials: 'omit',
         body: body,
         fetchImpl: fetchImpl,
       });
@@ -613,7 +635,12 @@
         const path = '/v1/ratings' + (qs.length ? '?' + qs.join('&') : '');
         const res = await signedRequest(dev, 'GET', path);
         if (!res.ok) return { ok: false, res: res };
-        const page = res.json || {};
+        const page = res.json;
+        if (!page || typeof page !== 'object' || Array.isArray(page) ||
+            (page.ratings !== undefined && !Array.isArray(page.ratings)) ||
+            (page.more && !Array.isArray(page.ratings))) {
+          return { ok: false, reason: 'ratings_guard' };
+        }
         if (Array.isArray(page.ratings)) records.push.apply(records, page.ratings);
         // serverNow anchors the next since= on the SERVER clock; the client
         // clock must never mix in. Anchor on the FIRST page: pages are ordered
@@ -661,7 +688,13 @@
         // pull. Falls back to per-record reads when no ctx is supplied
         // (migration path). Cache is updated on apply/requeue below.
         const meta = ctx && ctx.metas ? (ctx.metas[gameId] || null) : await store.getMeta(dev.account, gameId);
-        if (isNewer({ updatedAt: updatedAt, deviceId: deviceId }, meta)) {
+        let tieDiffers = false;
+        if (meta && updatedAt === meta.updatedAt && deviceId === String(meta.deviceId || '')) {
+          const raw = ctx && ctx.stars ? ctx.stars[gameId] : await store.getStars(dev.account, gameId);
+          const localStars = raw === undefined || raw === null ? 0 : validStars(raw);
+          tieDiffers = localStars !== null && localStars !== stars;
+        }
+        if (isNewer({ updatedAt: updatedAt, deviceId: deviceId }, meta) || tieDiffers) {
           const appliedMeta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: now() };
           await store.apply(dev.account, gameId, stars, appliedMeta);
           if (ctx && ctx.metas) ctx.metas[gameId] = appliedMeta;
@@ -686,7 +719,10 @@
                 updatedAt: meta.updatedAt,
                 deviceId: meta.deviceId || null,
               }, QUEUE_CAP);
-              if (!queued.ok) await store.setLastError('queue_full');
+              if (!queued.ok) {
+                await store.setLastError('queue_full');
+                return { applied: false, queueFull: true };
+              }
               else if (ctx && ctx.queue) ctx.queue[gameId] = { stars: localStars, updatedAt: meta.updatedAt, deviceId: meta.deviceId || null };
             }
           }
@@ -713,6 +749,9 @@
         let devices = elig.devices;
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let revokedAny = false;
+        let pullFailed = false;
+        let pullFailure = null;
+        let pullErrorRaised = false;
         for (const dev of devices) {
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           setState('pulling');
@@ -733,8 +772,14 @@
               // Truncated pull: keep the old watermark so the next pull retries
               // from a safe point, and surface the condition.
               await store.setLastError('ratings_guard');
+              pullErrorRaised = true;
+              pullFailed = true;
               setState('error');
-              scheduleRetry(nextBackoff('pull'));
+              const delay = nextBackoff('pull');
+              scheduleRetry(delay, 'pull');
+              ensureRetryAlarm(now() + delay).catch(function (err) {
+                return recordError(err, 'retry_alarm_failed');
+              });
             } else if (isRevokedAuth(page.res)) {
               // Dead device: clear the binding and degrade, but keep pulling
               // the remaining bound accounts in this run.
@@ -742,20 +787,31 @@
               await handleRevokedDevice(dev);
               continue;
             } else {
-              await fail(page.res, 'pull_failed');
+              pullFailed = true;
+              if (!pullFailure) pullFailure = { res: page.res, fallback: 'pull_failed' };
+              if (!elig.legacy) {
+                await fail(page.res, 'pull_failed', 'pull');
+                return { ok: false };
+              }
+              continue;
             }
-            return { ok: false };
+            continue;
           }
           const serverNow = Number(page.serverNow);
           setState('merging');
           const mergeCtx = (typeof store.listMeta === 'function' && typeof store.listStars === 'function')
             ? { metas: await store.listMeta(dev.account), stars: await store.listStars(dev.account), queue: await store.getQueue(dev.account) }
             : null;
+          let mergeQueueFull = false;
           for (const rec of page.records) {
             // Re-check inside the merge: disabling sync must stop applying
             // the rest of a 100k-record pull, not just the next page.
             if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
-            await mergeRecord(dev, rec, mergeCtx);
+            const merged = await mergeRecord(dev, rec, mergeCtx);
+            if (merged && merged.queueFull) {
+              mergeQueueFull = true;
+              pullErrorRaised = true;
+            }
           }
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           // Never advance the server watermark on the client clock: a client
@@ -768,12 +824,19 @@
             ? serverNow
             : lastPull.serverAt;
           await store.setLastPullMeta(dev.account, watermark, now());
-          await store.setLastError(null);
+          if (mergeQueueFull) await requeueUnpushed(dev.account);
+          const currentError = (await store.getSettings()).lastError;
+          if (!pullErrorRaised && !revokedAny && !pullFailed &&
+              currentError !== 'queue_full' && currentError !== 'device_revoked') {
+            await store.setLastError(null);
+          }
           attempts.pull = 0;
         }
+        if (pullFailure) await fail(pullFailure.res, pullFailure.fallback, 'pull');
         if (revokedAny) await refreshState();
+        else if (pullFailed || pullErrorRaised) setState('error');
         else setState('idle');
-        return { ok: true };
+        return { ok: !pullFailed };
       } catch (err) {
         await failError(err);
         return { ok: false };
@@ -883,6 +946,10 @@
       const server = await fetchAllRatings(dev, null, epoch);
       if (!server.ok) {
         if (server.reason === 'disabled') return { ok: false, skipped: 'disabled' };
+        if (isRevokedAuth(server.res)) {
+          await handleRevokedDevice(dev);
+          return { ok: false, revoked: true };
+        }
         await fail(server.res, 'migration_pull_failed');
         return { ok: false };
       }
@@ -952,14 +1019,25 @@
       await store.setLastError(msg);
       setState('error');
       let delay = nextBackoff(kind);
-      if (res && res.status === 429 && res.retryAfterMs > 0) delay = Math.max(delay, res.retryAfterMs);
-      scheduleRetry(delay);
+      if (res && res.status === 429 && res.retryAfterMs > 0) {
+        delay = Math.max(delay, Math.min(BACKOFF_MAX_MS, res.retryAfterMs));
+      }
+      const retryKind = kind === 'push' ? 'push' : 'pull';
+      scheduleRetry(delay, retryKind);
+      ensureRetryAlarm(now() + delay).catch(function (err) {
+        return recordError(err, 'retry_alarm_failed');
+      });
     }
 
     async function failError(err, kind) {
       await store.setLastError(String(err && err.message || err || 'sync_failed'));
       setState('error');
-      scheduleRetry(nextBackoff(kind));
+      const retryKind = kind === 'push' ? 'push' : 'pull';
+      const delay = nextBackoff(retryKind);
+      scheduleRetry(delay, retryKind);
+      ensureRetryAlarm(now() + delay).catch(function (alarmErr) {
+        return recordError(alarmErr, 'retry_alarm_failed');
+      });
     }
 
     async function drain() { try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.drain.start', {}); } catch (_) {}
@@ -977,10 +1055,10 @@
         const session = elig.session;
         if (session && !session.signedIn) { setState('signed_out'); return { skipped: 'signed_out' }; }
         let devices = elig.devices;
-        if (session && session.signedIn && !devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let nextRetryAt = 0;
         const revokedAccounts = new Set();
+        const rejectionReasons = new Set();
         for (;;) {
           // Mode re-checks INSIDE the loop: disableSync() while a POST is in
           // flight must stop the NEXT POST from going out (the in-flight
@@ -1070,6 +1148,7 @@
                 return;
               }
               reasons.add(reason);
+              rejectionReasons.add(reason);
               const attempts = (Number(e.attempts) || 0) + 1;
               if (attempts >= PUSH_MAX_ATTEMPTS) {
                 // Bounded retries: keep the entry (block-never-drop) but stop
@@ -1081,6 +1160,7 @@
                 retries.push({ gameId: gameId, entry: snapshot, patch: { attempts: attempts, retryAt: retryAt, lastError: reason } });
               }
             });
+            if (retries.length) await store.updateQueueEntries(dev.account, retries);
             const removed = await store.removeQueueEntries(dev.account, done);
             // Stamp syncedAt for accepted entries whose meta still matches
             // the pushed snapshot: this is the discriminator the
@@ -1115,13 +1195,7 @@
                 }
               }
             }
-            if (retries.length) await store.updateQueueEntries(dev.account, retries);
-            if (reasons.size) {
-              await store.setLastError('push_rejected: ' + Array.from(reasons).join(', '));
-            } else {
-              attempts.push = 0;
-              await store.setLastError(null);
-            }
+            if (!reasons.size) attempts.push = 0;
             if (removed.removed > 0) pushedAny = true;
           }
           if (!pushedAny) break;
@@ -1138,10 +1212,36 @@
           if (!remaining) break;
         }
         if (nextRetryAt) {
-          scheduleRetry(Math.max(0, nextRetryAt - now()));
+          scheduleRetry(Math.max(0, nextRetryAt - now()), 'push');
           // Durable shadow: if MV3 kills the SW before the in-memory timer
           // runs, the alarm still fires at (about) the same moment.
           ensureRetryAlarm(nextRetryAt, devices).catch(function (err) { return recordError(err, 'retry_alarm_failed'); });
+        }
+        let deadReasons = new Set();
+        for (const dev of devices) {
+          const q = await store.getQueue(dev.account);
+          Object.keys(q).forEach(function (id) {
+            const entry = q[id];
+            if (entry && entry.dead) deadReasons.add(String(entry.lastError || 'rejected'));
+          });
+        }
+        const rejectionError = rejectionReasons.size
+          ? 'push_rejected: ' + Array.from(rejectionReasons).join(', ')
+          : (deadReasons.size ? 'push_rejected: ' + Array.from(deadReasons).join(', ') : null);
+        const existingError = (await store.getSettings()).lastError;
+        let queueFullRemains = false;
+        if (!revokedAccounts.size && !rejectionError && existingError === 'queue_full') {
+          for (const dev of devices) {
+            const result = await requeueUnpushed(dev.account);
+            if (result && (result.reason === 'queue_full' || result.ok === false)) queueFullRemains = true;
+          }
+        }
+        if (revokedAccounts.size) {
+          await store.setLastError(rejectionError ? 'device_revoked; ' + rejectionError : 'device_revoked');
+        } else if (rejectionError) {
+          await store.setLastError(rejectionError);
+        } else if (existingError !== 'ratings_guard' && existingError !== 'device_revoked' && !queueFullRemains) {
+          await store.setLastError(null);
         }
         if (revokedAccounts.size) {
           // handleRevokedDevice + refreshState left the engine unbound; do
@@ -1169,7 +1269,8 @@
     async function retry() {
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') return;
-      await pull();
+      const pulled = await pull();
+      if (pulled && pulled.ok === false) return pulled;
       await drain();
     }
 
@@ -1180,20 +1281,44 @@
     // content-script messages never spend the per-device request budget on
     // reconciliation.
     async function reconcileShare(dev) {
-      if (!dev) return;
+      if (!dev) return null;
       const settings = await store.getSettings();
       try {
         if (await store.getSharePushPending()) {
           const res = await signedRequest(dev, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
-          if (res.ok) await store.setSharePushPending(false);
-          return;
+          if (isRevokedAuth(res)) {
+            await handleRevokedDevice(dev);
+            return { revoked: true };
+          }
+          if (res.ok) {
+            await store.setSharePushPending(false);
+            return { ok: true };
+          } else {
+            const error = res.json && typeof res.json.error === 'string'
+              ? res.json.error : (res.status ? 'http_' + res.status : 'share_reconcile_failed');
+            await store.setLastError(error);
+            return { error: error };
+          }
         }
         const res = await signedRequest(dev, 'GET', '/v1/me');
+        if (isRevokedAuth(res)) {
+          await handleRevokedDevice(dev);
+          return { revoked: true };
+        }
         if (res.ok && res.json && typeof res.json.shareEnabled === 'boolean' &&
             res.json.shareEnabled !== settings.shareEnabled) {
           await store.updateSettings({ shareEnabled: res.json.shareEnabled });
+        } else if (!res.ok) {
+          const error = res.json && typeof res.json.error === 'string'
+            ? res.json.error : (res.status ? 'http_' + res.status : 'share_reconcile_failed');
+          await store.setLastError(error);
+          return { error: error };
         }
-      } catch (_) { /* reconciliation is best-effort */ }
+        return { ok: true };
+      } catch (err) {
+        await recordError(err, 'share_reconcile_failed');
+        return { error: String(err && err.message || err || 'share_reconcile_failed') };
+      }
     }
 
     async function handleAlarm(alarm) {
@@ -1201,7 +1326,8 @@
       if (alarm.name === RETRY_ALARM) {
         // The durable alarm and the in-memory timer shadow the same retry:
         // whichever fires first must cancel the other or the cycle runs twice.
-        if (retryTimer) { clearTimer(retryTimer); retryTimer = null; }
+        if (retryTimerPull) { clearTimer(retryTimerPull); retryTimerPull = null; }
+        if (retryTimerPush) { clearTimer(retryTimerPush); retryTimerPush = null; }
         await retry();
         // Re-arm from whatever retryAt entries remain (drain already armed
         // the in-memory timer; this keeps the durable shadow in step).
@@ -1214,11 +1340,18 @@
       // legacy devices[0] target.
       const elig = await eligibleDevices();
       const session = elig.session;
+      let shareResult = null;
       if (!session || session.signedIn) {
-        if (elig.devices.length) await reconcileShare(elig.devices[0]);
+        if (elig.devices.length) shareResult = await reconcileShare(elig.devices[0]);
       }
       await pull();
       await drain();
+      if (shareResult && shareResult.error) {
+        const currentError = (await store.getSettings()).lastError;
+        const combined = currentError && currentError !== shareResult.error
+          ? shareResult.error + '; ' + currentError : shareResult.error;
+        await store.setLastError(combined);
+      }
     }
 
     // A session report re-arms the engine: the session decides which binding

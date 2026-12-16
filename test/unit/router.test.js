@@ -2,9 +2,48 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
 const { test } = require('./harness.js');
 const { createRig } = require('./rig.js');
 const createRouter = require('../../background/sw.js');
+
+test('debug logging redacts known tokens in bare strings and innocuous fields', function () {
+  const entries = [];
+  const removed = [];
+  let settingsListener = null;
+  const sandbox = {
+    console: { info: function () { entries.push(Array.prototype.slice.call(arguments)); } },
+    setTimeout: function () { return 1; },
+    clearTimeout: function () {},
+    chrome: {
+      storage: {
+        local: {
+          get: function (keys, callback) {
+            callback({ bgd_qs2_settings: { verboseDebug: true }, bgd_qs2_debuglog: [] });
+          },
+          set: function (_items, callback) { if (callback) callback(); },
+          remove: function (key, callback) { removed.push(key); if (callback) callback(); },
+        },
+        onChanged: { addListener: function (listener) { settingsListener = listener; } },
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(require.resolve('../../background/debug.js'), 'utf8'), sandbox);
+  sandbox.QS2Debug.log('bare', 'BQDQS-ABCDEFGH');
+  sandbox.QS2Debug.log('innocuous', { label: 'BQDQS-ABCDEFGH' });
+  sandbox.QS2Debug.log('paths', {
+    url: 'https://backloggd.com/users/SomeUser/path?token=BQDQS-ABCDEFGH',
+  });
+
+  assert.equal(entries[1][2], '[redacted]');
+  assert.deepEqual(JSON.parse(JSON.stringify(entries[2][2])), { label: '[redacted]' });
+  assert.equal(entries[3][2].url, 'https://backloggd.com/users/[redacted]/path');
+  settingsListener({ bgd_qs2_settings: { newValue: { verboseDebug: false } } }, 'local');
+  assert.deepEqual(JSON.parse(JSON.stringify(sandbox.QS2Debug.events())), []);
+  assert.ok(removed.indexOf('bgd_qs2_debuglog') !== -1);
+});
 
 function makeRouter(rig) {
   return createRouter({
@@ -33,6 +72,21 @@ test('qs2_getSettings returns the defaults', async function () {
   assert.equal(res.settings.storageMode, 'local');
   assert.equal(res.settings.showOthers, true);
   assert.equal(res.settings.shareEnabled, true);
+});
+
+test('router catches return a stable error code instead of raw exception text', async function () {
+  const rig = createRig();
+  rig.store.getSettings = async function () { throw new Error('private failure details'); };
+  const router = makeRouter(rig);
+  assert.deepEqual(await router.handle({ type: 'qs2_getSettings' }),
+    { ok: false, error: 'internal_error' });
+});
+
+test('debug log retrieval returns no retained text while verbose debugging is off', async function () {
+  const rig = createRig();
+  await rig.seed({ bgd_qs2_debuglog: [{ t: 'old', ev: 'event', data: 'retained' }] });
+  assert.deepEqual(await makeRouter(rig).handle({ type: 'qs2_getDebugLog' }),
+    { ok: true, text: '' });
 });
 
 test('qs2_setSettings validates and persists', async function () {
@@ -86,6 +140,31 @@ test('challenge -> verify binds the device record', async function () {
     await router.handle({ type: 'qs2_verify', token: 'BQDQS-NOTPEND' }),
     { ok: false, error: 'no_pending_challenge' }
   );
+});
+
+test('challenge expiry defaults to 15 minutes and verify preserves retry-after', async function () {
+  const rig = createRig();
+  rig.setFetch(function (call) {
+    if (call.url.indexOf('/v1/challenge') >= 0) {
+      return { status: 200, body: { token: 'BQDQS-TEST1234', expiresAt: 0 } };
+    }
+    if (call.url.indexOf('/v1/verify') >= 0) {
+      return {
+        status: 429,
+        body: { error: 'rate_limited' },
+        headers: { 'retry-after': '90' },
+      };
+    }
+    return { status: 200, body: {} };
+  });
+  const router = makeRouter(rig);
+  const challenge = await router.handle({ type: 'qs2_startChallenge', username: 'TestUser' });
+  assert.equal(challenge.ok, true);
+  assert.equal(challenge.expiresAt, rig.clock.now + 15 * 60 * 1000);
+  assert.equal((await rig.store.getPending()).expiresAt, challenge.expiresAt);
+  const verify = await router.handle({ type: 'qs2_verify', token: challenge.token });
+  assert.equal(verify.error, 'rate_limited');
+  assert.equal(verify.retryAfterSeconds, 90);
 });
 
 test('qs2_getStatus reports the devices array with the active device marked current', async function () {
@@ -228,6 +307,9 @@ test('qs2_disconnect best-effort revokes the server device before clearing local
     },
   });
   await rig.bind('acct', { deviceId: 'd1' });
+  await rig.seed({ 'bgd_qs_stars_acct_1': 4 });
+  await rig.store.setMeta('acct', '1', { updatedAt: 5, deviceId: 'd1', syncedAt: null });
+  await rig.store.setLastError('disconnect_revoke_failed');
   const router = makeRouter(rig);
   assert.deepEqual(await router.handle({ type: 'qs2_disconnect' }), { ok: true });
   const revoke = calls.find(function (c) { return c.method === 'DELETE'; });
@@ -235,6 +317,9 @@ test('qs2_disconnect best-effort revokes the server device before clearing local
   assert.ok(revoke.url.indexOf('/v1/devices/d1') >= 0);
   assert.equal(await rig.store.getDevice('acct'), null);
   assert.equal(await rig.store.getActiveAccount(), null);
+  assert.equal(await rig.store.getStars('acct', '1'), 4, 'disconnect keeps local ratings');
+  assert.equal((await rig.store.getMeta('acct', '1')).updatedAt, 5, 'disconnect keeps local meta');
+  assert.equal((await rig.store.getSettings()).lastError, 'disconnect_revoke_failed');
 });
 
 test('qs2_disconnect keeps the local binding when the server revoke fails', async function () {
@@ -260,11 +345,46 @@ test('qs2_deleteCloudAccount clears the binding but keeps local ratings', async 
   await rig.bind('acct', { deviceId: 'd1' });
   await rig.seed({ 'bgd_qs_stars_acct_1': 4 });
   await rig.store.setMeta('acct', '1', { updatedAt: 5, deviceId: 'd1', syncedAt: null });
+  await rig.store.setLastError('delete_account_failed');
   const router = makeRouter(rig);
   const res = await router.handle({ type: 'qs2_deleteCloudAccount', account: 'acct' });
   assert.equal(res.ok, true);
   assert.equal(await rig.store.getDevice('acct'), null, 'binding dropped');
   assert.equal(await rig.store.getStars('acct', '1'), 4, 'local rating kept');
+  assert.equal((await rig.store.getMeta('acct', '1')).updatedAt, 5, 'local meta kept');
+  assert.equal((await rig.store.getSettings()).lastError, 'delete_account_failed');
+});
+
+test('qs2_deleteCloudAccount keeps binding and ratings when the server is unreachable', async function () {
+  const rig = createRig({
+    fetch: async function () { throw new Error('network_down'); },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.seed({ 'bgd_qs_stars_acct_1': 4 });
+  await rig.store.setMeta('acct', '1', { updatedAt: 5, deviceId: 'd1', syncedAt: null });
+  const router = makeRouter(rig);
+  assert.deepEqual(await router.handle({ type: 'qs2_deleteCloudAccount', account: 'acct' }),
+    { ok: false, error: 'delete_account_failed' });
+  assert.notEqual(await rig.store.getDevice('acct'), null, 'binding kept while delete fails');
+  assert.equal(await rig.store.getStars('acct', '1'), 4, 'rating kept while delete fails');
+  assert.equal((await rig.store.getMeta('acct', '1')).updatedAt, 5, 'meta kept while delete fails');
+  assert.equal((await rig.store.getSettings()).lastError, 'delete_account_failed');
+});
+
+test('qs2_deleteCloudAccount reports an already revoked device and keeps local data', async function () {
+  const rig = createRig({
+    fetch: async function () { return { status: 401, body: { error: 'revoked_device' } }; },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.seed({ 'bgd_qs_stars_acct_1': 4 });
+  await rig.store.setMeta('acct', '1', { updatedAt: 5, deviceId: 'd1', syncedAt: null });
+  const router = makeRouter(rig);
+  assert.deepEqual(await router.handle({ type: 'qs2_deleteCloudAccount', account: 'acct' }),
+    { ok: false, error: 'device_already_revoked_rebind_to_delete_account' });
+  assert.notEqual(await rig.store.getDevice('acct'), null, 'already-dead delete keeps the binding');
+  assert.equal(await rig.store.getStars('acct', '1'), 4, 'already-dead delete keeps ratings');
+  assert.equal((await rig.store.getMeta('acct', '1')).updatedAt, 5, 'already-dead delete keeps meta');
+  assert.equal((await rig.store.getSettings()).lastError, 'device_already_revoked_rebind_to_delete_account');
 });
 
 test('qs2_export works without a bound account and skips timestamp-less entries', async function () {
@@ -560,6 +680,23 @@ test('removed combine/park message types are unknown_type', async function () {
   assert.deepEqual(
     await router.handle({ type: 'qs2_forgetParked', deviceId: 'whatever1' }),
     { ok: false, error: 'unknown_type' });
+});
+
+test('getStatus is not available to content senders or sender objects without an extension marker', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_getStatus' }, {
+      id: rig.chrome.runtime.id,
+      url: 'https://backloggd.com/u/Someone',
+      tab: { id: 1 },
+    }),
+    { ok: false, error: 'invalid_sender' },
+  );
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_getStatus' }, {}),
+    { ok: false, error: 'invalid_sender' },
+  );
 });
 
 test('G3 getStatus carries scopes and per-device identity', async function () {

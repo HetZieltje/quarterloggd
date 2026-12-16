@@ -22,15 +22,18 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
 ## Identity without credentials
 
 - The service worker generates an ECDSA P-256 keypair. The private key is a
-  non-extractable CryptoKey in the service worker's IndexedDB on the extension origin. On
-  platforms without persistent CryptoKey storage the documented fallback is an extractable
-  JWK kept in a dedicated IndexedDB `fallback-keys` store on the same origin; only when
-  IndexedDB is absent entirely does it fall back to `chrome.storage.local`. Either fallback
-  is flagged in the options UI.
+  non-extractable CryptoKey in the service worker's IndexedDB on the extension origin. If
+  persistent CryptoKey storage is unavailable, the key is stored as an extractable JWK in
+  a dedicated IndexedDB `fallback-keys` store on the same origin. If IndexedDB itself is
+  unavailable, setup fails and the account must be set up for sync again after storage is restored.
+  The private key is never saved in `chrome.storage.local`. A legacy copy there is used
+  only as a migration source: it is adopted into IndexedDB and deleted, or rejected and
+  deleted.
 - `POST /v1/challenge {username, pubkeyJwk}` returns a token `BQDQS-XXXXXXXX`: Crockford
   base32, 40 bits, 15-minute TTL, single use, bound to `(username_key, pubkeyJwk)`.
-- You paste the token on your public profile (the popup can do it automatically through
-  your logged-in Backloggd tab; the manual fallback asks you to paste it).
+- The one-time code is put in the title of a public Backloggd list. The popup checks
+  that list automatically; public profile text is available as a fallback. The protocol
+  calls the code a token, but the setup screens call it a code.
   `POST /v1/verify {token, deviceId,
   signature}` carries a signature over `QS-VERIFY`, token, device id and server origin,
   made with the challenge's key. The server fetches the pinned username's public profile
@@ -81,13 +84,13 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
 
 ## How to wipe
 
-- **Disconnect** (popup or options): clears this browser's binding and best-effort sends
-  `DELETE /v1/devices/{deviceId}`. Local ratings survive.
-- **Revoke a device** (options): `DELETE /v1/devices/{deviceId}`; that device has to
-  reconnect.
+- **Turn off sync** (popup or settings): asks the server to remove this computer; its
+  local binding is cleared only after the server confirms. Local ratings survive.
+- **Remove a computer** (Advanced settings): removes that computer's binding from the
+  account; it must be set up for sync again.
 - **Delete the account**: `DELETE /v1/account`, a signed request from a bound device. It
   hard-deletes the user row, all devices, all ratings, that user's challenges and nonces
-  immediately. The options page currently exposes disconnect and per-device revoke, not
-  account deletion; the endpoint is the server-side wipe path.
+  immediately. The settings page's **Delete everything from the server** action deletes
+  the server account and its ratings; this computer's local copy remains.
 - **Local-only data**: removing the extension clears `chrome.storage.local` and the
   service worker's IndexedDB.

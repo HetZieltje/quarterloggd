@@ -62,7 +62,6 @@
     shareRow: $('pp-share-row'),
     share: $('pp-share'),
     showOthers: $('pp-show-others'),
-    copyDebug: $('pp-copy-debug'),
     disconnect: $('pp-disconnect'),
     wizard: $('pp-wizard'),
     stepUser: $('pp-step-user'),
@@ -75,6 +74,7 @@
     openSite: $('pp-open-site'),
     newlistLink: $('pp-newlist-link'),
     token: $('pp-token'),
+    codeLine: $('pp-code-line'),
     copy: $('pp-copy'),
     retry: $('pp-retry'),
     expiry: $('pp-expiry'),
@@ -129,21 +129,21 @@
         resolve(response);
       }
       timer = setTimeout(function () {
-        finish({ ok: false, error: 'The extension did not answer in time. Reload it and try again.' });
+        finish({ ok: false, error: 'worker_down' });
       }, SEND_TIMEOUT_MS);
       if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
-        finish({ ok: false, error: 'Extension runtime unavailable.' });
+        finish({ ok: false, error: 'worker_down' });
         return;
       }
       try {
         chrome.runtime.sendMessage(message, function (response) {
           var lastError = chrome.runtime.lastError;
           if (lastError) {
-            finish({ ok: false, error: lastError.message || String(lastError) });
+            finish({ ok: false, error: 'worker_down' });
             return;
           }
           if (!response || typeof response !== 'object') {
-            finish({ ok: false, error: 'No response from the extension service worker.' });
+            finish({ ok: false, error: 'worker_down' });
             return;
           }
           finish(response);
@@ -201,9 +201,8 @@
     return null;
   }
 
-  // Error wording lives in options/error-copy.js, shared with options.js:
-  // friendly() is the connect-flow step mapper (null for codes it does not
-  // know, so unknown codes keep printing raw here exactly as before).
+  // Error wording lives in options/error-copy.js, shared with options.js.
+  // Unknown codes fall back to a plain sentence and never print the raw code.
   function friendly(error, retryAfterSeconds, opts) {
     var copy = self.BGDQSErrors;
     return copy ? copy.friendly(error, retryAfterSeconds, opts) : null;
@@ -245,11 +244,11 @@
     if (session.signedIn === false) return 'Signed out of Backloggd. Sync is paused.';
     if (!username) return null;
     if (status.activeAccount === undefined) return null;
-    if (status.activeAccount === username) return 'Connected as ' + username + '.';
+    if (status.activeAccount === username) return 'Syncing as ' + username + '.';
     if (deviceUsernameForAccount(status, status.activeAccount) === username) {
-      return 'Connected as ' + username + '.';
+      return 'Syncing as ' + username + '.';
     }
-    return 'Signed in as ' + username + '. Set up sync to sync.';
+    return 'Signed in as ' + username + '. Set up sync to start syncing.';
   }
 
   // Accounts with a device binding remembered on this browser (bindings
@@ -397,8 +396,8 @@
         });
       }
     } else if (name === 'token') {
-      // Move focus to the first actionable control of the step.
-      els.copy.focus();
+      // Read the code with the step change, then leave it for Copy.
+      if (els.codeLine) els.codeLine.focus();
     }
   }
 
@@ -440,10 +439,7 @@
     // after Start, before any status refresh has reported the challenge.
     els.newlistLink.href = listsPageUrl(state.pendingUsername || (mine && mine.username));
     els.profileLink.href = SETTINGS_URL;
-    var expiresAt = (mine && mine.expiresAt) || state.pendingExpiresAt;
-    els.expiry.textContent = expiresAt
-      ? 'This code works once and expires after 15 minutes.'
-      : 'This code works once and expires after 15 minutes.';
+    els.expiry.textContent = 'This code works once and expires after 15 minutes.';
     els.copy.disabled = !token;
     setStep('token');
     // Resume or start the automatic list check exactly once per token:
@@ -553,6 +549,7 @@
     setLiveStatus('', false);
     showMsg(true, 'Sync is on for ' + username + '. You can delete the list now.');
     showCleanup(kind, username);
+    els.msg.focus();
     send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
       if (!setRes.ok) {
         var text = friendly(setRes.error) || 'Sync could not be turned on. Try again.';
@@ -647,7 +644,7 @@
         els.status.textContent = pull ? 'Synced. Last updated ' + pull + '.' : 'Synced.';
       }
       if (els.statusSub) {
-        els.statusSub.textContent = connected ? 'Connected as ' + connected + '.' : '';
+        els.statusSub.textContent = (!signedOutNow() && connected) ? 'Syncing as ' + connected + '.' : '';
         els.statusSub.classList.toggle('hidden', !els.statusSub.textContent);
       }
       els.disconnect.classList.remove('hidden');
@@ -663,12 +660,15 @@
       els.wizard.classList.add('hidden');
       els.status.textContent = 'Your ratings are saved on this computer.';
       if (els.statusSub) {
-        els.statusSub.textContent = user ? 'Connected as ' + user + '.' : '';
+        els.statusSub.textContent = user ? 'Signed up as ' + user + '. Sync is off.' : '';
         els.statusSub.classList.toggle('hidden', !user);
       }
       // A remembered account can still be turned off here.
       els.disconnect.classList.toggle('hidden', !user);
-      if (els.actions) els.actions.classList.add('hidden');
+      if (els.actions) {
+        els.actions.classList.toggle('hidden', !user);
+        els.checkStatus.classList.toggle('hidden', true);
+      }
     } else {
       // Cloud mode without a connected session account: the wizard drives.
       // For a signed-in account with no binding it opens automatically (and
@@ -676,12 +676,18 @@
       // legacy Cloud-click behavior.
       showWizard();
     }
-    // Compact last-sync-error line: the options tile shows the raw code, the
-    // popup otherwise never mentions a failing sync at all.
+    // Compact last-sync-error line: print plain sync copy, never a raw code.
     var lastError = state.status && state.status.lastError;
-    els.lastError.textContent = lastError
-      ? (friendly(lastError) || 'Sync could not finish. Press Check sync status to try again.')
-      : '';
+    if (lastError) {
+      var explained = self.BGDQSErrors && self.BGDQSErrors.explainError
+        ? self.BGDQSErrors.explainError(lastError)
+        : null;
+      els.lastError.textContent = (explained && explained[0])
+        || friendly(lastError)
+        || 'Sync could not finish. Press Check sync status to try again.';
+    } else {
+      els.lastError.textContent = '';
+    }
     els.lastError.classList.toggle('hidden', !lastError || mode !== 'cloud');
     renderSessionLine();
   }
@@ -810,7 +816,7 @@
     if (els.start.disabled) return; // Enter key must not bypass the in-flight guard
     var username = els.username.value.trim();
     if (!USERNAME_RE.test(username)) {
-      showMsg(false, 'Type your Backloggd username. Use letters, digits, _ or -, up to 32 characters.');
+      showMsg(false, 'Type your Backloggd username. Use letters, numbers, underscore or hyphen.');
       return;
     }
     els.start.disabled = true;
@@ -887,11 +893,15 @@
     disconnectArmed = false;
     if (disarmTimer) { clearTimeout(disarmTimer); disarmTimer = null; }
     els.disconnect.textContent = 'Turn off sync';
+    els.disconnect.setAttribute('data-tip', 'Keeps the ratings saved on this computer; only stops this computer syncing.');
+    if (els.msg.textContent.indexOf('Press Turn off sync again') === 0) clearMsg();
   }
   function disconnect() {
     if (!disconnectArmed) {
       disconnectArmed = true;
-      els.disconnect.textContent = 'Turn off sync again to confirm';
+      els.disconnect.textContent = 'Turn off sync';
+      els.disconnect.setAttribute('data-tip', 'Press Turn off sync once more to turn sync off on this computer.');
+      showMsg(false, 'Press Turn off sync again to turn sync off on this computer.');
       disarmTimer = setTimeout(disarmDisconnect, 5000);
       return;
     }
@@ -958,6 +968,7 @@
               'Claim it as a new account? The old account keeps its ratings. This computer starts fresh under that name.';
             els.autoFail.classList.remove('hidden');
             els.retry.textContent = 'Claim as new account';
+            els.retry.setAttribute('data-tip', 'Starts fresh under this username. The old account keeps its ratings.');
             els.retry.classList.remove('hidden');
             setLiveStatus('Waiting for your claim decision...', false);
           });
@@ -995,6 +1006,7 @@
         var resolve = run.claimResolve;
         run.claimResolve = null;
         resolve(true);
+        els.retry.setAttribute('data-tip', 'Starts fresh with this username and keeps the old account unchanged.');
         return;
       }
       if (run.phase === 'running') return;
@@ -1006,23 +1018,58 @@
     els.restart.addEventListener('click', restartWizard);
     els.disconnect.addEventListener('click', disconnect);
     els.share.addEventListener('change', function () {
+      els.share.setAttribute('aria-checked', els.share.checked ? 'true' : 'false');
       saveSetting({ shareEnabled: els.share.checked },
         els.share.checked ? 'Other players can see your ratings.' : 'Other players cannot see your ratings.',
         { keptLocally: true });
     });
+    els.showOthers.addEventListener('change', function () {
+      els.showOthers.setAttribute('aria-checked', els.showOthers.checked ? 'true' : 'false');
+    });
+    [els.share, els.showOthers].forEach(function (control) {
+      control.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          control.checked = !control.checked;
+          control.dispatchEvent(new Event('change'));
+        }
+      });
+      control.setAttribute('aria-checked', control.checked ? 'true' : 'false');
+    });
     if (els.checkStatus) els.checkStatus.addEventListener('click', function () {
-      if (els.checkStatus.disabled) return;
-      els.checkStatus.disabled = true;
-      guard(send({ type: 'qs2_getStatus' }).then(function (response) {
-        els.checkStatus.disabled = false;
+      if (state.checkStatusBusy) return;
+      state.checkStatusBusy = true;
+      els.checkStatus.setAttribute('aria-busy', 'true');
+      els.checkStatus.setAttribute('aria-disabled', 'true');
+      els.checkStatus.textContent = 'Checking...';
+      var beforePullAt = state.status && state.status.lastPullAt;
+      var beforeError = state.status && state.status.lastError;
+      guard(send({ type: 'qs2_checkSync' }).then(function (response) {
+        state.checkStatusBusy = false;
+        els.checkStatus.removeAttribute('aria-busy');
+        els.checkStatus.removeAttribute('aria-disabled');
+        els.checkStatus.textContent = 'Check sync status';
         if (!response || !response.ok) {
           showMsg(false, friendly(response && response.error) || 'Could not check the server. Try again.');
+          els.checkStatus.focus();
           return;
         }
         state.status = response.status || response;
         adoptPending();
         render();
-        showMsg(true, 'Sync status checked. Nothing new from the server.');
+        var afterStatus = state.status || {};
+        var afterError = afterStatus.lastError;
+        var afterPullAt = afterStatus.lastPullAt;
+        if (afterError) {
+          showMsg(false, 'Sync check finished, but sync still has a problem.');
+        } else if (afterPullAt && afterPullAt !== beforePullAt) {
+          showMsg(true, 'Sync check finished. Latest ratings are updated.');
+        } else if (beforeError) {
+          showMsg(true, 'Sync check finished. The earlier problem is cleared.');
+        } else {
+          showMsg(true, 'Sync check finished. No new ratings were found.');
+        }
+        els.checkStatus.focus();
       }));
     });
     els.showOthers.addEventListener('change', function () {

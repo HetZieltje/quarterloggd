@@ -32,6 +32,24 @@
   var POLL_MAX = 7; // first poll immediate, last one at ~24s
   var POW_ATTEMPT_MAX = 3;
   var POW_RETRY_MIN_MS = 5000;
+  var TERMINAL_VERIFY_ERRORS = [
+    'invalid_token', 'invalid_username', 'no_pending_challenge',
+    'challenge_expired', 'rate_limited', 'username_changed',
+    'challenge_superseded', 'unknown_type', 'pubkey_mismatch',
+  ];
+
+  function isIndeterminateVerifyError(code) {
+    return code === 'token_not_found' || code === 'anubis_blocked' ||
+      /^http_5\d\d$/.test(code);
+  }
+
+  function failure(code, retryAfterSeconds) {
+    var result = { ok: false, error: code };
+    if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+      result.retryAfterSeconds = retryAfterSeconds;
+    }
+    return result;
+  }
 
   var LIST_HREF_RE = /<a[^>]+href=["']\/u\/([A-Za-z0-9_-]+)\/list\/([A-Za-z0-9_-]+)\//g;
 
@@ -89,6 +107,7 @@
 
       // ---- Phase 1: pre-poll the turbo surface, then the authoritative Read A.
       var visible = false;
+      var pollErrors = 0;
       for (var poll = 0; poll < POLL_MAX; poll++) {
         if (poll > 0) await sleep(timers, POLL_INTERVAL_MS);
         onStatus('polling', { poll: poll + 1, max: POLL_MAX });
@@ -98,20 +117,22 @@
         } catch (err) {
           polled = { ok: false, error: String(err && err.message || err) };
         }
+        if (!polled || !polled.ok) pollErrors += 1;
         if (polled && polled.ok && polled.visible) {
           visible = true;
           break;
         }
+      }
+      if (!visible && pollErrors === POLL_MAX) {
+        return { ok: false, error: 'fetch_unavailable' };
       }
       if (visible) {
         onStatus('verifying', {});
         var ver = await d.verify(token, carrier);
         if (ver && ver.ok) return { ok: true, username: ver.username, via: 'read_a' };
         var vErr = ver && ver.error ? ver.error : 'verify_failed';
-        // Rename or rate limiting is terminal; everything else is worth the
-        // relayed read (the direct list page is more current than the search).
-        if (vErr === 'username_changed' || vErr === 'rate_limited') {
-          return { ok: false, error: vErr };
+        if (TERMINAL_VERIFY_ERRORS.indexOf(vErr) !== -1 || !isIndeterminateVerifyError(vErr)) {
+          return failure(vErr, ver && ver.retryAfterSeconds);
         }
       }
 
@@ -126,13 +147,27 @@
         }
         if (!begun || !begun.ok) {
           var bErr = begun && begun.error ? begun.error : 'pow_begin_failed';
+          if (bErr === 'rate_limited') {
+            if (attempt < POW_ATTEMPT_MAX) {
+              var beginWaitMs = begun && begun.retryAfterMs > 0
+                ? Math.max(begun.retryAfterMs, POW_RETRY_MIN_MS)
+                : POW_RETRY_MIN_MS;
+              onStatus('pow_retry', { attempt: attempt, waitMs: beginWaitMs });
+              await sleep(timers, beginWaitMs);
+              continue;
+            }
+            return failure(bErr, begun && begun.retryAfterMs > 0 ? begun.retryAfterMs / 1000 : 0);
+          }
           if (bErr === 'token_not_found') return { ok: false, error: bErr };
           if (bErr === 'anubis_not_required') {
             // No Anubis in front right now: the plain read path is the right
             // one - try it once and take its verdict, whatever it is.
             var plain = await d.verify(token, carrier);
             if (plain && plain.ok) return { ok: true, username: plain.username, via: 'read_a' };
-            return { ok: false, error: plain && plain.error ? plain.error : 'verify_failed' };
+            return failure(
+              plain && plain.error ? plain.error : 'verify_failed',
+              plain && plain.retryAfterSeconds,
+            );
           }
           return { ok: false, error: bErr };
         }
@@ -165,8 +200,8 @@
           return { ok: true, username: completed.username, via: 'read_b' };
         }
         var cErr = completed && completed.error ? completed.error : 'pow_complete_failed';
-        if (cErr === 'anubis_blocked') {
-          // The server holds a solvable position: re-begin (bounded).
+        if (cErr === 'anubis_blocked' || cErr === 'rate_limited') {
+          // Retry transient server limits by beginning a fresh challenge.
           if (attempt < POW_ATTEMPT_MAX) {
             var waitMs = completed && completed.retryAfterMs > 0
               ? Math.max(completed.retryAfterMs, POW_RETRY_MIN_MS)
@@ -175,11 +210,11 @@
             await sleep(timers, waitMs);
             continue;
           }
-          return { ok: false, error: 'anubis_blocked' };
+          return failure(cErr, completed && completed.retryAfterMs > 0
+            ? completed.retryAfterMs / 1000 : 0);
         }
         return { ok: false, error: cErr };
       }
-      return { ok: false, error: 'anubis_blocked' };
     }
 
     return {

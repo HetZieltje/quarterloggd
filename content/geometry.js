@@ -202,9 +202,9 @@
 
   // Idempotent: unchanged geometry performs no writes (no mutation churn).
   function fixStaticRow(rowEl, stars) {
-    const v = Number(stars);
+    const v = typeof stars === 'number' ? stars : NaN;
     // 0 is valid (clearing a rating zeroes the clip layer like the site does).
-    if (!rowEl || !Number.isFinite(v) || v < 0) return false;
+    if (!rowEl || !Number.isFinite(v) || v < 0 || v > 5) return false;
     const bottom = rowEl.querySelector('.stars-bottom');
     if (!bottom) return false;
     const baseSpans = [...bottom.querySelectorAll('.star')];
@@ -304,9 +304,9 @@
     }
     // Compare-before-write on BOTH properties: an unchanged value performs no
     // CSSOM write, so the style observer that feeds mutations back into this
-    // helper settles instead of re-entering forever. The clip-path is recorded
-    // through setStyle so restoreStaticRow puts the site's (empty) clip back.
-    if (top.style.width !== widthPx) top.style.width = widthPx;
+    // helper settles instead of re-entering forever. setStyle records the
+    // original width and clip-path so restoreStaticRow can put the site back.
+    if (top.style.width !== widthPx) setStyle(top, 'width', widthPx);
     if ((top.style.clipPath || '') !== clipPx) setStyle(top, 'clipPath', clipPx);
     return true;
   }
@@ -345,7 +345,14 @@
     const direct = row.closest('[game_id]');
     if (direct) {
       const id = direct.getAttribute('game_id');
-      if (id && GAME_ID_RE.test(id)) { row.__qsGeomGameId = id; return id; }
+      if (id && GAME_ID_RE.test(id)) {
+        row.__qsGeomGameId = id;
+        row.__qsGeomGameNode = direct;
+        return id;
+      }
+      row.__qsGeomGameId = null;
+      row.__qsGeomGameNode = null;
+      return null;
     }
     // Slow-path cache on the row itself: listing/sorted views have no
     // game_id ancestor, so without this every paint re-ran up to 7 subtree
@@ -354,7 +361,10 @@
     // paint must re-resolve. The direct-ancestor check above still runs
     // first on every call, so a row that gains a game_id ancestor (or is
     // re-homed under one) refreshes the cache instead of serving it stale.
-    if (row.__qsGeomGameId && GAME_ID_RE.test(row.__qsGeomGameId)) return row.__qsGeomGameId;
+    if (row.__qsGeomGameId && GAME_ID_RE.test(row.__qsGeomGameId) &&
+        row.__qsGeomGameNode && row.__qsGeomGameNode.contains(row)) return row.__qsGeomGameId;
+    row.__qsGeomGameId = null;
+    row.__qsGeomGameNode = null;
     let node = row.parentElement;
     for (let depth = 0; node && depth < 7; depth++, node = node.parentElement) {
       const ids = new Set();
@@ -363,7 +373,11 @@
           const v = el.getAttribute('game_id');
           if (v && GAME_ID_RE.test(v)) ids.add(v);
         });
-      if (ids.size === 1) { row.__qsGeomGameId = [...ids][0]; return row.__qsGeomGameId; }
+      if (ids.size === 1) {
+        row.__qsGeomGameId = [...ids][0];
+        row.__qsGeomGameNode = node;
+        return row.__qsGeomGameId;
+      }
       if (ids.size > 1) return null;
     }
     return null;

@@ -84,6 +84,7 @@ test('username validation matches the server charset rule', function () {
 function createIndexedDb(options) {
   const opts = options || {};
   const stores = { keys: new Map(), 'fallback-keys': new Map() };
+  let openCount = 0;
   if (opts.seed) {
     Object.keys(opts.seed).forEach(function (name) {
       const map = new Map();
@@ -132,7 +133,9 @@ function createIndexedDb(options) {
   }
   return {
     stores: stores,
+    getOpenCount: function () { return openCount; },
     open: function () {
+      openCount++;
       const req = { result: makeDb() };
       setImmediate(function () {
         if (req.onupgradeneeded) req.onupgradeneeded();
@@ -228,6 +231,61 @@ test('a CryptoKey write failure isolates the fallback JWK in the dedicated store
   assert.equal(stored.x, kp.publicJwk.x);
   assert.equal(rig.chrome.storage.local._dump()[QS2Identity.FALLBACK_JWK_KEY], undefined,
     'chrome.storage.local is not written when the dedicated store works');
+});
+
+test('a fresh fallback key is non-extractable in memory after its JWK is persisted', async function () {
+  const rig = createRig();
+  const idb = createIndexedDb({ failPut: 'keys' });
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  const kp = await identity.getKeypair();
+  assert.equal(kp.privateKey.extractable, false);
+  assert.equal(idb.stores['fallback-keys'].get('device-key').d !== undefined, true);
+});
+
+test('identity caches its IndexedDB connection across reads and writes', async function () {
+  const rig = createRig();
+  const idb = createIndexedDb();
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  await identity.getKeypair();
+  assert.equal(idb.getOpenCount(), 1);
+});
+
+test('a blocked IndexedDB open rejects with a distinct error', async function () {
+  const rig = createRig();
+  const idb = {
+    open: function () {
+      const req = { error: null };
+      setImmediate(function () { if (req.onblocked) req.onblocked(); });
+      return req;
+    },
+  };
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  await assert.rejects(function () { return identity.getKeypair(); }, /indexeddb_open_blocked/);
+});
+
+test('an invalid stored fallback JWK fails instead of generating a replacement', async function () {
+  const rig = createRig();
+  const invalidJwk = { kty: 'RSA' };
+  const idb = createIndexedDb({ seed: { 'fallback-keys': { 'device-key': invalidJwk } } });
+  const identity = QS2Identity.createIdentity({ chrome: rig.chrome, crypto: crypto, indexedDB: idb });
+  await assert.rejects(function () { return identity.getKeypair(); }, /identity_fallback_record_invalid/);
+  assert.equal(idb.stores['fallback-keys'].get('device-key'), invalidJwk);
+  assert.equal(idb.stores.keys.size, 0);
+});
+
+test('a chrome storage read failure is reported as an identity fallback read error', async function () {
+  const rig = createRig();
+  rig.chrome.storage.local.get = function (keys, callback) {
+    rig.chrome.runtime.lastError = { message: 'storage_denied' };
+    callback({});
+    rig.chrome.runtime.lastError = null;
+  };
+  const identity = QS2Identity.createIdentity({
+    chrome: rig.chrome,
+    crypto: crypto,
+    indexedDB: createIndexedDb(),
+  });
+  await assert.rejects(function () { return identity.getKeypair(); }, /identity_fallback_read_failed: storage_denied/);
 });
 
 test('getKeypair adopts the fallback JWK from the dedicated store instead of regenerating', async function () {
