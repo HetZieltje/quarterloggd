@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.3) One alignment and spacing system now runs through the popup and
+  the settings page: every gap sits on the 4px grid, numbered lists hang
+  flush to the shared left edge instead of indenting the whole block, rows
+  put buttons and links on one line, and the mode buttons balance their
+  wrapped labels. The connect flow's list link now reads Open your lists
+  page, sits on its own line, and points straight at the account's lists
+  page instead of the site home page.
+
 - (2.8.2) The popup no longer prints the syncing account twice. The account
   name now appears once, on the line under the sync status, and the repeated
   second line is gone.

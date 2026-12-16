@@ -39,6 +39,13 @@
       : LIST_NEW_URL;
   }
 
+  // The name we can build a per-user lists URL from, in priority order: the
+  // typed field, the pending challenge, then the signed-in browser session.
+  function wizardUsername() {
+    var typed = els.username && els.username.value ? els.username.value.trim() : '';
+    return typed || state.pendingUsername || sessionUsername() || '';
+  }
+
   function $(id) {
     return document.getElementById(id);
   }
@@ -439,7 +446,7 @@
     els.token.textContent = token;
     // The popup's own copy of the username/expiry is authoritative right
     // after Start, before any status refresh has reported the challenge.
-    els.newlistLink.href = listsPageUrl(state.pendingUsername || (mine && mine.username));
+    els.newlistLink.href = listsPageUrl(state.pendingUsername || (mine && mine.username) || wizardUsername());
     els.profileLink.href = SETTINGS_URL;
     els.expiry.textContent = 'This code works once and expires after 15 minutes.';
     els.copy.disabled = !token;
@@ -1002,7 +1009,7 @@
       if (event.key === 'Enter') startChallenge();
     });
     els.openSite.addEventListener('click', function () {
-      try { chrome.tabs.create({ url: 'https://backloggd.com/' }); } catch (_) { /* popup closing */ }
+      try { chrome.tabs.create({ url: listsPageUrl(wizardUsername()) }); } catch (_) { /* popup closing */ }
     });
     els.copy.addEventListener('click', copyToken);
     els.retry.addEventListener('click', function () {
