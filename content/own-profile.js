@@ -3288,6 +3288,10 @@
           fillBars: true,
           onClickIntent: v => setFilterIntent(v),
         }));
+        // One shared integer bar width across every column, computed from the
+        // host width (content/histogram.js layoutHistogram): identical spacing
+        // at every monitor and scaling instead of per-monitor percentage drift.
+        hist.layoutHistogram(own);
         // v1.11.9: the axis legend must start at the real minimum (0.5★), not 1★.
         const host = own[0] && (own[0].closest('#ratings-bars-height') || own[0].parentElement);
         const axisRow = (() => {

@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.27) The profile histogram bars are now sized in whole pixels computed
+  from the widget's own width, so the seam between every adjacent pair of bars
+  is exactly the same 2px and every bar is the same width on every monitor and
+  every display scaling.
 - (2.8.26) The profile histogram columns are contiguous with a forced zero
   container gap, so the seam between every adjacent pair of bars is exactly
   the same 2px at any window width and zoom, and every bar is the same width.

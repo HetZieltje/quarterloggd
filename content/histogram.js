@@ -247,63 +247,112 @@
       setBarStyle(bar, 'height', (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%');
       bar.classList.toggle('empty', c === 0);
     });
-    // Stock geometry: the site's native bars are absolutely positioned at
-    // left 0 / left 50% with width calc(50% - 2px), so every seam between
-    // adjacent painted bars is exactly 2 px and the columns fill the bottom
-    // axis contiguously at any window width (first bar flush at the axis
-    // left, last bar flush at the axis right). A hardcoded 2 px matches the
-    // measured stock spacing and keeps every adjacent visible pair equal
-    // (the user's 1.5x-seam complaint) instead of letting per-column flex
-    // rounding drift one seam wider than its neighbour.
-    setBarStyle(a, 'position', 'relative');
-    const isLowest = n === 1;
-    const barWidth = isLowest ? 'calc(100% - 2px)' : 'calc(50% - 2px)';
-    setBarStyle(bars[0], 'position', 'absolute');
-    setBarStyle(bars[0], 'bottom', '0');
-    setBarStyle(bars[0], 'left', '0');
-    setBarStyle(bars[0], 'width', barWidth);
-    setBarStyle(bars[1], 'position', 'absolute');
-    setBarStyle(bars[1], 'bottom', '0');
-    setBarStyle(bars[1], 'left', '50%');
-    setBarStyle(bars[1], 'width', isLowest ? '0' : barWidth);
-    // Clear any leftover flex/static overrides so the absolute stock shape
-    // wins on every surface (the home widget included).
-    bars.forEach(b => {
-      setBarStyle(b, 'display', '');
-      setBarStyle(b, 'flex', '');
-    });
-    // The lowest column holds ONE real quarter (0.5 - the 0.25 slot is never
-    // a rating). It shrinks to HALF a column so its single 0.5 bar is the same
-    // width as every other bar and the dead 0.25 slot takes no space.
-    const hasHalfFlex = col.style.flexGrow === '0.5' &&
-      col.style.flexShrink === '1' &&
-      (col.style.flexBasis === '0px' || col.style.flexBasis === '0');
-    if (isLowest) {
-      if (!hasHalfFlex) col.style.flex = '0.5 1 0';
-    } else if (hasHalfFlex) {
-      const originalFlex = a.__qsGraphSeed ? a.__qsGraphSeed.colFlex : '';
-      if (col.style.flex !== originalFlex) col.style.flex = originalFlex;
-    }
-    if (!col.classList.contains('qs-eq-col')) col.classList.add('qs-eq-col');
-    if (isLowest) {
-      setBarStyle(a, 'gap', '0');
-      setBarStyle(bars[1], 'flex', '0 0 0');
-      setBarStyle(bars[1], 'width', '0');
-    }
+    // Geometry (bar width/left, column width) lives in layoutHistogram below:
+    // it needs the whole column set and the host width to compute one shared
+    // integer bar width, so treatColumn only paints heights and wires hover.
     if (!a.__qsTipWired) wireHover(a, col, qc, opts);
     return painted;
+  }
+
+  // ---- deterministic integer-pixel layout -------------------------------
+  // The host width, the number of bars and the seam are all known, so every
+  // bar gets a whole-pixel width and every seam exactly SEAM pixels, computed
+  // from the width with plain maths. The old model used percentages
+  // (calc(50% - 2px)), which the browser resolves against the device pixel
+  // grid at layout time, so the same page rounded differently on every monitor
+  // and scaling. Whole CSS pixels computed here render identically on every
+  // monitor and device pixel ratio for a given width. Re-applied on resize.
+  const SEAM = 2; // the stock seam, in whole CSS pixels
+  let lastLayout = null; // { host, cols } so the resize listener can re-apply
+
+  // Bar slots a column paints: the lowest column (rating 1 = 0.5 star) holds
+  // ONE real quarter, every other column holds two.
+  function columnSlots(col) {
+    const a = col.querySelector('a[href]');
+    const m = a && /rating:(\d+)/.exec(a.getAttribute('href') || '');
+    const n = m ? parseInt(m[1], 10) : 0;
+    return n === 1 ? 1 : 2;
+  }
+
+  function applyLayout(host, cols) {
+    const cs = getComputedStyle(host);
+    const hostW = host.clientWidth -
+      (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+    if (hostW <= 0) return;
+    // Contiguous columns: the whole seam lives in the bar insets below.
+    host.style.columnGap = '0';
+    host.style.gap = '0';
+    const slots = cols.map(columnSlots);
+    const totalSlots = slots.reduce((x, y) => x + y, 0);
+    if (totalSlots <= 0) return;
+    const totalSeams = totalSlots - 1;
+    // One shared integer bar width for every bar. The leftover pixels (fewer
+    // than one per bar) go to the first bars one pixel wider each, so the row
+    // fills the host exactly while every seam stays the same SEAM pixels.
+    const b = Math.max(1, Math.floor((hostW - totalSeams * SEAM) / totalSlots));
+    const rem = hostW - (totalSlots * b + totalSeams * SEAM);
+    const last = cols.length - 1;
+    let unit = 0;
+    cols.forEach((col, ci) => {
+      const sc = slots[ci];
+      let sumBar = 0;
+      for (let s = 0; s < sc; s++) sumBar += b + (unit + s < rem ? 1 : 0);
+      // Column width = its bars + the seams it owns: one between its bars and
+      // one trailing seam to the next column (the last column has none).
+      const colW = sumBar + sc * SEAM - (ci === last ? SEAM : 0);
+      const a = col.querySelector('a[href]');
+      const bars = a ? [...a.querySelectorAll('.bar-h')] : [];
+      if (a) setBarStyle(a, 'position', 'relative');
+      let off = 0;
+      for (let s = 0; s < sc; s++) {
+        const w = b + (unit + s < rem ? 1 : 0);
+        const bar = bars[s];
+        if (bar) {
+          setBarStyle(bar, 'position', 'absolute');
+          setBarStyle(bar, 'bottom', '0');
+          setBarStyle(bar, 'left', off + 'px');
+          setBarStyle(bar, 'width', w + 'px');
+          setBarStyle(bar, 'display', '');
+          setBarStyle(bar, 'flex', '');
+        }
+        off += w + SEAM;
+      }
+      // The lowest column's dead second slot takes no space.
+      if (sc === 1 && bars[1]) {
+        setBarStyle(bars[1], 'position', 'absolute');
+        setBarStyle(bars[1], 'bottom', '0');
+        setBarStyle(bars[1], 'left', '0');
+        setBarStyle(bars[1], 'width', '0');
+        setBarStyle(bars[1], 'flex', '0 0 0');
+      }
+      col.style.flex = '0 0 ' + colW + 'px';
+      if (!col.classList.contains('qs-eq-col')) col.classList.add('qs-eq-col');
+      unit += sc;
+    });
+  }
+
+  function layoutHistogram(cols) {
+    cols = (cols || []).filter(Boolean);
+    if (!cols.length) return;
+    const host = cols[0].parentElement;
+    if (!host) return;
+    lastLayout = { host: host, cols: cols };
+    applyLayout(host, cols);
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', () => {
+      if (lastLayout && lastLayout.host && lastLayout.host.isConnected) {
+        applyLayout(lastLayout.host, lastLayout.cols);
+      }
+    });
   }
 
   // Treat every column; returns the total painted (non-zero) quarters.
   function treatColumns(cols, qc, opts) {
     let painted = 0;
     (cols || []).forEach(col => { painted += treatColumn(col, qc, opts); });
-    // The columns are contiguous (no container column gap); each painted bar
-    // is inset 2px from its column's shared edge, so the seam between every
-    // adjacent pair of bars, inside and between columns, is exactly 2px at
-    // any window width and zoom.
-    const parent = cols && cols[0] && cols[0].parentElement;
-    if (parent) { parent.style.columnGap = '0'; parent.style.gap = '0'; }
+    layoutHistogram(cols);
     return painted;
   }
 
@@ -403,6 +452,7 @@
 
   window.__bgdQSHistogram = {
     treatColumn: treatColumn, treatColumns: treatColumns,
+    layoutHistogram: layoutHistogram,
     rewriteAxis: rewriteAxis, restoreAxis: restoreAxis, undo: undo
   };
 })();
