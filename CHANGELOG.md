@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.12) After an extension update the popup no longer asks you to log in
+  again until you open a Backloggd page. The worker re-injects the sign-in
+  report into every open Backloggd tab on start, so the stored session stays
+  current without visiting the site.
+
 - (2.8.11) The numbered step lists put the marker inside the text flow, so
   a wrapped second line starts under the number instead of jumping in under
   the text.

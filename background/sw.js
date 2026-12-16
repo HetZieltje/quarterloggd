@@ -1187,6 +1187,49 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     return true; // async response
   });
 
+  // After an extension update the content scripts in already-open tabs are
+  // orphaned, so nothing re-reports the sign-in state until a page loads.
+  // Re-inject the report into every open Backloggd tab when the worker starts
+  // so the popup and options keep the stored session instead of asking to log
+  // in again. Reads only the public DOM (the signed-out attribute and the nav
+  // My Profile link), never session material.
+  function reportSessionFromPage() {
+    try {
+      const body = document.body;
+      const signedOut = !!(body && body.getAttribute('data-authenticated') === 'false');
+      const links = Array.prototype.slice.call(document.querySelectorAll('a'));
+      const mine = links.filter(function (x) {
+        return (x.textContent || '').trim() === 'My Profile';
+      })[0] || null;
+      let name = null;
+      if (mine) {
+        const m = String(mine.getAttribute('href') || '').match(/\/u\/([^/?#]+)/);
+        if (m) name = decodeURIComponent(m[1]);
+      }
+      const signedIn = !signedOut && !!name;
+      chrome.runtime.sendMessage({
+        type: 'bgd_qs2_session',
+        signedIn: signedIn,
+        username: signedIn ? name : null,
+      });
+    } catch (_) { /* page not injectable */ }
+  }
+  async function refreshSessionFromOpenTabs() {
+    if (!chrome.tabs || !chrome.scripting) return;
+    let tabs = [];
+    try { tabs = await chrome.tabs.query({ url: 'https://backloggd.com/*' }); }
+    catch (_) { return; }
+    for (const tab of tabs) {
+      if (typeof tab.id !== 'number') continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id }, func: reportSessionFromPage,
+        });
+      } catch (_) { /* tab not injectable yet */ }
+    }
+  }
+  refreshSessionFromOpenTabs();
+
   // The 2.1-2.2 bio verify marker has no reader since autobind was deleted
   // (2.5.13): delete any lingering copy at startup so it is never carried
   // forward. remove() is a no-op when the key is absent.
