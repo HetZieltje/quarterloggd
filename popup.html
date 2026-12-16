@@ -13,8 +13,8 @@
     </header>
 
     <section class="pp-mode" role="group" aria-label="Where should your ratings live?">
-      <button id="pp-mode-local" type="button" class="pp-seg" aria-pressed="false" data-tip="Your ratings stay on this computer only. They are never sent to the server.">Just on this computer</button>
-      <button id="pp-mode-cloud" type="button" class="pp-seg" aria-pressed="false" aria-describedby="pp-cloud-tip" data-tip-align="right" data-tip="Your ratings appear on all your computers and are kept if you reset this computer. Syncing sends your exact ratings to the Quarterloggd server.">Synced to the server</button>
+      <button id="pp-mode-local" type="button" class="pp-seg" aria-pressed="false">Just on this computer</button>
+      <button id="pp-mode-cloud" type="button" class="pp-seg" aria-pressed="false" aria-describedby="pp-cloud-tip">Synced to the server</button>
       <span id="pp-cloud-tip" class="pp-sr-only">Your ratings appear on all your computers and are kept if you reset this computer. Syncing sends your exact ratings to the Quarterloggd server.</span>
     </section>
 
@@ -45,8 +45,8 @@
         </div>
       </div>
       <div id="pp-actions" class="pp-row pp-actions hidden">
-        <button id="pp-check-status" type="button" class="pp-secondary" data-tip="Checks the server for changes and updates the status above.">Check sync status</button>
-        <button id="pp-disconnect" type="button" class="pp-danger-btn" data-tip="Keeps the ratings saved on this computer; only stops this computer syncing." data-tip-align="right">Turn off sync</button>
+        <button id="pp-check-status" type="button" class="pp-secondary">Check sync status</button>
+        <button id="pp-disconnect" type="button" class="pp-danger-btn">Turn off sync</button>
       </div>
     </section>
 
@@ -59,7 +59,7 @@
         <label class="pp-username-label" for="pp-username">Backloggd username</label>
         <div class="pp-row">
           <input id="pp-username" type="text" placeholder="For example, TestUser" maxlength="32" spellcheck="false" autocomplete="off" aria-label="Your Backloggd username">
-          <button id="pp-start" type="button" data-tip="Gets a short one-time code to use as the title of a public Backloggd list." data-tip-align="right">Get a code</button>
+          <button id="pp-start" type="button">Get a code</button>
         </div>
         <button id="pp-open-site" type="button" class="pp-link hidden">Open Backloggd in a new tab</button>
       </div>
