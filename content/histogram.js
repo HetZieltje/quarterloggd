@@ -254,28 +254,40 @@
     // half - matching the hover hitbox's half split.
     setBarStyle(bars[0], 'display', '');
     setBarStyle(bars[1], 'display', '');
-    // Stock box model: the site's columns flex to fill the widget (the same
-    // width the axis legend spans) and each stock bar fills its column minus
-    // a 2 px seam. The quarter bars copy that model exactly inside the same
-    // columns: each takes calc(50% - 2px) of a full column, the left bar flush
-    // at the column's left edge and the right bar at the column midpoint. The
-    // half-width lowest column uses calc(100% - 2px), keeping every rendered
-    // bar the same width and preserving the stock 2px seams.
-    setBarStyle(bars[0], 'width', 'calc(50% - 2px)');
-    setBarStyle(bars[0], 'left', '0');
-    setBarStyle(bars[1], 'width', 'calc(50% - 2px)');
-    setBarStyle(bars[1], 'left', '50%');
+    // Flex row instead of percentage left/width. Percentage positions round
+    // independently per column at fractional column widths, so one seam could
+    // land a pixel wider than its neighbour (the user caught blue at 1.5x red).
+    // A flex row with a fixed 2px gap and a 2px right pad gives every column
+    // the same internal and external seam at every window width while the two
+    // bars split the column equally and still scale to fill the axis. The pad
+    // is border-box so it sits INSIDE the column width instead of overflowing
+    // into the neighbour (content-box made every anchor 2px wider than its
+    // slot and collapsed the between-column seam to zero).
+    // The site stylesheet forces display:block !important on these anchors,
+    // so the flex row only wins with an inline important flag (compare first:
+    // an unchanged value performs no CSSOM write, keeping the style observer
+    // settled like every other bar write here).
+    if (a.style.getPropertyValue('display') !== 'flex' ||
+        a.style.getPropertyPriority('display') !== 'important') {
+      a.style.setProperty('display', 'flex', 'important');
+    }
+    setBarStyle(a, 'align-items', 'flex-end');
+    setBarStyle(a, 'box-sizing', 'border-box');
+    setBarStyle(a, 'gap', '2px');
+    setBarStyle(a, 'padding-right', '2px');
+    bars.forEach(b => {
+      setBarStyle(b, 'position', 'static');
+      setBarStyle(b, 'flex', '1 1 0');
+      setBarStyle(b, 'width', 'auto');
+      setBarStyle(b, 'left', 'auto');
+    });
     // The lowest column holds ONE real quarter (0.5 - the 0.25 slot is
     // never a rating). Its dead half used to reserve a whole half-column
     // of empty space beside the 0.5 bar, so the 0.5-1.0 span showed three
-    // bars with a hole between them (the user caught the open space on
-    // the axis for no reason). The lowest column now shrinks to HALF a
+    // bars with a hole between them. The lowest column now shrinks to HALF a
     // column through the stock flex model (grow 0.5 instead of 1, same basis):
-    // its single 0.5 bar fills the half column minus the seam, and the dead
-    // slot stops reserving space - 0.5, 0.75 and 1.0 read as three contiguous
-    // bars with the normal seams between them. Every other column keeps the
-    // site's own flex behaviour untouched, so the whole graph fills the widget
-    // and the axis exactly like the stock histogram does at every width.
+    // its single 0.5 bar fills the half column and the dead second bar takes
+    // none, so 0.5, 0.75 and 1.0 read as contiguous bars with the normal seams.
     // The half grow is written INLINE so it beats every site rule on every
     // surface (the home widget included). Full columns keep their native flex.
     const hasHalfFlex = col.style.flexGrow === '0.5' &&
@@ -289,12 +301,13 @@
     }
     if (!col.classList.contains('qs-eq-col')) col.classList.add('qs-eq-col');
     if (n === 1) {
-      // The half column's single 0.5 bar fills the column minus the stock
-      // seam, so the seam to the next column stays 2 px like every other.
-      setBarStyle(bars[0], 'width', 'calc(100% - 2px)');
-      setBarStyle(bars[0], 'left', '0');
+      // The single real quarter fills the half column; the dead 0.25 slot
+      // takes no space, keeping the seam to the next column at the stock 2 px.
+      // The flex gap would still bill the dead slot its 2 px, so the half
+      // column drops the gap entirely (one visible bar needs no inner seam).
+      setBarStyle(a, 'gap', '0');
+      setBarStyle(bars[1], 'flex', '0 0 0');
       setBarStyle(bars[1], 'width', '0');
-      setBarStyle(bars[1], 'left', '0');
     }
     if (!a.__qsTipWired) wireHover(a, col, qc, opts);
     return painted;
@@ -347,6 +360,20 @@
     targets.forEach(a => {
       const seed = a.__qsGraphSeed;
       const bars = [...a.querySelectorAll('.bar-h')];
+      // Drop the flex-row geometry so the anchor and bars return to the site's
+      // own block/absolute shape before the native shape is restored.
+      a.style.display = '';
+      a.style.alignItems = '';
+      a.style.boxSizing = '';
+      a.style.gap = '';
+      a.style.paddingRight = '';
+      bars.forEach(b => {
+        b.style.position = '';
+        b.style.flex = '';
+        b.style.width = '';
+        b.style.left = '';
+        b.style.display = '';
+      });
       if (seed && seed.synthetic) bars.forEach(b => b.remove());
       else bars.slice(1).forEach(b => b.remove());
       const bar = seed && seed.synthetic ? null : bars[0];

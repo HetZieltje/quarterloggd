@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.16) The personal-ratings histogram bars no longer round their gaps
+  independently per column: the quarter bars now sit in a flex row with one
+  fixed 2px seam inside each column and one fixed 2px seam between columns,
+  the seam padding sits inside the column width instead of overflowing into
+  the neighbour, and the lowest column's dead quarter slot no longer bills
+  itself a gap. Every gap between adjacent bars reads the same stock 2px at
+  every window width while the bars still scale to fill the axis.
 - (2.8.15) A presentation sweep across the popup, the settings page and the
   injected site surfaces put every control on one geometry: pill switches
   are 40x24 with a 16px knob and 4px insets, checkboxes and switch labels
