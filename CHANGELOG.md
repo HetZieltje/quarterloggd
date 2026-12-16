@@ -2,6 +2,8 @@
 
 ### Changed
 
+- (2.8.25) The rename confirmation now appears under the Computers list where
+  the name was changed, instead of at the top of the page.
 - (2.8.24) Your accounts keeps the account name even when the computer has a
   custom name; the server's account list no longer lets the device name
   replace the account label.
