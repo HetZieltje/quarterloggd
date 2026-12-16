@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.35) The quarter legend is now placed the same way the native site does:
+  the legend row sits in normal flow directly under the bars with its labels
+  pinned to the row's top, landing on the bars' baseline, with no arbitrary
+  margin.
 - (2.8.34) The quarter histogram's legend now uses the site's own label size
   instead of a smaller one, and the legend row is lifted to tuck against the
   bars' baseline the way the native legend does.

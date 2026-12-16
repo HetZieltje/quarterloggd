@@ -677,9 +677,9 @@
         place(first.left, null, 'left', '0.5★');
         place(last.left + last.width, null, 'left', '5★', true);
       }
-      // Lift the legend row so it tucks up against the bars' baseline the way
-      // the site's native legend does, instead of hanging below it.
-      axisRow.style.marginTop = '-6px';
+      // The site's native legend row sits in normal flow directly under the
+      // host with its labels pinned to the row's top, so the legend's top lands
+      // exactly on the bars' baseline. Mirror that with no extra margin.
       axisRow.__qsNativeAxis = true;
       if (lastLayout) lastLayout.axisRow = axisRow;
       return;
