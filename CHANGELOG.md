@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.29) Re-applying the profile histogram after a rating change or an
+  account switch no longer doubles the columns; the rebuild now starts from the
+  site's saved original columns instead of the already-built quarter columns.
 - (2.8.28) The profile histogram now shows one bar per quarter column,
   nineteen columns from 0.5 to 5.0, instead of two bars packed inside each
   half-star column, and hovering a column shows that quarter's own count and
