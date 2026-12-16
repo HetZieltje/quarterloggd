@@ -177,15 +177,18 @@ test('registry lock: caller-holds bind inside withRegistryLock completes; intern
   });
   assert.equal(committed.sid, 'Alice');
   assert.equal((await rig.store.getDevice('Alice')).userId, 7);
-  // Internal-lock park composes under the pending lock without nesting registry.
+  // Internal-lock registry ops compose under the pending lock without
+  // nesting registry; parks no longer exist.
   await rig.store.withPendingLock(async function () {
-    const park = await rig.store.parkDevice('Alice', 'disconnect');
-    assert.ok(park);
+    const scopes = await rig.store.listScopes();
+    assert.ok(Array.isArray(scopes));
   });
-  assert.equal((await rig.store.listParked()).length, 1);
+  assert.equal((await rig.store.listScopes()).length, 1, 'no park slots are written');
+  assert.equal(typeof rig.store.parkDevice, 'undefined');
+  assert.equal(typeof rig.store.listParked, 'undefined');
 });
 
-test('v2-keys exports the same constants and key strings the store re-exports', function () {
+test('v2-keys exports the same constants and key strings the store re-exports', async function () {
   const QS2Keys = require('../../background/keys.js');
   const QS2Devices = require('../../background/devices.js');
   assert.equal(QS2Keys.PREFIX, 'bgd_qs2_');
@@ -196,16 +199,22 @@ test('v2-keys exports the same constants and key strings the store re-exports', 
   assert.equal(QS2Keys.retiredKey('dev1'), 'bgd_qs2_retired_dev1');
   assert.deepEqual(QS2Keys.parseAccountKey('bgd_qs2_queue_acct'),
     { family: 'queue', account: 'acct' });
-  // pickRemovalSigner: same userId+serverUrl survivor, never the parked id.
-  const park = { deviceId: 'parked1', record: { userId: 7, serverUrl: 'https://s', deviceId: 'parked1' } };
-  const devices = [
-    { deviceId: 'parked1', userId: 7, serverUrl: 'https://s' },
-    { deviceId: 'other1', userId: 8, serverUrl: 'https://s' },
-    { deviceId: 'live123', userId: '7', serverUrl: 'https://s' },
-  ];
-  assert.equal(QS2Devices.pickRemovalSigner(park, devices).deviceId, 'live123');
-  assert.equal(QS2Devices.pickRemovalSigner(park, devices.slice(0, 2)), null);
-  assert.equal(QS2Devices.pickRemovalSigner(null, devices), null);
+  // The park slot and the removal signer are removed: no park APIs remain,
+  // and a stale park record no longer blocks reuse.
+  const rig = createRig();
+  const t = rig.clock.now;
+  await rig.seed({
+    [rig.QS2Store.devKey('Alice')]: { userId: 7, publicId: 'P1', username: 'Alice', deviceId: 'reuse-device-id-00000000001', serverUrl: 'http://localhost:8787', boundAt: t - 1000 },
+    [rig.QS2Store.scopeKey('alice')]: { sid: 'Alice', userId: 7, publicId: 'P1', username: 'Alice', at: t - 1000 },
+    [rig.QS2Store.uidKey(7)]: { sid: 'Alice', userId: 7, publicId: 'P1' },
+    [rig.QS2Store.pubKey('P1')]: { sid: 'Alice', userId: 7, publicId: 'P1' },
+  });
+  const decision = await rig.store.pickReuseDevice('Alice', 'http://localhost:8787');
+  assert.equal(decision.reuse, true, 'reuse is not denied by a stale park record');
+  assert.equal(typeof rig.store.parkDevice, 'undefined');
+  assert.equal(typeof rig.store.listParked, 'undefined');
+  assert.equal(typeof rig.store.pickRemovalSigner, 'undefined');
+  assert.equal(typeof rig.store.previewCombine, 'undefined');
 });
 
 test('stale apply markers do not suppress a later real edit', async function () {

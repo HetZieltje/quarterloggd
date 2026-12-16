@@ -45,37 +45,40 @@ async function settle(timers, donePromise) {
 
 test('statusText maps every stage and falls back for unknown ones', function () {
   assert.equal(Flow.statusText('checking'), 'Checking Backloggd...');
-  assert.match(Flow.statusText('polling', { poll: 2, max: 7 }), /\(check 2\/7\)/);
-  assert.equal(Flow.statusText('verifying'), 'List found - verifying...');
-  assert.match(Flow.statusText('pow', { attempt: 1, max: 3 }), /attempt 1\/3/);
-  assert.equal(Flow.statusText('solving'), 'Solving the proof-of-work...');
-  assert.match(Flow.statusText('pow_retry', { waitMs: 5000 }), /retrying in 5s/);
+  // No attempt counters in the new copy: info is ignored entirely.
+  assert.equal(Flow.statusText('polling', { poll: 2, max: 7 }), 'Looking for your list on Backloggd...');
+  assert.equal(Flow.statusText('verifying'), 'List found. Checking...');
+  assert.equal(Flow.statusText('pow', { attempt: 1, max: 3 }), 'Backloggd is blocking the check. Trying through the sync server...');
+  assert.equal(Flow.statusText('solving'), 'Finishing the check with the sync server...');
+  assert.equal(Flow.statusText('pow_retry', { waitMs: 5000 }), 'Backloggd is still blocking the check. Trying again in 5 seconds...');
   assert.equal(Flow.statusText('mystery_stage'), 'Working...');
 });
 
 test('friendlyError translates actionable codes and passes unknown ones through', function () {
   assert.match(Flow.friendlyError('rate_limited', 90), /about 2 minutes/);
   assert.match(Flow.friendlyError('rate_limited', undefined, { hasToken: true }), /still valid/);
-  assert.match(Flow.friendlyError('challenge_expired'), /start the challenge again/);
-  assert.match(Flow.friendlyError('no_pending_challenge'), /no longer pending/);
-  assert.match(Flow.friendlyError('anubis_blocked', 0, { hasToken: true }), /bot-wall/);
-  assert.match(Flow.friendlyError('token_not_found', 0, { carrier: 'list' }), /list titled/);
-  assert.match(Flow.friendlyError('token_not_found', 0, { carrier: 'bio' }), /in your bio/);
-  assert.match(Flow.friendlyError('http_502'), /\(502\)/);
-  assert.match(Flow.friendlyError('http_503'), /temporarily unavailable/);
+  assert.equal(Flow.friendlyError('challenge_expired'), 'This code has expired or was already used. Get a new code and try again.');
+  assert.equal(Flow.friendlyError('no_pending_challenge'), 'This code has expired or was already used. Get a new code and try again.');
+  assert.match(Flow.friendlyError('anubis_blocked', 0, { hasToken: true }), /blocking checks/);
+  assert.match(Flow.friendlyError('anubis_blocked', 0, { hasToken: true }), /code stays valid/);
+  // The new copy does not branch on the carrier for token_not_found.
+  const notFound = 'The server cannot see a public list with this code as its title yet. Check that the list is public and the title matches the code exactly, then try again.';
+  assert.equal(Flow.friendlyError('token_not_found', 0, { carrier: 'list' }), notFound);
+  assert.equal(Flow.friendlyError('token_not_found', 0, { carrier: 'bio' }), notFound);
+  assert.equal(Flow.friendlyError('http_502'), 'The server returned an error. Try again in a moment.');
+  assert.doesNotMatch(Flow.friendlyError('http_502'), /502/);
+  assert.equal(Flow.friendlyError('http_503'), 'The server is temporarily unavailable. Try again in a moment.');
   assert.match(Flow.friendlyError('Failed to fetch'), /Could not reach the sync server/);
-  assert.match(Flow.friendlyError('unknown_type'), /reload the extension/);
+  assert.match(Flow.friendlyError('unknown_type'), /out of date\. Reload the extension/);
   assert.equal(Flow.friendlyError('totally_unknown_code'), null);
   assert.equal(Flow.friendlyError(''), null);
 });
 
-test('D-group: friendlyError covers scope_invalid_identity, pubkey_mismatch, combine_*', function () {
-  assert.match(Flow.friendlyError('scope_invalid_identity'), /invalid account identity/);
-  assert.match(Flow.friendlyError('pubkey_mismatch'), /Claim it as new account|claim/);
-  assert.match(Flow.friendlyError('combine_cross_account'), /different sync accounts/);
-  assert.match(Flow.friendlyError('combine_same_scope'), /same local scope/);
-  assert.match(Flow.friendlyError('combine_plan_stale'), /preview it again/);
-  assert.match(Flow.friendlyError('combine_something_new'), /cannot be combined/);
+test('D-group: friendlyError covers scope_invalid_identity, pubkey_mismatch', function () {
+  assert.equal(Flow.friendlyError('scope_invalid_identity'), 'The server sent account details Quarterloggd could not read. Reload the extension and try again.');
+  assert.match(Flow.friendlyError('pubkey_mismatch'), /not the one already set up for that username/);
+  assert.match(Flow.friendlyError('pubkey_mismatch'), /set it up as new/);
+  assert.match(Flow.friendlyError('pubkey_mismatch'), /use the computer that is already set up/);
 });
 
 test('D-group: pubkey_mismatch - declined claim sends no retry', async function () {

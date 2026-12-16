@@ -174,15 +174,11 @@ test('P16 malformed group mid-file aborts all, zero applies', async function () 
   assert.equal(await rig.store.getStars('GoodOne', '730'), undefined);
 });
 
-test('Combine journal resume/discard flags route to store, plain path needs confirm', async function () {
+test('removed combine router messages are unknown_type', async function () {
   const rig = createRig();
-  // Seed a journal via a real combine would be heavy; stub-free path: use store journal key shape from listCombineJournals.
-  // Instead verify discard of unknown journal is ok and resume reports not found.
   const router = makeRouter(rig);
-  const disc = await router.handle({ type: 'qs2_combineScopes', srcSid: 'SrcX', dstSid: '', resume: false, discard: true });
-  assert.equal(disc.ok, true);
-  const res = await router.handle({ type: 'qs2_combineScopes', srcSid: 'SrcX', dstSid: '', resume: true, discard: false });
-  assert.equal(res.ok, false); assert.equal(res.error, 'combine_not_found');
-  const plain = await router.handle({ type: 'qs2_combineScopes', srcSid: 'SrcX', dstSid: 'DstX' });
-  assert.equal(plain.error, 'combine_plan_stale');
+  // The combine message type is gone from the router entirely.
+  assert.deepEqual(await router.handle({ type: 'qs2_combineScopes', srcSid: 'SrcX', dstSid: '', resume: false, discard: true }), { ok: false, error: 'unknown_type' });
+  assert.deepEqual(await router.handle({ type: 'qs2_combineScopes', srcSid: 'SrcX', dstSid: '', resume: true, discard: false }), { ok: false, error: 'unknown_type' });
+  assert.deepEqual(await router.handle({ type: 'qs2_combineScopes', srcSid: 'SrcX', dstSid: 'DstX' }), { ok: false, error: 'unknown_type' });
 });

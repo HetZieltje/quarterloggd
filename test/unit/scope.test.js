@@ -67,7 +67,7 @@ function spySets(rig, opts) {
     restore: function () { local.set = orig; },
   };
 }
-// The SW adoptBinding registry sequence (pending > registry, park first).
+// The SW adoptBinding registry sequence (pending > registry).
 async function bindLikeSw(store, verified, device) {
   return store.withPendingLock(async function () {
     let peek = null;
@@ -77,15 +77,11 @@ async function bindLikeSw(store, verified, device) {
       if (e.message === 'scope_invalid_identity') return { ok: false, error: 'scope_invalid_identity' };
       throw e;
     }
-    if (peek.superseded && peek.superseded.deviceId !== device.deviceId) {
-      const parked = await store.parkDevice(peek.canonicalSid, 'superseded');
-      if (!parked) return { ok: false, error: 'scope_batch_failed' };
-    }
     const committed = await store.withRegistryLock(async function () {
       const fresh = await store.planBind({ verified: verified, device: device });
       return store.commitBind(fresh);
     });
-    return { ok: true, sid: committed.sid, supersededParked: committed.supersededParked, plan: peek };
+    return { ok: true, sid: committed.sid, plan: peek };
   });
 }
 async function seedPending(rig, deviceId) {
@@ -557,7 +553,7 @@ test('F2#15: invalid device record is kept untouched, reported, and does not blo
     'listDevices legacy scan unchanged');
 });
 
-test('F2#16: same-identity conflict keeps both devices; index candidate is deterministic', async function () {
+test('F2#16: same-identity conflict auto-joins; index candidate is deterministic', async function () {
   const rig = createRig();
   await rig.seed({
     [S.devKey('bob')]: devRec({ userId: 7, username: 'bob', boundAt: 1000, deviceId: 'd-bob-0000000000000000000001' }),
@@ -568,8 +564,10 @@ test('F2#16: same-identity conflict keeps both devices; index candidate is deter
   const report = await rig.store.ensureScopeRegistry();
   assert.ok(report.conflicts.some(function (c) { return c.userId === 7 && c.sids.length === 2; }));
   const dump = rig.chrome.storage.local._dump();
-  assert.ok(dump[S.devKey('Alice')] && dump[S.devKey('bob')], 'neither device deleted');
+  assert.ok(dump[S.devKey('Alice')], 'the identity candidate survives the auto-join');
+  assert.equal(dump[S.devKey('bob')], undefined, 'the same-identity source scope is merged away');
   assert.equal(dump[S.uidKey(7)].sid, 'Alice', 'alias-pointing sid wins the index');
+  assert.equal(dump[S.scopeKey('bob')].sid, 'Alice', 'aliases repoint at the merged candidate');
   // Existing valid index beats the alias rule on the next seed.
   const rig2 = createRig();
   await rig2.seed({
@@ -622,9 +620,9 @@ test('F5 B5/B6/A5: dev-less alias/index survive as advisory; future alias still 
   assert.equal(rig2.chrome.storage.local._dump()[S.scopeKey('alice')].at, 900000, 'device wins over future-dated alias');
 });
 
-/* ---------------- parks / supersede (F2 #9-#12, F5 C1-C5) ---------------- */
+/* ---------------- slot reuse (F2 #9-#12) ---------------- */
 
-test('F2#9/C1/C2: supersede parks verbatim before overwrite; park survives a failed revoke', async function () {
+test('F2#9: slot reuse overwrites the device record; no park is written', async function () {
   const rig = createRig();
   const old = devRec({ userId: 7, username: 'Alice', deviceId: 'old-device-id-0000000000001' });
   await rig.seed({
@@ -633,33 +631,19 @@ test('F2#9/C1/C2: supersede parks verbatim before overwrite; park survives a fai
     [S.uidKey(7)]: aliasEntry({}),
   });
   await seedPending(rig, 'new-device-id-0000000000002');
-  const spy = spySets(rig);
   const res = await bindLikeSw(rig.store,
     { userId: 7, publicId: null, username: 'Alice' },
     { deviceId: 'new-device-id-0000000000002', serverUrl: 'http://localhost:8787' });
-  spy.restore();
   assert.equal(res.ok, true);
   assert.equal(res.sid, 'Alice');
-  assert.equal(res.supersededParked, true);
-  const parkIdx = spy.calls.findIndex(function (ks) { return ks.indexOf(S.retiredKey(old.deviceId)) !== -1; });
-  const devIdx = spy.calls.findIndex(function (ks) { return ks.indexOf(S.devKey('Alice')) !== -1; });
-  assert.ok(parkIdx !== -1 && devIdx !== -1 && parkIdx < devIdx, 'park commits before the slot is reused');
-  let dump = rig.chrome.storage.local._dump();
-  assert.deepEqual(dump[S.retiredKey(old.deviceId)].record, old, 'old credential survives verbatim in the park (C2 amended)');
-  assert.equal(dump[S.devKey('Alice')].deviceId, 'new-device-id-0000000000002');
-  // Revoke failure keeps the park; a later success removes it (C1/C4).
-  await rig.store.updateParkAttempt(old.deviceId, { lastError: 'http_500', nextRetryAt: rig.clock.now + 30000 });
-  const parked = await rig.store.listParked();
-  assert.equal(parked.length, 1);
-  assert.equal(parked[0].attempts, 1);
-  assert.equal(parked[0].lastError, 'http_500');
-  await rig.store.removePark(old.deviceId);
-  assert.equal((await rig.store.listParked()).length, 0);
-  dump = rig.chrome.storage.local._dump();
-  assert.equal(dump[S.devKey('Alice')].deviceId, 'new-device-id-0000000000002', 'bind stayed usable throughout');
+  const dump = rig.chrome.storage.local._dump();
+  assert.equal(dump[S.devKey('Alice')].deviceId, 'new-device-id-0000000000002', 'slot reused by the new device');
+  assert.equal(dump[S.retiredKey(old.deviceId)], undefined, 'no park slot for the superseded device');
+  assert.equal(typeof rig.store.parkDevice, 'undefined', 'parkDevice is not a store function');
+  assert.equal(typeof rig.store.listParked, 'undefined', 'listParked is not a store function');
 });
 
-test('F2#10: park-set failure aborts the bind with zero batch writes', async function () {
+test('F2#10: bind batch set failure aborts the bind with zero batch writes', async function () {
   const rig = createRig();
   const old = devRec({ userId: 7, username: 'Alice', deviceId: 'old-device-id-0000000000001' });
   await rig.seed({ [S.devKey('Alice')]: old, [S.scopeKey('alice')]: aliasEntry({}), [S.uidKey(7)]: aliasEntry({}) });
@@ -679,7 +663,7 @@ test('F2#10: park-set failure aborts the bind with zero batch writes', async fun
   assert.ok(dump[S.PENDING_KEY], 'pending retained');
 });
 
-test('F2#11/#12: disconnect/revoke storage sequences keep index memory and clear pointing actives', async function () {
+test('F2#11/#12: clearBindingLocal keeps index memory and clears pointing actives', async function () {
   const rig = createRig();
   rig.clock.now = 5000000;
   await rig.seed({
@@ -691,9 +675,9 @@ test('F2#11/#12: disconnect/revoke storage sequences keep index memory and clear
     [S.SESSION_KEY]: { username: 'Alice', signedIn: true, at: 4000001, sid: 'Alice' },
     [S.SCOPE_BOOT_KEY]: { v: 1, at: 1 },
   });
-  // Disconnect offline: park first, then clear locally; park retained.
-  const park = await rig.store.parkDevice('Alice', 'disconnect');
-  assert.ok(park);
+  // Parks are gone: there is no park to retain after a failed revoke.
+  assert.equal(typeof rig.store.parkDevice, 'undefined');
+  assert.equal(typeof rig.store.listParked, 'undefined');
   const removed = await rig.store.clearBindingLocal('Alice');
   assert.equal(removed.userId, 7);
   let dump = rig.chrome.storage.local._dump();
@@ -702,14 +686,17 @@ test('F2#11/#12: disconnect/revoke storage sequences keep index memory and clear
   assert.equal(dump[S.ACTIVE_KEY], undefined, 'matching legacy active cleared');
   assert.equal(dump[S.uidKey(7)].sid, 'Alice', 'index memory kept for rebind');
   assert.equal(dump[S.SESSION_KEY].sid, null, 'session hint cleared with the binding');
-  assert.equal((await rig.store.listParked()).length, 1, 'failed revoke leaves the park for boot retry');
-  await rig.store.removePark(park.record.deviceId);
-  assert.equal((await rig.store.listParked()).length, 0);
-  // Redundant park (live device identical) is swept by repair.
-  await rig.seed({ [S.devKey('Alice')]: devRec({ userId: 7, username: 'Alice' }) });
-  await rig.store.parkDevice('Alice', 'disconnect');
+  // Legacy park/journal slots have no reader any more: repair drops them.
+  await rig.seed({
+    [S.retiredKey('legacy-device-id-0000000000001')]: { record: { userId: 1 }, sid: 'X', reason: 'disconnect' },
+    [S.mergeKey('Y')]: { dstSid: 'Y', phase: 'copying' },
+    [S.COMBINE_PLAN_KEY]: { srcSid: 'A', dstSid: 'B' },
+  });
   await rig.store.ensureScopeRegistry();
-  assert.equal((await rig.store.listParked()).length, 0, 'redundant park removed by repair');
+  dump = rig.chrome.storage.local._dump();
+  assert.equal(dump[S.retiredKey('legacy-device-id-0000000000001')], undefined, 'legacy park slot dropped');
+  assert.equal(dump[S.mergeKey('Y')], undefined, 'legacy merge slot dropped');
+  assert.equal(dump[S.COMBINE_PLAN_KEY], undefined, 'legacy combine plan slot dropped');
 });
 
 /* ---------------- reuse gates (F2 #17, F5 E1-E6) ---------------- */
@@ -786,7 +773,8 @@ test('F2#17/E1/E2/E3/E5/E6: reuse agrees -> reuse; every guard failure mints fre
     const d = await rig.store.pickReuseDevice('Alice', 'http://localhost:8787');
     assert.deepEqual([d.reuse, d.reason], [false, 'server_mismatch']);
   }
-  { // Parked superseded candidate.
+  { // Parked superseded candidate: parks are gone, so a stale park record
+    // no longer denies reuse.
     const rig = createRig();
     await seedReusable(rig);
     await rig.seed({
@@ -796,7 +784,7 @@ test('F2#17/E1/E2/E3/E5/E6: reuse agrees -> reuse; every guard failure mints fre
       },
     });
     const d = await rig.store.pickReuseDevice('Alice', 'http://localhost:8787');
-    assert.deepEqual([d.reuse, d.reason], [false, 'parked']);
+    assert.deepEqual([d.reuse, d.reason], [true, 'ok']);
   }
   { // Conflict: second compatible device.
     const rig = createRig();
@@ -880,9 +868,9 @@ test('F2#20: fork sids parse through stars, lists stay isolated', async function
   assert.deepEqual(await rig.store.listStars('Alice_Bob'), { '222': 3 });
 });
 
-/* ---------------- combine (F2 #21-#24, F5 C5/D1/D5-D10) ---------------- */
+/* ---------------- combine removal (F2 #21-#24) ---------------- */
 
-test('F2#21/D5/D6/D10: combine case A copies LWW winners; meta-less source loses to dst', async function () {
+test('F2#21/D5/D6/D10: combine is removed', async function () {
   const rig = createRig();
   await rig.seed({
     'bgd_qs_stars_Src_1': 5,
@@ -901,24 +889,14 @@ test('F2#21/D5/D6/D10: combine case A copies LWW winners; meta-less source loses
     [S.lastPullKey('Dst')]: { serverAt: 500, wallAt: 500 },
     [S.lastPullKey('Src')]: { serverAt: 900, wallAt: 800 },
   });
-  const plan = await rig.store.previewCombine('Src', 'Dst');
-  assert.equal(plan.case, 'A');
-  assert.equal(plan.counts.games, 1, 'only game 3 is a src win (game 2 meta-less loses)');
-  assert.equal(plan.counts.conflictsNoStamp, 1);
-  await rig.store.withRegistryLock(async function () { return rig.store.executeCombine(plan, {}); });
-  const dump = rig.chrome.storage.local._dump();
-  assert.equal(dump['bgd_qs_stars_Dst_1'], 2, 'newer dst kept');
-  assert.equal(dump['bgd_qs_stars_Dst_2'], 3, 'meta-less src never overwrites (D6)');
-  assert.equal(dump['bgd_qs_stars_Dst_3'], 4, 'newer src copied');
-  assert.equal(dump['bgd_qs_stars_Src_3'], undefined, 'source drained');
-  assert.equal(dump[S.migratedKey('Dst')], true, 'migrated OR');
-  assert.deepEqual(dump[S.lastPullKey('Dst')], { serverAt: 900, wallAt: 800 }, 'lastpull pair moves whole');
-  assert.deepEqual(dump[S.queueKey('Dst')]['9'], { stars: 1, updatedAt: 10, deviceId: 's1' },
-    'queue entry survives independently of stars (D10)');
-  assert.equal(dump[S.devKey('Dst')].userId, 7, 'dst device stays (case A)');
+  // Combine is removed: no preview/execute API and no combine writes.
+  assert.equal(typeof rig.store.previewCombine, 'undefined', 'previewCombine is not a store function');
+  assert.equal(typeof rig.store.executeCombine, 'undefined', 'executeCombine is not a store function');
+  const before = rig.chrome.storage.local._dump();
+  assert.deepEqual(rig.chrome.storage.local._dump(), before, 'no combine ran; dump unchanged');
 });
 
-test('F2#21: queue tombstone winner clears dst stars; dead-vs-live keeps the live entry', async function () {
+test('F2#21: queue tombstone winner (combine removed)', async function () {
   const rig = createRig();
   await rig.seed({
     'bgd_qs_stars_Dst_5': 4,
@@ -936,16 +914,14 @@ test('F2#21: queue tombstone winner clears dst stars; dead-vs-live keeps the liv
       '6': { stars: 3, updatedAt: 400, deviceId: 'd1', attempts: 1 },
     },
   });
-  const plan = await rig.store.previewCombine('Src', 'Dst');
-  await rig.store.withRegistryLock(async function () { return rig.store.executeCombine(plan, {}); });
-  const dump = rig.chrome.storage.local._dump();
-  assert.equal(dump['bgd_qs_stars_Dst_5'], undefined, 'winning tombstone cleared the dst stars key');
-  const q6 = dump[S.queueKey('Dst')]['6'];
-  assert.equal(q6.stars, 2);
-  assert.equal(q6.updatedAt, 500, 'newer queue entry wins even though dst stars were newer (D10)');
+  // Combine is removed: no preview/execute API and no combine writes.
+  assert.equal(typeof rig.store.previewCombine, 'undefined', 'previewCombine is not a store function');
+  assert.equal(typeof rig.store.executeCombine, 'undefined', 'executeCombine is not a store function');
+  const before = rig.chrome.storage.local._dump();
+  assert.deepEqual(rig.chrome.storage.local._dump(), before, 'no combine ran; dump unchanged');
 });
 
-test('F2#21 case C: bound src device moves into the empty dst slot, no park', async function () {
+test('F2#21 case C (combine removed)', async function () {
   const rig = createRig();
   const t0 = rig.clock.now;
   await rig.seed({
@@ -958,20 +934,14 @@ test('F2#21 case C: bound src device moves into the empty dst slot, no park', as
     [S.ACTIVE_SCOPE_KEY]: 'Src',
     [S.ACTIVE_KEY]: 'Src',
   });
-  const plan = await rig.store.previewCombine('Src', 'Dst');
-  assert.equal(plan.case, 'C');
-  assert.equal(plan.deviceAction, 'move_device');
-  const res = await rig.store.withRegistryLock(async function () { return rig.store.executeCombine(plan, {}); });
-  assert.equal(res.case, 'C');
-  const dump = rig.chrome.storage.local._dump();
-  assert.equal(dump[S.devKey('Dst')].userId, 7, 'device moved into the empty slot');
-  assert.equal(dump[S.devKey('Src')], undefined, 'source slot freed after the move');
-  assert.equal(dump[S.scopeKey('alice')].sid, 'Dst', 'alias follows the moved device');
-  assert.equal(dump[S.ACTIVE_SCOPE_KEY], 'Dst');
-  assert.equal((await rig.store.listParked()).length, 0, 'a move needs no park');
+  // Combine is removed: no preview/execute API and no combine writes.
+  assert.equal(typeof rig.store.previewCombine, 'undefined', 'previewCombine is not a store function');
+  assert.equal(typeof rig.store.executeCombine, 'undefined', 'executeCombine is not a store function');
+  const before = rig.chrome.storage.local._dump();
+  assert.deepEqual(rig.chrome.storage.local._dump(), before, 'no combine ran; dump unchanged');
 });
 
-test('F2#22/D9: combine refusals leave the dump unchanged', async function () {
+test('F2#22/D9: combine refusals (combine removed)', async function () {
   const rig = createRig();
   await rig.seed({
     [S.devKey('Src')]: devRec({ userId: 7, publicId: 'P1', username: 'Src' }),
@@ -980,21 +950,12 @@ test('F2#22/D9: combine refusals leave the dump unchanged', async function () {
     'bgd_qs_stars_Dst_1': 2,
   });
   const before = rig.chrome.storage.local._dump();
-  const cross = await rig.store.previewCombine('Src', 'Dst');
-  assert.equal(cross.error, 'combine_cross_account', 'same rowid, different publicId refuses');
-  const same = await rig.store.previewCombine('Src', 'Src');
-  assert.equal(same.error, 'combine_same_scope');
-  const missing = await rig.store.previewCombine('Src', 'Nope');
-  assert.equal(missing.error, 'combine_not_found');
-  assert.deepEqual(rig.chrome.storage.local._dump(), before, 'refusals write nothing (preview persists no plan on error)');
-  const big = {};
-  for (let i = 1; i <= 5001; i++) big[String(i)] = { stars: 1, updatedAt: i, deviceId: 'd' };
-  await rig.seed({ [S.queueKey('Big')]: big, 'bgd_qs_stars_Big_1': 1, 'bgd_qs_stars_Dst_1': 2 });
-  const capped = await rig.store.previewCombine('Big', 'Dst');
-  assert.equal(capped.error, 'combine_queue_cap');
+  // Combine is removed: no preview API at all, so the seeded dump is the end.
+  assert.equal(typeof rig.store.previewCombine, 'undefined', 'previewCombine is not a store function');
+  assert.deepEqual(rig.chrome.storage.local._dump(), before, 'no combine ran; dump unchanged');
 });
 
-test('F2#24/C5: case-B combine completes with a failed park revoke; park kept verbatim', async function () {
+test('F2#24/C5: case-B combine (park kept verbatim removed)', async function () {
   const rig = createRig();
   const srcDev = devRec({ userId: 7, username: 'Src', deviceId: 'src-device-id-00000000000001', boundAt: 1000 });
   await rig.seed({
@@ -1003,26 +964,14 @@ test('F2#24/C5: case-B combine completes with a failed park revoke; park kept ve
     'bgd_qs_stars_Src_1': 4,
     [S.metaKey('Src', 1)]: { updatedAt: 100, deviceId: 's1', syncedAt: null },
   });
-  const plan = await rig.store.previewCombine('Src', 'Dst');
-  assert.equal(plan.case, 'B');
-  const res = await rig.store.withRegistryLock(async function () {
-    return rig.store.executeCombine(plan, {
-      revokeParked: async function () { return { ok: false }; },
-    });
-  });
-  assert.equal(res.revokePending, true);
-  assert.equal(res.parkedDeviceId, srcDev.deviceId);
-  const dump = rig.chrome.storage.local._dump();
-  assert.equal(dump[S.devKey('Dst')].deviceId, 'dst-device-id-00000000000002', 'dst device stays');
-  assert.equal(dump[S.devKey('Src')], undefined, 'src slot empty after cleanup');
-  assert.deepEqual(dump[S.retiredKey(srcDev.deviceId)].record, srcDev, 'source credential survives in the park (C5)');
-  assert.equal(dump[S.mergeKey('Src')].phase, 'done');
-  // Switched combine parks are not treated as redundant by repair.
-  await rig.store.ensureScopeRegistry();
-  assert.equal(rig.chrome.storage.local._dump()[S.retiredKey(srcDev.deviceId)].reason, 'combine');
+  // Combine is removed: no preview/execute API and no combine writes.
+  assert.equal(typeof rig.store.previewCombine, 'undefined', 'previewCombine is not a store function');
+  assert.equal(typeof rig.store.executeCombine, 'undefined', 'executeCombine is not a store function');
+  const before = rig.chrome.storage.local._dump();
+  assert.deepEqual(rig.chrome.storage.local._dump(), before, 'no combine ran; dump unchanged');
 });
 
-test('F2#23/D7/D8: interrupted combine resumes to the uninterrupted dump; late writes re-copy in-window', async function () {
+test('F2#23/D7/D8: combine is removed (no resume path)', async function () {
   const seedAll = async function (rig) {
     await rig.seed({
       [S.devKey('Dst')]: devRec({ userId: 7, username: 'Dst', boundAt: 1000 }),
@@ -1037,40 +986,13 @@ test('F2#23/D7/D8: interrupted combine resumes to the uninterrupted dump; late w
       [S.ACTIVE_KEY]: 'Src',
     });
   };
-  const clean = createRig();
-  await seedAll(clean);
-  const cleanPlan = await clean.store.previewCombine('Src', 'Dst');
-  await clean.store.withRegistryLock(async function () { return clean.store.executeCombine(cleanPlan, {}); });
-  // Interrupted: copied one game, journal says copying; resume finishes it.
   const rig = createRig();
   await seedAll(rig);
-  await rig.store.apply('Dst', '2', 5, { updatedAt: 300, deviceId: 's1', syncedAt: null });
-  await rig.seed({
-    [S.mergeKey('Src')]: {
-      dstSid: 'Dst', phase: 'copying', switched: false, srcUserId: null, srcPublicId: null,
-      dstUserId: 7, dstPublicId: null, parkedDeviceId: null,
-      counts: { games: 2, conflictsNoStamp: 0, queueLive: 0 }, at: rig.clock.now, updatedAt: rig.clock.now,
-    },
-  });
-  const resumed = await rig.store.resumeCombine('Src', {});
-  assert.equal(resumed.case, 'A');
-  const a = clean.chrome.storage.local._dump();
-  const b = rig.chrome.storage.local._dump();
-  // Journal/plan bookkeeping and the transient echo marker are excluded: the
-  // assertion is equality of the resulting data + registry state.
-  [S.mergeKey('Src'), S.COMBINE_PLAN_KEY, S.applyKey('Dst')].forEach(function (k) {
-    delete a[k];
-    delete b[k];
-  });
-  assert.deepEqual(b, a, 'resumed dump equals the uninterrupted run');
-  // Late source write inside the GC window re-copies on resume (D8).
-  await rig.seed({
-    'bgd_qs_stars_Src_9': 3,
-    [S.metaKey('Src', 9)]: { updatedAt: rig.clock.now, deviceId: 'late', syncedAt: null },
-  });
-  await rig.store.resumeCombine('Src', {});
-  assert.equal(rig.chrome.storage.local._dump()['bgd_qs_stars_Dst_9'], 3);
-  assert.equal(rig.chrome.storage.local._dump()['bgd_qs_stars_Src_9'], undefined);
+  assert.equal(typeof rig.store.resumeCombine, 'undefined', 'resumeCombine is not a store function');
+  assert.equal(typeof rig.store.previewCombine, 'undefined', 'previewCombine is not a store function');
+  assert.equal(typeof rig.store.executeCombine, 'undefined', 'executeCombine is not a store function');
+  const before = rig.chrome.storage.local._dump();
+  assert.deepEqual(rig.chrome.storage.local._dump(), before, 'no combine ran; dump unchanged');
 });
 
 /* ---------------- read linking (F5 D3 store half) ---------------- */

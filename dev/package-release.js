@@ -28,6 +28,8 @@ const EXTRA_FILES = [
   'options/options.css',
   'options/popup.css',
   'options/export-core.js',
+  'options/connect-flow.js',
+  'options/error-copy.js',
 ];
 // Folders that ship, with the only file types allowed inside them.
 const FOLDERS = [

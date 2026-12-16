@@ -237,15 +237,34 @@ test('qs2_disconnect best-effort revokes the server device before clearing local
   assert.equal(await rig.store.getActiveAccount(), null);
 });
 
-test('qs2_disconnect still clears locally when the server is unreachable', async function () {
+test('qs2_disconnect keeps the local binding when the server revoke fails', async function () {
   const rig = createRig({
     fetch: async function () { throw new Error('network_down'); },
   });
   await rig.bind('acct', { deviceId: 'd1' });
   const router = makeRouter(rig);
+  // The server is unreachable: the revoke never succeeds, so the binding
+  // stays and the failure is surfaced.
+  assert.deepEqual(await router.handle({ type: 'qs2_disconnect' }), { ok: false, error: 'disconnect_revoke_failed' });
+  assert.notEqual(await rig.store.getDevice('acct'), null, 'binding kept while the revoke fails');
+  assert.equal((await rig.store.getSettings()).lastError, 'disconnect_revoke_failed');
+  // Once the server answers, the same disconnect revokes and clears locally.
+  rig.setFetch(async function () { return { status: 200, body: { ratings: [], accepted: 0, rejected: 0 } }; });
   assert.deepEqual(await router.handle({ type: 'qs2_disconnect' }), { ok: true });
   assert.equal(await rig.store.getDevice('acct'), null);
   assert.equal(await rig.store.getActiveAccount(), null);
+});
+
+test('qs2_deleteCloudAccount clears the binding but keeps local ratings', async function () {
+  const rig = createRig();
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.seed({ 'bgd_qs_stars_acct_1': 4 });
+  await rig.store.setMeta('acct', '1', { updatedAt: 5, deviceId: 'd1', syncedAt: null });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_deleteCloudAccount', account: 'acct' });
+  assert.equal(res.ok, true);
+  assert.equal(await rig.store.getDevice('acct'), null, 'binding dropped');
+  assert.equal(await rig.store.getStars('acct', '1'), 4, 'local rating kept');
 });
 
 test('qs2_export works without a bound account and skips timestamp-less entries', async function () {
@@ -522,33 +541,38 @@ test('G3 startChallenge reuses a guarded device and records the decision', async
   assert.equal(pending.reuseReason, 'ok');
 });
 
-test('G3 combine router types are extension-sender only', async function () {
+test('removed combine/park message types are unknown_type', async function () {
   const rig = createRig();
   const router = makeRouter(rig);
-  await rig.seed({ 'bgd_qs_stars_Src_111': 3, 'bgd_qs_stars_Dst_111': 4 });
   const tabSender = { tab: { id: 1 }, url: 'https://backloggd.com/u/acct' };
+  // Non-extension senders are still refused before the type is examined.
   assert.deepEqual(
     await router.handle({ type: 'qs2_previewCombine', srcSid: 'Src', dstSid: 'Dst' }, tabSender),
     { ok: false, error: 'invalid_sender' });
   assert.deepEqual(
     await router.handle({ type: 'qs2_forgetParked', deviceId: 'whatever1' }, tabSender),
     { ok: false, error: 'invalid_sender' });
-  const okRes = await router.handle({ type: 'qs2_previewCombine', srcSid: 'Src', dstSid: 'Dst' });
-  assert.equal(okRes.ok, true);
-  assert.equal(okRes.plan.srcSid, 'Src');
+  // The combine/park message types are gone: with no sender they are
+  // unknown message types.
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_previewCombine', srcSid: 'Src', dstSid: 'Dst' }),
+    { ok: false, error: 'unknown_type' });
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_forgetParked', deviceId: 'whatever1' }),
+    { ok: false, error: 'unknown_type' });
 });
 
-test('G3 getStatus carries scopes, parks, combineJournals and per-device identity', async function () {
+test('G3 getStatus carries scopes and per-device identity', async function () {
   const rig = createRig();
   await rig.bind('acct', { deviceId: 'd1', userId: 7, publicId: 'a'.repeat(32) });
   const res = await makeRouter(rig).handle({ type: 'qs2_getStatus' });
   assert.equal(res.ok, true);
   assert.ok(Array.isArray(res.status.scopes));
-  assert.ok(Array.isArray(res.status.parks));
-  assert.ok(Array.isArray(res.status.combineJournals));
+  assert.equal(res.status.parks, undefined, 'no parks slot');
+  assert.equal(res.status.combineJournals, undefined, 'no combineJournals slot');
   assert.equal(res.status.devices[0].userId, 7);
   assert.equal(res.status.devices[0].publicId, 'a'.repeat(32));
-  assert.equal(res.status.devices[0].parkedRevokePending, false);
+  assert.equal(res.status.devices[0].parkedRevokePending, undefined);
 });
 
 test('G3 import target precedence: active_scope wins', async function () {

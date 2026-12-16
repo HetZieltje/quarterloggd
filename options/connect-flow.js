@@ -60,83 +60,28 @@
     var o = opts || {};
     if (code === 'rate_limited') {
       var mins = retryAfterSeconds > 0 ? Math.max(1, Math.round(retryAfterSeconds / 60)) : null;
-      return 'The server is limiting new tokens right now'
-        + (mins ? ' - try again in about ' + mins + ' minute' + (mins === 1 ? '' : 's') : '')
-        + (o.hasToken ? '. Your token is still valid: finish placing it, then verify.' : '.');
+      return 'The server is limiting new codes right now' + (mins ? '. Try again in about ' + mins + ' minutes.' : '. Try again in a moment.') + (o.hasToken ? ' Your code is still valid: use it as the list title, then check.' : '');
     }
-    if (code === 'challenges_outstanding') {
-      return 'The server still holds an older pending token for this username; it expires within 15 minutes.';
-    }
-    if (code === 'challenge_expired' || code === 'no_pending_challenge') {
-      return 'This token is no longer pending (expired or already used) - start the challenge again.';
-    }
-    if (code === 'invalid_token') return 'The token is malformed - start the challenge again.';
-    if (code === 'invalid_username') {
-      return 'Enter a valid Backloggd username (letters, digits, _ or -, up to 32 characters).';
-    }
-    if (code === 'username_changed') {
-      return 'The username changed while verifying - start over with the current username.';
-    }
-    if (code === 'token_not_found') {
-      return o.carrier === 'bio'
-        ? 'The server could not see the token in your bio yet. Is it still visible publicly? Try again in a moment.'
-        : 'The server could not see a list titled with the token yet. Is the list public and the title exact? Try again in a moment.';
-    }
-    if (code === 'anubis_blocked') {
-      return 'Backloggd\'s bot-wall is blocking verification right now. Wait a few minutes and try again'
-        + (o.hasToken ? ' - your token stays valid until it expires.' : '.');
-    }
-    if (code === 'pow_unavailable' || code === 'pow_failed' || code === 'pow_timeout'
-        || code === 'invalid_pow_challenge' || code === 'invalid_pow'
-        || code === 'pow_begin_failed' || code === 'pow_complete_failed') {
-      return 'The proof-of-work step failed - try again in a moment.';
-    }
-    if (code === 'challenge_failed') {
-      return 'The sync server could not create a challenge - try again in a moment.';
-    }
-    if (code === 'invalid_challenge_response' || code === 'invalid_verify_response') {
-      return 'The sync server sent an unexpected answer - reload the extension and try again.';
-    }
-    if (code === 'scope_invalid_identity') {
-      return 'The sync server sent an invalid account identity - reload the extension and try again.';
-    }
-    if (code === 'pubkey_mismatch') {
-      return 'This browser\'s sync key does not match the key already linked to that username. If this is a new account under that name, claim it as new below; otherwise use the browser that is already linked.';
-    }
-    if (code.indexOf('combine_') === 0) {
-      var combineCopy = {
-        combine_same_scope: 'Those are the same local scope - pick two different scopes to combine.',
-        combine_not_found: 'One of those local scopes no longer exists - refresh and try again.',
-        combine_cross_account: 'Those two scopes belong to different sync accounts and cannot be combined.',
-        combine_queue_cap: 'Combining would exceed the pending-sync limit - sync or clear some pending changes first.',
-        combine_bind_dst_first: 'Connect the destination scope first (or combine into a connected scope).',
-        combine_plan_stale: 'That combine preview is out of date - preview it again before confirming.'
-      };
-      return combineCopy[code] || 'Those local scopes cannot be combined right now.';
-    }
-    if (code === 'not_bound') {
-      return 'This browser is not connected to a sync account yet - connect first.';
-    }
-    if (code === 'revoke_failed') {
-      return 'The device could not be revoked - check the connection and try again.';
-    }
-    if (code === 'queue_full') {
-      return 'The sync queue is full - changes stay saved on this device and push once it drains.';
-    }
-    if (code === 'share_push_failed') {
-      return 'Your sharing preference could not reach the server - it will retry.';
-    }
-    if (code === 'connect_unavailable' || code === 'unknown_type') {
-      return 'This extension build is out of sync - reload the extension and try again.';
-    }
-    if (code.indexOf('http_') === 0) {
-      return code === 'http_503'
-        ? 'The sync server is temporarily unavailable - try again in a moment.'
-        : 'The sync server returned an error (' + code.slice(5) + '). Try again in a moment.';
-    }
-    if (/failed to fetch|network error|load failed/i.test(code)) {
-      return 'Could not reach the sync server. Check your connection and try again.';
-    }
+    if (code === 'challenges_outstanding') return 'An older code for this username is still active. It expires within 15 minutes; wait for it to expire, then get a new code.';
+    if (code === 'challenge_expired' || code === 'no_pending_challenge') return 'This code has expired or was already used. Get a new code and try again.';
+    if (code === 'invalid_token') return 'That code is not valid. Get a new code and try again.';
+    if (code === 'invalid_username') return 'Enter a valid Backloggd username (letters, digits, _ or -, up to 32 characters).';
+    if (code === 'username_changed') return 'The username changed during the check. Enter your current username and get a new code.';
+    if (code === 'token_not_found') return 'The server cannot see a public list with this code as its title yet. Check that the list is public and the title matches the code exactly, then try again.';
+    if (code === 'anubis_blocked') return 'Backloggd is blocking checks right now. Wait a few minutes and try again.' + (o.hasToken ? ' Your code stays valid until it expires.' : '');
+    if (code.indexOf('pow_') === 0 || code === 'invalid_pow' || code === 'invalid_pow_challenge') return 'The check could not finish. Try again in a moment.';
+    if (code === 'challenge_failed') return 'The server could not create a code. Try again in a moment.';
+    if (code === 'invalid_challenge_response' || code === 'invalid_verify_response') return 'The server sent an unexpected answer. Reload the extension and try again.';
+    if (code === 'scope_invalid_identity') return 'The server sent account details Quarterloggd could not read. Reload the extension and try again.';
+    if (code === 'pubkey_mismatch') return 'This computer is not the one already set up for that username. If this is a new Backloggd account with that name, set it up as new. Otherwise, use the computer that is already set up for it.';
+
+    if (code === 'not_bound') return 'This computer is not set up for sync yet. Set up sync first.';
+    if (code === 'revoke_failed') return 'That computer could not be removed from the sync account. Check your connection and try again.';
+    if (code === 'queue_full') return 'Too many changes are waiting to sync. Your ratings stay saved on this computer and will sync once the server catches up.';
+    if (code === 'share_push_failed') return 'Your sharing setting could not be saved on the server. Quarterloggd will try again.';
+    if (code === 'connect_unavailable' || code === 'unknown_type') return 'This copy of Quarterloggd is out of date. Reload the extension and try again.';
+    if (code.indexOf('http_') === 0) return code === 'http_503' ? 'The server is temporarily unavailable. Try again in a moment.' : 'The server returned an error. Try again in a moment.';
+    if (/failed to fetch|network error|load failed/i.test(code)) return 'Could not reach the sync server. Check your connection and try again.';
     return null;
   }
 
@@ -148,15 +93,11 @@
     var i = info || {};
     switch (stage) {
       case 'checking': return 'Checking Backloggd...';
-      case 'polling':
-        return 'Looking for your list on Backloggd... (check ' + i.poll + '/' + i.max + ')';
-      case 'verifying': return 'List found - verifying...';
-      case 'pow':
-        return 'The direct read is bot-blocked - relaying through the sync server (attempt '
-          + i.attempt + '/' + i.max + ')...';
-      case 'solving': return 'Solving the proof-of-work...';
-      case 'pow_retry':
-        return 'The bot-wall held - retrying in ' + Math.max(1, Math.ceil((i.waitMs || 0) / 1000)) + 's...';
+      case 'polling': return 'Looking for your list on Backloggd...';
+      case 'verifying': return 'List found. Checking...';
+      case 'pow': return 'Backloggd is blocking the check. Trying through the sync server...';
+      case 'solving': return 'Finishing the check with the sync server...';
+      case 'pow_retry': return 'Backloggd is still blocking the check. Trying again in 5 seconds...';
       default: return 'Working...';
     }
   }

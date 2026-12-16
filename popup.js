@@ -50,6 +50,9 @@
     msg: $('pp-msg'),
     main: $('pp-main'),
     status: $('pp-status'),
+    statusSub: $('pp-status-sub'),
+    actions: $('pp-actions'),
+    checkStatus: $('pp-check-status'),
     lastError: $('pp-last-error'),
     session: $('pp-session'),
     sessionRemembered: $('pp-session-remembered'),
@@ -72,7 +75,6 @@
     openSite: $('pp-open-site'),
     newlistLink: $('pp-newlist-link'),
     token: $('pp-token'),
-    instructToken: $('pp-instruct-token'),
     copy: $('pp-copy'),
     retry: $('pp-retry'),
     expiry: $('pp-expiry'),
@@ -127,7 +129,7 @@
         resolve(response);
       }
       timer = setTimeout(function () {
-        finish({ ok: false, error: 'The extension did not answer in time - reload it and try again.' });
+        finish({ ok: false, error: 'The extension did not answer in time. Reload it and try again.' });
       }, SEND_TIMEOUT_MS);
       if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
         finish({ ok: false, error: 'Extension runtime unavailable.' });
@@ -240,14 +242,14 @@
     if (!session || typeof session !== 'object' ||
         typeof session.signedIn !== 'boolean') return null;
     var username = typeof session.username === 'string' ? session.username : '';
-    if (session.signedIn === false) return 'Signed out of Backloggd - sync paused';
+    if (session.signedIn === false) return 'Signed out of Backloggd. Sync is paused.';
     if (!username) return null;
     if (status.activeAccount === undefined) return null;
-    if (status.activeAccount === username) return 'Syncing as ' + username;
+    if (status.activeAccount === username) return 'Connected as ' + username + '.';
     if (deviceUsernameForAccount(status, status.activeAccount) === username) {
-      return 'Syncing as ' + username;
+      return 'Connected as ' + username + '.';
     }
-    return 'Signed in as ' + username + ' - connect to sync';
+    return 'Signed in as ' + username + '. Set up sync to sync.';
   }
 
   // Accounts with a device binding remembered on this browser (bindings
@@ -344,7 +346,7 @@
       state.status.session.signedIn === false);
     var remembered = signedOut ? rememberedAccounts(state.status, boundUser()) : [];
     els.sessionRemembered.textContent =
-      remembered.length ? 'Also remembered: ' + remembered.join(', ') : '';
+      remembered.length ? 'Also saved on this computer: ' + remembered.join(', ') : '';
     els.sessionRemembered.classList.toggle('hidden', !remembered.length);
   }
 
@@ -416,7 +418,7 @@
       state.pendingToken = null;
       state.pendingUsername = null;
       state.pendingExpiresAt = 0;
-      showMsg(false, 'The connect token expired - start a new challenge.');
+      showMsg(false, 'The code expired. Get a new code.');
     }
     if (state.pendingToken) {
       showTokenStep(pending);
@@ -434,15 +436,14 @@
     var token = state.pendingToken || '';
     var mine = pending && pending.token === token ? pending : null;
     els.token.textContent = token;
-    els.instructToken.textContent = token;
     // The popup's own copy of the username/expiry is authoritative right
     // after Start, before any status refresh has reported the challenge.
     els.newlistLink.href = listsPageUrl(state.pendingUsername || (mine && mine.username));
     els.profileLink.href = SETTINGS_URL;
     var expiresAt = (mine && mine.expiresAt) || state.pendingExpiresAt;
     els.expiry.textContent = expiresAt
-      ? 'Token expires ' + formatTime(expiresAt) + ' and is single use.'
-      : 'The token is single use and expires after 15 minutes.';
+      ? 'This code works once and expires after 15 minutes.'
+      : 'This code works once and expires after 15 minutes.';
     els.copy.disabled = !token;
     setStep('token');
     // Resume or start the automatic list check exactly once per token:
@@ -480,8 +481,7 @@
     if (run.controller.degraded()) {
       // Build mismatch (background/connect.js not loaded): say why the
       // automatic polling/relay is unavailable instead of failing silently.
-      els.autoFail.textContent = 'Automatic list checking is unavailable in this '
-        + 'build (reload the extension). Create the list, then use the check below.';
+      els.autoFail.textContent = 'Automatic checking is not available in this version. Create the list, then press Check below.';
       els.autoFail.classList.remove('hidden');
     } else {
       els.autoFail.classList.add('hidden');
@@ -525,7 +525,7 @@
     run.failCode = code;
     run.failText = friendly(code, res && res.retryAfterSeconds,
       { carrier: kind === 'bio' ? 'bio' : 'list', hasToken: true })
-      || 'Connect failed (' + code + '). Try again, or use a different account.';
+      || 'The check could not finish. Try again, or use a different account.';
     renderRunFailure();
     // Refresh the adopted state: another surface (options page) may have
     // replaced the challenge while this run was failing.
@@ -539,8 +539,8 @@
     var flow = self.BGDQSConnectFlow;
     var retryable = !(flow && flow.isTerminalError && flow.isTerminalError(run.failCode));
     els.retry.classList.toggle('hidden', !retryable);
-    els.retry.textContent = run.controller.degraded() ? 'Verify now' : 'Try again';
-    setLiveStatus('Connect check stopped.', false);
+    els.retry.textContent = 'Check';
+    setLiveStatus('The check stopped. Press Check to try again.', false);
   }
 
   function onRunSuccess(res, kind) {
@@ -551,12 +551,12 @@
     state.pendingExpiresAt = 0;
     state.wizardOpen = false;
     setLiveStatus('', false);
-    showMsg(true, 'Syncing as ' + username + '.');
+    showMsg(true, 'Sync is on for ' + username + '. You can delete the list now.');
     showCleanup(kind, username);
     send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
       if (!setRes.ok) {
-        var text = friendly(setRes.error) || setRes.error || 'unknown error';
-        showMsg(false, 'Syncing as ' + username + ', but turning on sync failed: ' + text + '.');
+        var text = friendly(setRes.error) || 'Sync could not be turned on. Try again.';
+        showMsg(false, 'Sync is set up for ' + username + ', but sync could not be turned on. ' + text);
       }
       return loadAll();
     }).catch(function () {
@@ -575,11 +575,11 @@
   // in this popup lifetime.
   function showCleanup(kind, username) {
     if (kind === 'bio') {
-      els.cleanupText.textContent = 'Connected - you can delete the token from your bio now.';
+      els.cleanupText.textContent = 'Sync is set up. You can remove the code from your profile now.';
       els.cleanupLink.textContent = 'Open profile settings';
       els.cleanupLink.href = SETTINGS_URL;
     } else {
-      els.cleanupText.textContent = 'Connected - you can delete the test list now.';
+      els.cleanupText.textContent = 'Sync is set up. You can delete the list now.';
       els.cleanupLink.textContent = 'Open my lists';
       els.cleanupLink.href = 'https://backloggd.com/u/' + encodeURIComponent(username || '') + '/lists';
     }
@@ -630,53 +630,45 @@
 
     els.share.checked = state.settings.shareEnabled !== false;
     els.showOthers.checked = state.settings.showOthers !== false;
-    if (els.copyDebug) els.copyDebug.classList.toggle('hidden', !(state.settings && state.settings.verboseDebug === true));
-    // Sharing writes to the server, so it only exists in Cloud mode; the row
-    // is hidden rather than greyed to keep Local uncluttered. "Show others"
-    // stays visible: even a Local-only install reads other users' shared
-    // ratings anonymously.
-    els.shareRow.classList.toggle('hidden', mode !== 'cloud');
-    els.share.disabled = mode !== 'cloud';
+    var isConnected = mode === 'cloud' && !!(sessionConnectedUser() || (anyBinding() && !namedUnboundSession()));
+    // Sharing and the sync actions only exist while sync is chosen and set up.
+    els.shareRow.classList.toggle('hidden', !isConnected);
+    els.share.disabled = !isConnected;
+    if (els.actions) els.actions.classList.toggle('hidden', !isConnected);
 
-    if (mode === 'cloud' && (sessionConnectedUser() || (anyBinding() && !namedUnboundSession()))) {
+    if (isConnected) {
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
       var pull = formatTime(state.status && state.status.lastPullAt);
-      var statusInfo = state.status || {};
-      var session = statusInfo.session;
-      var connected = sessionConnectedUser();
+      var connected = sessionConnectedUser() || user;
       if (signedOutNow()) {
-        // Bindings remain after sign-out: sync is paused, so the line says
-        // what would sync and never claims a live connection.
-        els.status.textContent = 'Sync paused - this browser syncs as ' + (user || 'your sync account') +
-          ' when signed in.' + (pull ? ' Last pull ' + pull + '.' : '');
-      } else if (sessionKnown() && session.signedIn === true &&
-          sessionUsername() && (statusInfo.activeAccount === sessionUsername() ||
-            deviceUsernameForAccount(statusInfo, statusInfo.activeAccount) === sessionUsername())) {
-        els.status.textContent = 'Syncing as ' + sessionUsername() + (pull ? ' - last pull ' + pull : '');
+        els.status.textContent = 'Not syncing yet.';
       } else {
-        // Legacy line for an unknown session (older service worker) and the
-        // hybrid build without activeAccount.
-        els.status.textContent = 'Connected as ' + (connected || user) + (pull ? ' - last pull ' + pull : '');
+        els.status.textContent = pull ? 'Synced. Last updated ' + pull + '.' : 'Synced.';
+      }
+      if (els.statusSub) {
+        els.statusSub.textContent = connected ? 'Connected as ' + connected + '.' : '';
+        els.statusSub.classList.toggle('hidden', !els.statusSub.textContent);
       }
       els.disconnect.classList.remove('hidden');
     } else if (mode === 'cloud' && namedUnboundSession() &&
         state.pendingToken && !isDiscarded(state.pendingToken) && !state.wizardOpen) {
-      // A stored challenge for the not-yet-connected session account must
-      // not hijack the open (2.3.1 rule): the main view stays, Cloud resumes.
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
-      els.status.textContent = 'Connect as ' + (state.pendingUsername || sessionUsername() || 'your account') +
-        ' - your token is waiting.';
+      els.status.textContent = 'Not syncing yet.';
+      if (els.statusSub) { els.statusSub.textContent = ''; els.statusSub.classList.add('hidden'); }
       els.disconnect.classList.add('hidden');
     } else if (mode === 'local' && !state.wizardOpen) {
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
-      els.status.textContent = user
-        ? 'Connected as ' + user + ' - switch to Cloud to sync.'
-        : 'Ratings stay in this browser.';
-      // A remembered binding is still disconnectable in Local mode.
+      els.status.textContent = 'Your ratings are saved on this computer.';
+      if (els.statusSub) {
+        els.statusSub.textContent = user ? 'Connected as ' + user + '.' : '';
+        els.statusSub.classList.toggle('hidden', !user);
+      }
+      // A remembered account can still be turned off here.
       els.disconnect.classList.toggle('hidden', !user);
+      if (els.actions) els.actions.classList.add('hidden');
     } else {
       // Cloud mode without a connected session account: the wizard drives.
       // For a signed-in account with no binding it opens automatically (and
@@ -688,7 +680,7 @@
     // popup otherwise never mentions a failing sync at all.
     var lastError = state.status && state.status.lastError;
     els.lastError.textContent = lastError
-      ? 'Last sync error: ' + (friendly(lastError) || String(lastError))
+      ? (friendly(lastError) || 'Sync could not finish. Press Check sync status to try again.')
       : '';
     els.lastError.classList.toggle('hidden', !lastError || mode !== 'cloud');
     renderSessionLine();
@@ -742,7 +734,7 @@
       return;
     }
     if (expired && state.pendingToken === pending.token) {
-      showMsg(false, 'The connect token expired - start a new challenge.');
+      showMsg(false, 'The code expired. Get a new code.');
     }
     if (state.pendingToken) {
       state.pendingToken = null;
@@ -801,13 +793,13 @@
     }
     guard(send({ type: 'qs2_setSettings', patch: { storageMode: mode } }).then(function (response) {
       if (!response.ok) {
-        var text = friendly(response.error) || response.error || 'Could not switch mode.';
+        var text = friendly(response.error) || 'Could not change where your ratings live. Try again.';
         showMsg(false, text);
         return loadAll();
       }
       if (response.settings) state.settings = response.settings;
       else state.settings.storageMode = mode;
-      showMsg(true, mode === 'sync' ? 'Cloud sync is on.' : 'Local mode: ratings stay in this browser.');
+      showMsg(true, mode === 'sync' ? 'Sync is on.' : 'Your ratings are saved on this computer.');
       return loadAll();
     }));
   }
@@ -818,15 +810,15 @@
     if (els.start.disabled) return; // Enter key must not bypass the in-flight guard
     var username = els.username.value.trim();
     if (!USERNAME_RE.test(username)) {
-      showMsg(false, 'Enter your Backloggd username (letters, digits, _ or -, up to 32 chars).');
+      showMsg(false, 'Type your Backloggd username. Use letters, digits, _ or -, up to 32 characters.');
       return;
     }
     els.start.disabled = true;
     guard(send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
       els.start.disabled = false;
       if (!response.ok) {
-        var text = friendly(response.error, response.retryAfterSeconds) || response.error
-          || 'Could not start the challenge.';
+        var text = friendly(response.error, response.retryAfterSeconds)
+          || 'Could not get a code. Try again.';
         showMsg(false, text);
         return;
       }
@@ -860,7 +852,7 @@
     var text = state.pendingToken || els.token.textContent || '';
     if (!text) return;
     var done = function () {
-      showMsg(true, 'Token copied. Paste it as the title of a new public list.');
+      showMsg(true, 'Code copied. Paste it as the title of a new public list.');
     };
     var fail = function () {
       // Fallback for clipboard API restrictions: select the text (and try the
@@ -874,10 +866,10 @@
         var copied = false;
         try { copied = !!document.execCommand('copy'); } catch (_) { copied = false; }
         showMsg(copied, copied
-          ? 'Token copied (via selection fallback).'
-          : 'Copy manually: the token is selected - press Ctrl+C.');
+          ? 'Code copied.'
+          : 'Copy manually: the code is selected. Press Ctrl+C.');
       } catch (_) {
-        showMsg(false, 'Could not copy - select the token and press Ctrl+C.');
+        showMsg(false, 'Could not copy. Select the code and press Ctrl+C.');
       }
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -894,22 +886,23 @@
   function disarmDisconnect() {
     disconnectArmed = false;
     if (disarmTimer) { clearTimeout(disarmTimer); disarmTimer = null; }
-    els.disconnect.textContent = 'Disconnect this browser';
+    els.disconnect.textContent = 'Turn off sync';
   }
   function disconnect() {
     if (!disconnectArmed) {
       disconnectArmed = true;
-      els.disconnect.textContent = 'Really disconnect? Click again to confirm';
+      els.disconnect.textContent = 'Turn off sync again to confirm';
       disarmTimer = setTimeout(disarmDisconnect, 5000);
       return;
     }
     disarmDisconnect();
     guard(send({ type: 'qs2_disconnect' }).then(function (response) {
       if (!response.ok) {
-        var text = friendly(response.error) || response.error || 'Could not disconnect.';
+        var text = friendly(response.error) || 'Sync could not be turned off. Try again.';
         showMsg(false, text);
         return;
       }
+      state.settings.storageMode = 'local';
       state.status = null;
       state.wizardOpen = false;
       state.discarded = {};
@@ -918,7 +911,7 @@
       state.pendingExpiresAt = 0;
       cancelRun();
       els.cleanup.classList.add('hidden');
-      showMsg(true, 'Disconnected.');
+      showMsg(true, 'Sync is turned off on this computer.');
       return loadAll();
     }));
   }
@@ -928,11 +921,9 @@
   function saveSetting(patch, successText, opts) {
     return guard(send({ type: 'qs2_setSettings', patch: patch }).then(function (response) {
       if (!response.ok) {
-        var text = friendly(response.error) || response.error || 'Could not save.';
-        // A sharing push can fail after the local value was stored: say so
-        // instead of implying the preference was lost.
+        var text = friendly(response.error) || 'Could not save. Try again.';
         showMsg(false, opts && opts.keptLocally
-          ? 'Saved on this device - the server has not accepted it yet (' + text + '); it will retry.'
+          ? 'Saved on this computer. The server has not accepted it yet. It will try again.'
           : text);
         return loadAll();
       }
@@ -963,8 +954,8 @@
         confirmClaim: function () {
           return new Promise(function (resolve) {
             run.claimResolve = resolve;
-            els.autoFail.textContent = 'That username is already linked with a different sync key. ' +
-              'Claim it as a new account? The old account keeps its ratings; this browser starts fresh under that name.';
+            els.autoFail.textContent = 'That username is already linked to a different account. ' +
+              'Claim it as a new account? The old account keeps its ratings. This computer starts fresh under that name.';
             els.autoFail.classList.remove('hidden');
             els.retry.textContent = 'Claim as new account';
             els.retry.classList.remove('hidden');
@@ -1016,22 +1007,27 @@
     els.disconnect.addEventListener('click', disconnect);
     els.share.addEventListener('change', function () {
       saveSetting({ shareEnabled: els.share.checked },
-        els.share.checked ? 'Sharing on: others can see your ratings.' : 'Sharing off.',
+        els.share.checked ? 'Other players can see your ratings.' : 'Other players cannot see your ratings.',
         { keptLocally: true });
     });
-    if (els.copyDebug) els.copyDebug.addEventListener('click', function () {
-      send({ type: 'qs2_getDebugLog' }).then(function (res) {
-        var text = res && res.ok && typeof res.text === 'string' ? res.text : '';
-        function done(okCopy) { showMsg(okCopy, okCopy ? 'Debug log copied.' : 'Could not copy the debug log.'); }
-        if (!text) { done(false); return; }
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
-        } else done(false);
-      });
+    if (els.checkStatus) els.checkStatus.addEventListener('click', function () {
+      if (els.checkStatus.disabled) return;
+      els.checkStatus.disabled = true;
+      guard(send({ type: 'qs2_getStatus' }).then(function (response) {
+        els.checkStatus.disabled = false;
+        if (!response || !response.ok) {
+          showMsg(false, friendly(response && response.error) || 'Could not check the server. Try again.');
+          return;
+        }
+        state.status = response.status || response;
+        adoptPending();
+        render();
+        showMsg(true, 'Sync status checked. Nothing new from the server.');
+      }));
     });
     els.showOthers.addEventListener('change', function () {
       saveSetting({ showOthers: els.showOthers.checked },
-        els.showOthers.checked ? "Showing others' ratings." : "Hiding others' ratings.");
+        els.showOthers.checked ? 'Showing other players ratings.' : 'Not showing other players ratings.');
     });
     els.openOptions.addEventListener('click', function () {
       if (chrome.runtime.openOptionsPage) chrome.runtime.openOptionsPage();

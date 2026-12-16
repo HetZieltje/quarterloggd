@@ -249,31 +249,38 @@
     // in half - left quarter on the left half, right quarter on the right
     // half - matching the hover hitbox's half split.
     setBarStyle(bars[0], 'display', '');
-    // Pixel-exact quarter bars: every bar is exactly 8 px wide and centred
-    // in its half-slot, so adjacent bars rasterise identically no matter
-    // how the widget width divides across the columns (the user caught
-    // 7 px and 8 px bars side by side under zoom); the seam inside a
-    // column and between columns is the same 0.5*share - 8 px. The clamp
-    // keeps the bars apart when a very narrow widget leaves a half-slot
-    // under 10 px. Equal column shares come from qs-eq-col.
-    setBarStyle(bars[0], 'width', 'min(8px, calc(50% - 2px))');
-    setBarStyle(bars[0], 'left', 'calc(25% - 4px)');
-    setBarStyle(bars[1], 'width', 'min(8px, calc(50% - 2px))');
-    setBarStyle(bars[1], 'left', 'calc(75% - 4px)');
+    // Stock box model: the site's columns flex to fill the widget (the same
+    // width the axis legend spans) and each stock bar fills its column minus
+    // a 2 px seam. The quarter bars copy that model exactly inside the same
+    // columns: each takes calc(50% - 2px) of the column, the left bar flush at
+    // the column's left edge and the right bar at the column midpoint, so the
+    // seam inside a column and between columns is the stock 2 px everywhere
+    // while the bars still scale with the column and fill the axis.
+    setBarStyle(bars[0], 'width', 'calc(50% - 2px)');
+    setBarStyle(bars[0], 'left', '0');
+    setBarStyle(bars[1], 'width', 'calc(50% - 2px)');
+    setBarStyle(bars[1], 'left', '50%');
     // The lowest column holds ONE real quarter (0.5 - the 0.25 slot is
     // never a rating). Its dead half used to reserve a whole half-column
     // of empty space beside the 0.5 bar, so the 0.5-1.0 span showed three
     // bars with a hole between them (the user caught the open space on
     // the axis for no reason). The lowest column now shrinks to HALF a
-    // column (qs-half-col, flex-grow 0.5): its single 0.5 bar is the same
-    // 8 px centred in the half column, and the dead slot stops reserving
-    // space - 0.5, 0.75 and 1.0 read as three contiguous bars with the
-    // normal seams between them.
+    // column through the stock flex model (grow 0.5 instead of 1, same basis):
+    // its single 0.5 bar fills the half column minus the seam, and the dead
+    // slot stops reserving space - 0.5, 0.75 and 1.0 read as three contiguous
+    // bars with the normal seams between them. Every other column keeps the
+    // site's own flex behaviour untouched, so the whole graph fills the widget
+    // and the axis exactly like the stock histogram does at every width.
+    // The half grow is written INLINE so it beats every site rule on every
+    // surface (the home widget included), and cleared for full columns.
+    col.style.flex = n === 1 ? '0.5 1 0' : '';
     col.classList.add('qs-eq-col');
     if (n === 1) {
       col.classList.add('qs-half-col');
-      setBarStyle(bars[0], 'width', 'min(8px, calc(100% - 2px))');
-      setBarStyle(bars[0], 'left', 'calc(50% - 4px)');
+      // The half column's single 0.5 bar fills the column minus the stock
+      // seam, so the seam to the next column stays 2 px like every other.
+      setBarStyle(bars[0], 'width', 'calc(100% - 2px)');
+      setBarStyle(bars[0], 'left', '0');
       setBarStyle(bars[1], 'width', '0');
     } else {
       col.classList.remove('qs-half-col');
@@ -327,9 +334,10 @@
         bar.style.left = seed && seed.left ? seed.left : '';
       }
       // The half-width lowest column goes back to a full column; the
-      // equal-share mark goes with it.
+      // inline fixed share and the equal-share mark go with it.
       const col = a.closest('.top-tooltip');
       if (col) {
+        col.style.flex = '';
         col.classList.remove('qs-half-col');
         col.classList.remove('qs-eq-col');
       }

@@ -216,6 +216,22 @@
       await set({ [devKey(account)]: record });
       return record;
     }
+    // User-chosen name for the current computer's device record. Empty clears
+    // it so display falls back to the account name. Current account resolves
+    // via the active scope, falling back to the legacy active account.
+    async function setDeviceName(name) {
+      const clean = typeof name === 'string' ? name.trim().slice(0, 48) : '';
+      let account = null;
+      try { account = await getActiveScope(); } catch (_) { account = null; }
+      if (!account) account = await getActiveAccount();
+      if (!account) return null;
+      const rec = await getDevice(account);
+      if (!rec) return null;
+      const next = Object.assign({}, rec);
+      if (clean) next.name = clean; else delete next.name;
+      await setDevice(account, next);
+      return next.name || null;
+    }
     async function clearDevice(account) {
       if (!account) return;
       await remove(devKey(account));
@@ -707,8 +723,8 @@
     }
 
     /* ---------------- scope registry ---------------- */
-    // Lock ownership: caller-holds methods (planBind, commitBind,
-    // executeCombine) take no lock and may only run inside a registry lock the
+    // Lock ownership: caller-holds methods (planBind, commitBind)
+    // take no lock and may only run inside a registry lock the
     // caller holds. Internal-lock methods take withRegistryLock themselves and
     // share the snapshot helpers below; they must never call each other (the
     // lock chains are not reentrant, so nesting queues forever).
@@ -984,28 +1000,6 @@
         await remove(proofKey(nk));
       });
     }
-    function listParked() {
-      return withRegistryLock(async function () {
-        const all = await get(null);
-        const out = [];
-        Object.keys(all).sort().forEach(function (k) {
-          if (k.indexOf(RETIRED_PREFIX) !== 0) return;
-          const park = all[k];
-          if (!park || typeof park !== 'object' || Array.isArray(park)) return;
-          out.push({
-            deviceId: k.slice(RETIRED_PREFIX.length),
-            sid: typeof park.sid === 'string' ? park.sid : '',
-            reason: typeof park.reason === 'string' && park.reason ? park.reason : 'superseded',
-            parkedAt: Number.isFinite(park.parkedAt) ? park.parkedAt : 0,
-            attempts: Number.isFinite(park.attempts) && park.attempts >= 0 ? Math.floor(park.attempts) : 0,
-            lastError: typeof park.lastError === 'string' ? park.lastError : null,
-            nextRetryAt: Number.isFinite(park.nextRetryAt) ? park.nextRetryAt : 0,
-            record: park.record || null,
-          });
-        });
-        return out;
-      });
-    }
     function listScopes() {
       return withRegistryLock(async function () {
         const all = await get(null);
@@ -1015,7 +1009,6 @@
         collected.valid.forEach(function (d) { devBySid[d.sid] = d; });
         const aliasBySid = {};
         const indexBySid = {};
-        const journalSids = new Set();
         Object.keys(all).sort().forEach(function (k) {
           if (k.indexOf(SCOPE_PREFIX) === 0) {
             const a = normalizeAliasEntry(all[k]);
@@ -1023,12 +1016,7 @@
           } else if (k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
             const e = normalizeAliasEntry(all[k]);
             if (e) indexBySid[e.sid] = e;
-          } else if (k.indexOf(MERGE_PREFIX) === 0) {
-            journalSids.add(k.slice(MERGE_PREFIX.length));
-            const j = all[k];
-            if (j && typeof j === 'object' && typeof j.dstSid === 'string') journalSids.add(j.dstSid);
-          }
-        });
+}        });
         const sids = new Set();
         Object.keys(all).forEach(function (k) {
           const p = parseAccountKey(k);
@@ -1057,13 +1045,14 @@
           const lastPullServerAt = lp && typeof lp === 'object' && Number.isFinite(lp.serverAt) && lp.serverAt > 0
             ? lp.serverAt : 0;
           const dev = devBySid[sid] || null;
-          const orphan = !dev && !aliasBySid[sid] && !indexBySid[sid] && !journalSids.has(sid);
+          const orphan = !dev && !aliasBySid[sid] && !indexBySid[sid];
           return {
             sid: sid,
             usernameHint: dev ? dev.record.username : (aliasBySid[sid] ? (aliasBySid[sid].username || sid) : sid),
             userId: dev ? dev.userId : (indexBySid[sid] ? indexBySid[sid].userId : (aliasBySid[sid] ? aliasBySid[sid].userId : null)),
             publicId: dev ? dev.publicId : (indexBySid[sid] ? indexBySid[sid].publicId : (aliasBySid[sid] ? aliasBySid[sid].publicId : null)),
             deviceId: dev ? dev.record.deviceId : null,
+            deviceName: dev ? (dev.record.name || null) : null,
             stars: stars,
             meta: meta,
             queuedLive: queuedLive,
@@ -1134,8 +1123,7 @@
     }
     // Drop every local record for one account scope: capture, queue,
     // watermarks, migrated flag, device record, active pointer, pending
-    // challenge, alias and registry-index entries, and parked removals naming
-    // it. The server copy and every other account are untouched.
+    // challenge and alias/index entries. The server copy and every other account are untouched.
     async function forgetScope(account) {
       let wiped = 0;
       let dropped = 0;
@@ -1152,12 +1140,7 @@
           } else if (k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
             const e = normalizeAliasEntry(all[k]);
             if (e && e.sid === account) removals.push(k);
-          } else if (k.indexOf(RETIRED_PREFIX) === 0) {
-            const park = all[k];
-            const rec = (park && park.record) || {};
-            if ((park && park.sid === account) || rec.username === account) removals.push(k);
-          }
-        });
+}        });
         await remove(removals);
         dropped = removals.length;
       });
@@ -1178,7 +1161,7 @@
           if (k.indexOf(devPrefix) === 0) {
             const rec = all[k];
             if (rec && typeof rec === 'object' && typeof rec.username === 'string' && rec.username) {
-              devNameBySid[k.slice(devPrefix.length)] = rec.username;
+              devNameBySid[k.slice(devPrefix.length)] = rec.name || rec.username;
             }
           } else if (k.indexOf(SCOPE_PREFIX) === 0) {
             const a = normalizeAliasEntry(all[k]);
@@ -1250,8 +1233,8 @@
       });
     }
     // Reuse is allowed only when alias, both indexes (when known), the live
-    // device record, the server URL, the freshness window and the park and
-    // conflict checks all agree; any disagreement mints fresh. A future stamp
+    // device record, the server URL, the freshness window and the conflict
+    // check agrees; any disagreement mints fresh. A future stamp
     // counts as stale so a moved clock cannot extend trust.
     function pickReuseDevice(username, serverUrl) {
       return withRegistryLock(async function () {
@@ -1276,9 +1259,6 @@
         const stamp = Math.max(alias.at || 0, devRaw.boundAt || 0);
         const age = now() - stamp;
         if (!(age >= 0 && age <= REUSE_MAX_AGE_MS)) return deny('stale_alias');
-        const park = all[retiredKey(devRaw.deviceId)];
-        if (park && typeof park === 'object' &&
-            (park.reason === 'superseded' || park.reason === 'combine')) return deny('parked');
         const collected = collectDevices(all);
         const others = collected.valid.filter(function (d) {
           return d.sid !== alias.sid &&
@@ -1294,49 +1274,6 @@
 
     /* ---------------- registry writes (internal-lock) ---------------- */
 
-    /* ---------------- parks ---------------- */
-
-    function parkDevice(sid, reason) {
-      return withRegistryLock(async function () {
-        if (!isValidSid(sid)) return null;
-        const k = devKey(sid);
-        const items = await get(k);
-        const rec = items[k];
-        if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
-        const why = ['superseded', 'disconnect', 'combine', 'conflict'].indexOf(reason) !== -1
-          ? reason : 'superseded';
-        const t = now();
-        const park = {
-          record: JSON.parse(JSON.stringify(rec)), sid: sid, reason: why,
-          parkedAt: t, attempts: 0, lastError: null, nextRetryAt: t,
-        };
-        await set({ [retiredKey(rec.deviceId)]: park });
-        return park;
-      });
-    }
-    function removePark(deviceId) {
-      return withRegistryLock(async function () {
-        if (typeof deviceId !== 'string' || !deviceId) return;
-        await remove(retiredKey(deviceId));
-      });
-    }
-    function updateParkAttempt(deviceId, patch) {
-      return withRegistryLock(async function () {
-        if (typeof deviceId !== 'string' || !deviceId) return null;
-        const k = retiredKey(deviceId);
-        const items = await get(k);
-        const park = items[k];
-        if (!park || typeof park !== 'object' || Array.isArray(park)) return null;
-        park.attempts = (Number.isFinite(park.attempts) && park.attempts >= 0 ? Math.floor(park.attempts) : 0) + 1;
-        if (patch && Object.prototype.hasOwnProperty.call(patch, 'lastError')) {
-          park.lastError = patch.lastError === null || patch.lastError === undefined
-            ? null : String(patch.lastError);
-        }
-        if (patch && Number.isFinite(patch.nextRetryAt)) park.nextRetryAt = patch.nextRetryAt;
-        await set({ [k]: park });
-        return park;
-      });
-    }
     function repointAlias(username, identity) {
       return withRegistryLock(async function () {
         const id = identityOf(identity);
@@ -1482,20 +1419,13 @@
         deviceId: deviceId, serverUrl: serverUrl, sessionMatch: sessionMatch, at: t,
       };
     }
-    // Caller holds pending wrapping registry and has parked any superseded
-    // slot occupant; the park assert keeps that order honest.
+    // Caller holds the pending lock wrapping the registry section.
     async function commitBind(plan) {
       if (!plan || !plan.canonicalSid || !plan.batch) throw new Error('scope_batch_failed');
-      if (plan.superseded) {
-        const items = await get(retiredKey(plan.superseded.deviceId));
-        if (!items[retiredKey(plan.superseded.deviceId)]) throw new Error('scope_batch_failed');
-      }
       await set(plan.batch);
       await remove(PENDING_KEY);
-      return { sid: plan.canonicalSid, supersededParked: !!plan.superseded };
+      return { sid: plan.canonicalSid };
     }
-
-    /* ---------------- combine (caller-holds phases P1-P9) ---------------- */
 
     function mergeQueueMaps(srcQ, dstQ) {
       const src = srcQ && typeof srcQ === 'object' && !Array.isArray(srcQ) ? srcQ : {};
@@ -1523,427 +1453,79 @@
       });
       return out;
     }
-    function computeCombinePreview(all, srcSid, dstSid) {
-      if (!isValidSid(srcSid) || !isValidSid(dstSid)) return { error: 'combine_not_found' };
-      if (srcSid === dstSid) return { error: 'combine_same_scope' };
-      const exists = function (sid) {
-        return Object.keys(all).some(function (k) {
-          const p = parseAccountKey(k);
-          return !!(p && p.account === sid);
-        });
-      };
-      if (!exists(srcSid) || !exists(dstSid)) return { error: 'combine_not_found' };
-      const srcId = identityOf(all[devKey(srcSid)]);
-      const dstId = identityOf(all[devKey(dstSid)]);
-      let kase = null;
-      if (!srcId && dstId) kase = 'A';
-      else if (srcId && dstId) {
-        if (!identityCompatible(srcId, dstId)) return { error: 'combine_cross_account' };
-        kase = 'B';
-      } else if (srcId && !dstId) kase = 'C';
-      else kase = 'E';
-      let games = 0;
-      let conflictsNoStamp = 0;
-      Object.keys(all).forEach(function (k) {
-        const ps = parseStarsKey(k);
-        if (!ps || ps.account !== srcSid) return;
-        const g = ps.gameId;
-        const sMeta = all[metaKey(srcSid, g)] || null;
-        const dMeta = all[metaKey(dstSid, g)] || null;
-        const dstHas = all[starsKey(dstSid, g)] !== undefined;
-        if (lwwSrcWins(sMeta, dMeta)) games++;
-        else if (!(sMeta && Number.isFinite(sMeta.updatedAt) && sMeta.updatedAt > 0) && dstHas) {
-          conflictsNoStamp++;
-        }
-      });
-      const mergedQ = mergeQueueMaps(all[queueKey(srcSid)], all[queueKey(dstSid)]);
-      const queueLive = Object.keys(mergedQ).filter(function (g) {
-        return !(mergedQ[g] && mergedQ[g].dead === true);
-      }).length;
-      if (queueLive > 5000) return { error: 'combine_queue_cap' };
-      return {
-        case: kase,
-        srcUserId: srcId ? srcId.userId : null,
-        srcPublicId: srcId ? srcId.publicId : null,
-        dstUserId: dstId ? dstId.userId : null,
-        dstPublicId: dstId ? dstId.publicId : null,
-        counts: { games: games, conflictsNoStamp: conflictsNoStamp, queueLive: queueLive },
-        deviceAction: { A: 'keep_dst', B: 'park_src', C: 'move_device', E: 'none' }[kase],
-      };
-    }
-    function previewCombine(srcSid, dstSid) {
-      return withRegistryLock(async function () {
-        const all = await get(null);
-        const prev = computeCombinePreview(all, srcSid, dstSid);
-        if (prev.error) return prev;
-        const plan = {
-          srcSid: srcSid, dstSid: dstSid,
-          srcUserId: prev.srcUserId, srcPublicId: prev.srcPublicId,
-          dstUserId: prev.dstUserId, dstPublicId: prev.dstPublicId,
-          case: prev.case, counts: prev.counts, deviceAction: prev.deviceAction,
-          createdAt: now(),
-        };
-        await set({ [COMBINE_PLAN_KEY]: plan });
-        return plan;
-      });
-    }
-    function normalizeJournal(raw) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-      if (typeof raw.dstSid !== 'string' || !raw.dstSid) return null;
-      return {
-        dstSid: raw.dstSid,
-        phase: typeof raw.phase === 'string' ? raw.phase : 'copying',
-        switched: raw.switched === true,
-        srcUserId: validUserId(raw.srcUserId),
-        srcPublicId: validPublicId(raw.srcPublicId),
-        dstUserId: validUserId(raw.dstUserId),
-        dstPublicId: validPublicId(raw.dstPublicId),
-        parkedDeviceId: typeof raw.parkedDeviceId === 'string' && raw.parkedDeviceId ? raw.parkedDeviceId : null,
-        counts: raw.counts && typeof raw.counts === 'object' ? raw.counts : null,
-        at: Number.isFinite(raw.at) && raw.at > 0 ? raw.at : 0,
-        updatedAt: Number.isFinite(raw.updatedAt) && raw.updatedAt > 0 ? raw.updatedAt : 0,
-      };
-    }
-    // Phases P1-P9. Caller holds the registry lock; the engine pause lives in
-    // the SW wrapper (hooks), never in the store. Copying is idempotent, so a
-    // crashed run resumes by re-running to completion.
-    async function executeCombine(planArg, hooks) {
-      hooks = hooks || {};
-      if (!planArg || !isValidSid(planArg.srcSid) || !isValidSid(planArg.dstSid)) {
-        throw new Error('combine_not_found');
-      }
-      const srcSid = planArg.srcSid;
-      const dstSid = planArg.dstSid;
-      if (srcSid === dstSid) throw new Error('combine_same_scope');
-      if (planArg.createdAt && now() - planArg.createdAt > 10 * 60 * 1000) {
-        throw new Error('combine_plan_stale');
-      }
-      let all = await get(null);
-      const prev = computeCombinePreview(all, srcSid, dstSid);
-      if (prev.error) throw new Error(prev.error);
-      if (planArg.counts &&
-          (planArg.counts.games !== prev.counts.games ||
-           planArg.counts.conflictsNoStamp !== prev.counts.conflictsNoStamp ||
-           planArg.counts.queueLive !== prev.counts.queueLive)) {
-        throw new Error('combine_plan_stale');
-      }
-      const kase = prev.case;
-      const counts = prev.counts;
-      const t0 = now();
-      const journal = {
-        dstSid: dstSid, phase: 'copying', switched: false,
-        srcUserId: prev.srcUserId, srcPublicId: prev.srcPublicId,
-        dstUserId: prev.dstUserId, dstPublicId: prev.dstPublicId,
-        parkedDeviceId: null, counts: counts, at: t0, updatedAt: t0,
-      };
-      const writeJournal = async function (phase, extra) {
-        journal.phase = phase;
-        journal.updatedAt = now();
-        if (extra) Object.assign(journal, extra);
-        await set({ [mergeKey(srcSid)]: Object.assign({}, journal) });
-      };
-      await writeJournal('copying');
-      // P2: copy per game, winners via apply() so echo suppression works.
-      const snapshot = {};
-      const srcStars0 = await listStars(srcSid);
-      const gameIds = Object.keys(srcStars0).sort(function (a, b) { return Number(a) - Number(b); });
-      for (let i = 0; i < gameIds.length; i++) {
-        const g = gameIds[i];
-        const sStars = srcStars0[g];
-        const sMeta = await getMeta(srcSid, g);
-        const dMeta = await getMeta(dstSid, g);
-        snapshot[g] = {
-          stars: sStars,
-          updatedAt: sMeta && Number.isFinite(sMeta.updatedAt) ? sMeta.updatedAt : 0,
-        };
-        if (lwwSrcWins(sMeta, dMeta)) {
-          await apply(dstSid, g, sStars, {
-            updatedAt: sMeta.updatedAt,
-            deviceId: sMeta.deviceId || 'combine',
-            syncedAt: sMeta.syncedAt !== undefined ? sMeta.syncedAt : null,
-          });
-        }
-      }
-      const srcQ0 = await getQueue(srcSid);
-      const srcQKeys = Object.keys(srcQ0).sort(function (a, b) { return Number(a) - Number(b); });
-      for (let i = 0; i < srcQKeys.length; i++) {
-        const g = srcQKeys[i];
-        const e = srcQ0[g];
-        if (!e || e.stars !== 0) continue;
-        const dstStars = await getStars(dstSid, g);
-        if (dstStars === undefined) continue;
-        const dMeta = await getMeta(dstSid, g);
-        if (lwwSrcWins({ updatedAt: e.updatedAt, deviceId: e.deviceId }, dMeta)) {
-          await apply(dstSid, g, 0, {
-            updatedAt: e.updatedAt, deviceId: e.deviceId || 'combine', syncedAt: null,
-          });
-          snapshot[g] = { stars: 0, updatedAt: e.updatedAt };
-        }
-      }
-      // Meta-only local tombstones (C2): a clear made in local mode stamps
-      // meta (syncedAt:null) and may queue nothing, and a queued tombstone
-      // may already have drained/evicted. Any src meta with no src stars
-      // key is a delete intent: propagate it to dst under the same LWW
-      // rule, even when dst has no stars key yet (so a later pull cannot
-      // resurrect the server copy over an unstamped dst).
-      const srcMetas = await listMeta(srcSid);
-      const dstMetas0 = await listMeta(dstSid);
-      const metaKeys = Object.keys(srcMetas).sort(function (a, b) { return Number(a) - Number(b); });
-      for (let i = 0; i < metaKeys.length; i++) {
-        const g = metaKeys[i];
-        const sMeta = srcMetas[g];
-        if (!sMeta || !Number.isFinite(sMeta.updatedAt) || sMeta.updatedAt <= 0) continue;
-        if (srcStars0[g] !== undefined) continue; // live rating: P2 above
-        if (srcQ0[g] && srcQ0[g].stars === 0) continue; // queue tombstone: above
-        if (!lwwSrcWins(sMeta, dstMetas0[g] || null)) continue;
-        await apply(dstSid, g, 0, {
-          updatedAt: sMeta.updatedAt,
-          deviceId: sMeta.deviceId || 'combine',
-          syncedAt: sMeta.syncedAt !== undefined ? sMeta.syncedAt : null,
-        });
-        snapshot[g] = { stars: 0, updatedAt: sMeta.updatedAt };
-      }
-      all = await get(null);
-      const logKeys = Object.keys(all).filter(function (k) {
-        const p = parseLogKey(k);
-        return !!(p && p.account === srcSid);
-      }).sort();
-      for (let i = 0; i < logKeys.length; i++) {
-        const p = parseLogKey(logKeys[i]);
-        const dk = logKey(dstSid, p.gameId);
-        if (all[dk] === undefined) await set({ [dk]: all[logKeys[i]] });
-      }
-      // P3: queue union, migrated OR, lastpull pair with greater serverAt.
-      const srcQ = await getQueue(srcSid);
-      const dstQ = await getQueue(dstSid);
-      const merged = mergeQueueMaps(srcQ, dstQ);
-      await withLock('queue:' + dstSid, async function () {
-        const batch = {};
-        batch[queueKey(dstSid)] = merged;
-        const srcMig = await isMigrated(srcSid);
-        const dstMig = await isMigrated(dstSid);
-        if (srcMig || dstMig) batch[migratedKey(dstSid)] = true;
-        const sLp = await getLastPullMeta(srcSid);
-        const dLp = await getLastPullMeta(dstSid);
-        if (sLp.serverAt > dLp.serverAt) {
-          batch[lastPullKey(dstSid)] = { serverAt: sLp.serverAt, wallAt: sLp.wallAt };
-        }
-        await set(batch);
-      });
-      // P4
-      await writeJournal('copied');
-      // P5: case B parks the source device verbatim before its slot is freed.
-      let parkedDeviceId = null;
-      let parkRecord = null;
-      if (kase === 'B') {
-        const srcDev = await getDevice(srcSid);
-        if (srcDev && srcDev.deviceId) {
-          parkRecord = {
-            record: JSON.parse(JSON.stringify(srcDev)), sid: srcSid,
-            reason: 'combine', parkedAt: now(), attempts: 0, lastError: null, nextRetryAt: now(),
-          };
-          await set({ [retiredKey(srcDev.deviceId)]: parkRecord });
-          parkedDeviceId = srcDev.deviceId;
-          await writeJournal('copied', { parkedDeviceId: parkedDeviceId });
-        }
-      }
-      // P6: the switch is one set batch; the alias never points at a
-      // half-copied scope because this runs only after copied.
-      const switchAt = now();
-      const moveDev = kase === 'C' ? await getDevice(srcSid) : null;
-      const dstDev = kase === 'C' ? moveDev : await getDevice(dstSid);
-      const dstIdentity = identityOf(dstDev);
-      all = await get(null);
-      const switchBatch = {};
-      Object.keys(all).forEach(function (k) {
-        if (k.indexOf(SCOPE_PREFIX) !== 0) return;
-        const a = normalizeAliasEntry(all[k]);
-        if (a && a.sid === srcSid) {
-          switchBatch[k] = {
-            sid: dstSid,
-            userId: dstIdentity ? dstIdentity.userId : a.userId,
-            publicId: dstIdentity ? dstIdentity.publicId : a.publicId,
-            username: a.username, at: switchAt,
-          };
-        }
-      });
-      if (dstIdentity) {
-        const idx = {
-          sid: dstSid, userId: dstIdentity.userId, publicId: dstIdentity.publicId,
-          username: dstDev && dstDev.username ? dstDev.username : displayNameFor(dstSid),
-          at: switchAt,
-        };
-        switchBatch[uidKey(dstIdentity.userId)] = idx;
-        if (dstIdentity.publicId) switchBatch[pubKey(dstIdentity.publicId)] = idx;
-      }
-      if (kase === 'C' && moveDev) {
-        switchBatch[devKey(dstSid)] = moveDev;
-        if (dstSid.indexOf(':') === -1 && dstIdentity) {
-          const nk = nameKey(displayNameFor(dstSid));
-          if (nk) {
-            switchBatch[scopeKey(nk)] = {
-              sid: dstSid, userId: dstIdentity.userId, publicId: dstIdentity.publicId,
-              username: displayNameFor(dstSid), at: switchAt,
-            };
+    // Auto-join: two local scopes resolving to the same server user_id are
+    // merged with newer-rating-wins. Runs on every boot inside the registry
+    // lock, so an interrupted join resumes silently: copies are idempotent
+    // and the source scope is deleted only after its copy finished.
+    async function autoJoinSameIdentityLocked() {
+      var all = await get(null);
+      var groups = identityGroupsFromValid(collectDevices(all).valid, all);
+      for (var gi = 0; gi < groups.identities.length; gi++) {
+        var id = groups.identities[gi];
+        if (id.rowidReuse || id.sids.length < 2) continue;
+        var dstSid = id.candidateSid;
+        for (var si = 0; si < id.sids.length; si++) {
+          var srcSid = id.sids[si];
+          if (srcSid === dstSid) continue;
+          var srcStars = await listStars(srcSid);
+          var games = Object.keys(srcStars).sort(function (a, b) { return Number(a) - Number(b); });
+          for (var i = 0; i < games.length; i++) {
+            var g = games[i];
+            var sMeta = await getMeta(srcSid, g);
+            var dMeta = await getMeta(dstSid, g);
+            if (lwwSrcWins(sMeta, dMeta)) {
+              await apply(dstSid, g, srcStars[g], {
+                updatedAt: sMeta && Number.isFinite(sMeta.updatedAt) ? sMeta.updatedAt : now(),
+                deviceId: (sMeta && sMeta.deviceId) || 'autojoin',
+                syncedAt: sMeta && sMeta.syncedAt !== undefined ? sMeta.syncedAt : null,
+              });
+            }
           }
-        }
-      }
-      if (all[ACTIVE_SCOPE_KEY] === srcSid) {
-        switchBatch[ACTIVE_SCOPE_KEY] = dstSid;
-        const disp = dstDev && dstDev.username ? dstDev.username : displayNameFor(dstSid);
-        switchBatch[ACTIVE_KEY] = encodeURIComponent(disp);
-      }
-      const sessNow = normalizeSessionValue(all[SESSION_KEY]);
-      if (sessNow && sessNow.sid === srcSid) {
-        switchBatch[SESSION_KEY] = {
-          username: sessNow.username, signedIn: sessNow.signedIn, at: sessNow.at, sid: dstSid,
-        };
-      }
-      journal.switched = true;
-      switchBatch[mergeKey(srcSid)] = Object.assign({}, journal, {
-        phase: 'cleanup', switched: true, parkedDeviceId: parkedDeviceId, updatedAt: switchAt,
-      });
-      await set(switchBatch);
-      // P7: compare-before-delete per game; a late source write inside the
-      // pass is re-copied (bounded passes), never silently dropped.
-      const firstRemove = [
-        queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid),
-      ];
-      if (kase === 'B' || kase === 'C') firstRemove.push(devKey(srcSid));
-      await remove(firstRemove);
-      let remaining = Object.keys(snapshot).sort(function (a, b) { return Number(a) - Number(b); });
-      let passes = 0;
-      while (remaining.length) {
-        passes++;
-        const changed = [];
-        for (let i = 0; i < remaining.length; i++) {
-          const g = remaining[i];
-          const curStars = await getStars(srcSid, g);
-          if (curStars === undefined) continue;
-          const curMeta = await getMeta(srcSid, g);
-          const curUpd = curMeta && Number.isFinite(curMeta.updatedAt) ? curMeta.updatedAt : 0;
-          const snap = snapshot[g];
-          if (snap && snap.stars === curStars && snap.updatedAt === curUpd) continue;
-          const dMeta = await getMeta(dstSid, g);
-          if (lwwSrcWins(curMeta, dMeta) && curStars !== 0) {
-            await apply(dstSid, g, curStars, {
-              updatedAt: curMeta.updatedAt,
-              deviceId: curMeta.deviceId || 'combine', syncedAt: null,
-            });
+          // Tombstones: src meta/queue entries with no live star.
+          var srcMetas = await listMeta(srcSid);
+          var dstMetas = await listMeta(dstSid);
+          var srcQ = await getQueue(srcSid);
+          var tombGames = {};
+          Object.keys(srcMetas).forEach(function (g) { if (srcStars[g] === undefined) tombGames[g] = srcMetas[g]; });
+          Object.keys(srcQ).forEach(function (g) { if (srcQ[g] && srcQ[g].stars === 0 && srcStars[g] === undefined) tombGames[g] = { updatedAt: srcQ[g].updatedAt, deviceId: srcQ[g].deviceId }; });
+          var tKeys = Object.keys(tombGames);
+          for (var ti = 0; ti < tKeys.length; ti++) {
+            var tg = tKeys[ti]; var tm = tombGames[tg];
+            if (!tm || !Number.isFinite(tm.updatedAt) || tm.updatedAt <= 0) continue;
+            if (lwwSrcWins(tm, dstMetas[tg] || null)) {
+              await apply(dstSid, tg, 0, { updatedAt: tm.updatedAt, deviceId: tm.deviceId || 'autojoin', syncedAt: null });
+            }
           }
-          snapshot[g] = { stars: curStars, updatedAt: curUpd };
-          changed.push(g);
-        }
-        const stable = remaining.filter(function (g) { return changed.indexOf(g) === -1; });
-        if (stable.length) {
-          const keys = [];
-          stable.forEach(function (g) {
-            keys.push(starsKey(srcSid, g));
-            keys.push(metaKey(srcSid, g));
-            keys.push(logKey(srcSid, g));
+          var dstQNow = await getQueue(dstSid);
+          var mergedQ = mergeQueueMaps(srcQ, dstQNow);
+          var batch = {};
+          batch[queueKey(dstSid)] = mergedQ;
+          if ((await isMigrated(srcSid)) || (await isMigrated(dstSid))) batch[migratedKey(dstSid)] = true;
+          var sLp = await getLastPullMeta(srcSid); var dLp = await getLastPullMeta(dstSid);
+          batch[lastPullKey(dstSid)] = sLp.serverAt > dLp.serverAt ? { serverAt: sLp.serverAt, wallAt: sLp.wallAt } : { serverAt: dLp.serverAt, wallAt: dLp.wallAt };
+          // Repoint alias/index entries that named the source scope.
+          var fresh = await get(null);
+          Object.keys(fresh).forEach(function (k) {
+            if (k.indexOf(SCOPE_PREFIX) === 0 || k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
+              var e = normalizeAliasEntry(fresh[k]);
+              if (e && e.sid === srcSid) batch[k] = Object.assign({}, e, { sid: dstSid, at: now() });
+            }
           });
-          for (let i = 0; i < keys.length; i += 500) {
-            await remove(keys.slice(i, i + 500));
-          }
-        }
-        remaining = changed;
-        if (remaining.length && passes >= 3) {
-          await writeJournal('copying', { switched: true, parkedDeviceId: parkedDeviceId });
-          throw new Error('combine_cleanup_failed');
-        }
-      }
-      all = await get(null);
-      const leftoverLog = Object.keys(all).filter(function (k) {
-        const p = parseLogKey(k);
-        return !!(p && p.account === srcSid);
-      });
-      for (let i = 0; i < leftoverLog.length; i += 500) {
-        await remove(leftoverLog.slice(i, i + 500));
-      }
-      // P8: revoke the parked source device signed by the survivor.
-      let revokePending = false;
-      if (parkedDeviceId) {
-        if (typeof hooks.revokeParked === 'function') {
-          try {
-            const signer = await getDevice(dstSid);
-            const r = await hooks.revokeParked(parkRecord, signer);
-            if (r && r.ok) await remove(retiredKey(parkedDeviceId));
-            else revokePending = true;
-          } catch (_) {
-            revokePending = true;
-          }
-        } else {
-          revokePending = true;
-        }
-      }
-      // P9
-      await set({
-        [mergeKey(srcSid)]: Object.assign({}, journal, {
-          phase: 'done', switched: true, parkedDeviceId: parkedDeviceId,
-          at: now(), updatedAt: now(),
-        }),
-      });
-      return {
-        merged: counts.games, conflictsNoStamp: counts.conflictsNoStamp,
-        queueLive: counts.queueLive, parkedDeviceId: parkedDeviceId,
-        revokePending: revokePending, case: kase,
-      };
-    }
-    function resumeCombine(srcSid, hooks) {
-      return withRegistryLock(async function () {
-        const items = await get(mergeKey(srcSid));
-        const j = normalizeJournal(items[mergeKey(srcSid)]);
-        if (!j) return { error: 'combine_not_found' };
-        if (j.phase === 'done') {
-          // A late source write inside the GC window still re-copies; after
-          // the window the journal is swept and the family surfaces as an
-          // orphan in listScopes instead of being deleted here.
-          const all = await get(null);
-          const reappeared = Object.keys(all).some(function (k) {
-            const p = parseAccountKey(k);
-            return !!(p && p.account === srcSid);
+          if (fresh[ACTIVE_SCOPE_KEY] === srcSid) batch[ACTIVE_SCOPE_KEY] = dstSid;
+          await set(batch);
+          // Copy finished: drop the source scope (re-run safe if interrupted before this).
+          var removals = [queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid), devKey(srcSid)];
+          Object.keys(fresh).forEach(function (k) {
+            var p = parseAccountKey(k);
+            if (p && p.account === srcSid) removals.push(k);
           });
-          if (!reappeared) return { ok: true, done: true };
+          for (var ri = 0; ri < removals.length; ri += 500) await remove(removals.slice(ri, ri + 500));
         }
-        const plan = {
-          srcSid: srcSid, dstSid: j.dstSid,
-          srcUserId: j.srcUserId, srcPublicId: j.srcPublicId,
-          dstUserId: j.dstUserId, dstPublicId: j.dstPublicId,
-          createdAt: now(),
-        };
-        return executeCombine(plan, hooks || {});
-      });
+      }
     }
-    function discardCombine(srcSid) {
-      return withRegistryLock(async function () {
-        await remove(mergeKey(srcSid));
-        const items = await get(COMBINE_PLAN_KEY);
-        const plan = items[COMBINE_PLAN_KEY];
-        if (plan && typeof plan === 'object' && plan.srcSid === srcSid) {
-          await remove(COMBINE_PLAN_KEY);
-        }
-        return { ok: true };
-      });
+    function autoJoinSameIdentity() {
+      return withRegistryLock(function () { return autoJoinSameIdentityLocked(); });
     }
-    function getCombineJournal(srcSid) {
-      return withRegistryLock(async function () {
-        const items = await get(mergeKey(srcSid));
-        return normalizeJournal(items[mergeKey(srcSid)]);
-      });
-    }
-    function listCombineJournals() {
-      return withRegistryLock(async function () {
-        const all = await get(null);
-        const out = [];
-        Object.keys(all).sort().forEach(function (k) {
-          if (k.indexOf(MERGE_PREFIX) !== 0) return;
-          const j = normalizeJournal(all[k]);
-          if (j) out.push(Object.assign({ srcSid: k.slice(MERGE_PREFIX.length) }, j));
-        });
-        return out;
-      });
-    }
-
     /* ---------------- adoption + repair (internal-lock) ---------------- */
 
     function adoptionWrites(all, setBatch, report) {
@@ -2166,46 +1748,10 @@
           };
         }
       }
-      // Parks: a park whose device is live again at its slot is crash residue,
-      // unless a combine switch consumed it (then the retry completes it).
-      const journals = {};
-      Object.keys(all).forEach(function (k) {
-        if (k.indexOf(MERGE_PREFIX) === 0) journals[k.slice(MERGE_PREFIX.length)] = all[k];
-      });
-      const switchedPark = function (deviceId) {
-        return Object.keys(journals).some(function (src) {
-          const j = journals[src];
-          return !!(j && typeof j === 'object' && j.switched === true &&
-            j.parkedDeviceId === deviceId);
-        });
-      };
+      // Legacy park/journal slots have no reader any more: drop them.
       Object.keys(all).sort().forEach(function (k) {
-        if (k.indexOf(RETIRED_PREFIX) !== 0) return;
-        const park = all[k];
-        const deviceId = k.slice(RETIRED_PREFIX.length);
-        if (!park || typeof park !== 'object' || Array.isArray(park)) return;
-        if (typeof park.sid !== 'string') return;
-        const live = all[devKey(park.sid)];
-        if (live && typeof live === 'object' && live.deviceId === deviceId &&
-            !switchedPark(deviceId)) {
-          queueRemove(k);
-          report.parksRemoved.push(deviceId);
-        }
-      });
-      report.journals = [];
-      Object.keys(journals).sort().forEach(function (src) {
-        const j = journals[src];
-        if (!j || typeof j !== 'object') return;
-        if (j.phase === 'done') {
-          const at = Number.isFinite(j.at) && j.at > 0 ? j.at : 0;
-          const srcEmpty = !Object.keys(all).some(function (k) {
-            const p = parseAccountKey(k);
-            return !!(p && p.account === src);
-          });
-          if (now() - at > COMBINE_GC_MS && srcEmpty) queueRemove(mergeKey(src));
-        } else {
-          report.journals.push(src);
-        }
+        if (k.indexOf(RETIRED_PREFIX) === 0 || k.indexOf(MERGE_PREFIX) === 0 ||
+            k === COMBINE_PLAN_KEY) queueRemove(k);
       });
       const pending = all[PENDING_KEY];
       if (pending && typeof pending === 'object' &&
@@ -2218,8 +1764,7 @@
       return withRegistryLock(async function () {
         const report = {
           ok: true, adopted: false, indexFixed: [], aliasFixed: [],
-          conflicts: [], invalidDevices: [], parksRemoved: [],
-          journals: [], duplicates: [], activeScope: null,
+          conflicts: [], invalidDevices: [], duplicates: [], activeScope: null,
         };
         let all = await get(null);
         const boot = all[SCOPE_BOOT_KEY];
@@ -2243,6 +1788,9 @@
           }
           const removals = removeList.filter(function (k) { return all[k] !== undefined; });
           if (removals.length) await remove(removals);
+          // Auto-join same-identity scopes (resumes silently if a previous
+          // boot was interrupted mid-copy: the source keys still exist then).
+          await autoJoinSameIdentityLocked();
           if (!bootOk && adopt) {
             await set({ [SCOPE_BOOT_KEY]: { v: REGISTRY_V, at: now() } });
           }
@@ -2280,6 +1828,7 @@
       setSharePushPending: setSharePushPending,
       getDevice: getDevice,
       setDevice: setDevice,
+      setDeviceName: setDeviceName,
       clearDevice: clearDevice,
       listDevices: listDevices,
       getActiveAccount: getActiveAccount,
@@ -2320,7 +1869,6 @@
       getProof: getProof,
       setProof: setProof,
       clearProof: clearProof,
-      listParked: listParked,
       listScopes: listScopes,
       listAccountsWithData: listAccountsWithData,
       deleteRatingsForAccount: deleteRatingsForAccount,
@@ -2329,18 +1877,10 @@
       planBind: planBind,
       commitBind: commitBind,
       repointAlias: repointAlias,
-      parkDevice: parkDevice,
-      removePark: removePark,
-      updateParkAttempt: updateParkAttempt,
       clearBindingLocal: clearBindingLocal,
       forgetScope: forgetScope,
       ensureScopeRegistry: ensureScopeRegistry,
-      previewCombine: previewCombine,
-      executeCombine: executeCombine,
-      resumeCombine: resumeCombine,
-      discardCombine: discardCombine,
-      getCombineJournal: getCombineJournal,
-      listCombineJournals: listCombineJournals,
+      autoJoinSameIdentity: autoJoinSameIdentity,
     };
   }
 

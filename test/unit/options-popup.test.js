@@ -1,4 +1,4 @@
-// DOM/event wiring for the REAL options.js and popup.js.
+﻿// DOM/event wiring for the REAL options.js and popup.js.
 //
 // options/export-core.js parsing internals and the background router are
 // already covered (export-core.test.js / picker.test.js); here the pages'
@@ -42,15 +42,22 @@ function optionsSpec() {
   const hidden = { className: 'hidden' };
   return {
     'ext-version': {},
-    'storage-mode': { tag: 'select', options: [{ value: 'local', text: 'Local only' }, { value: 'sync', text: 'Sync' }] },
+    'storage-mode': { tag: 'select', options: [{ value: 'local', text: 'Just on this computer' }, { value: 'sync', text: 'Synced to the server' }] },
+    'choice-local': { tag: 'button' },
+    'choice-sync': { tag: 'button' },
     'show-others': { tag: 'input', type: 'checkbox', checked: true },
     'share-ratings': { tag: 'input', type: 'checkbox', checked: true },
     'share-row': {},
     'settings-result': Object.assign({}, hidden),
     'verbose-debug': { tag: 'input', type: 'checkbox' },
-    'status-connected': { text: 'Not connected' },
+    'status-connected': { text: 'Not syncing yet.' },
+    'status-line': Object.assign({}, hidden),
+    'status-sub': Object.assign({}, hidden),
     'status-synced': {},
+    'attention': Object.assign({}, hidden),
     'status-attention': Object.assign({}, hidden),
+    'sync-actions': Object.assign({}, hidden),
+    'sync-result': Object.assign({}, hidden),
     'copy-debug': { tag: 'button' },
     'copy-debug-result': Object.assign({}, hidden),
     'status-user': { text: '-' },
@@ -60,9 +67,10 @@ function optionsSpec() {
     'key-storage-warning': Object.assign({}, hidden),
     'username-input': { tag: 'input' },
     'start-challenge': { tag: 'button' },
+    'connect-card': Object.assign({}, hidden),
     'connect-box': {},
-    'connect-heading': { text: 'Connect this browser' },
-    'connect-extra': {},
+    'setup-steps': {},
+    'setup-hint': {},
     'challenge-box': Object.assign({}, hidden),
     'challenge-token-display': {},
     'challenge-expiry': {},
@@ -70,34 +78,30 @@ function optionsSpec() {
     'verify-challenge': { tag: 'button' },
     'connect-result': Object.assign({}, hidden),
     'device-list': { tag: 'ul' },
-    'disconnect': Object.assign({ tag: 'button' }, hidden),
-    'refresh-status': { tag: 'button' },
-    'export-button': { tag: 'button' },
+    'disconnect': Object.assign({ tag: 'button', text: 'Turn off sync' }, hidden),
+    'refresh-status': { tag: 'button', text: 'Check sync status' },
+    'export-button': { tag: 'button', text: 'Download backup' },
     'import-input': { tag: 'input', type: 'file' },
     'export-result': Object.assign({}, hidden),
     'import-result': Object.assign({}, hidden),
+    'backup-result': Object.assign({}, hidden),
+    'account-list': {},
     'account-data-list': { tag: 'ul' },
     'delete-all-data': { tag: 'button' },
+    'delete-all-local': { tag: 'button' },
+    'delete-cloud': { tag: 'button' },
     'delete-result': Object.assign({}, hidden),
     'scope-list': { tag: 'ul' },
-    'combine-src': { tag: 'select' },
-    'combine-dst': { tag: 'select' },
-    'combine-preview': { tag: 'button' },
-    'combine-panel': Object.assign({}, hidden),
-    'combine-summary': {},
-    'combine-understand': { tag: 'input', type: 'checkbox' },
-    'combine-confirm': { tag: 'button', disabled: true },
-    'combine-result': Object.assign({}, hidden),
-    'parks-box': Object.assign({}, hidden),
-    'park-list': { tag: 'ul' },
-    'journals-box': Object.assign({}, hidden),
-    'journal-list': { tag: 'ul' },
     'claim-box': Object.assign({}, hidden),
     'claim-new-account': { tag: 'input', type: 'checkbox' },
     'claim-confirm': { tag: 'button', disabled: true },
-    'export-accounts': Object.assign({ tag: 'fieldset' }, hidden),
-    'import-accounts': Object.assign({ tag: 'fieldset' }, hidden),
+    'export-accounts': Object.assign({}, hidden),
+    'export-accounts-rows': {},
+    'export-pick-hint': {},
+    'export-confirm': { tag: 'button' },
+    'import-accounts': Object.assign({}, hidden),
     'import-accounts-rows': {},
+    'import-pick-hint': {},
     'import-confirm': { tag: 'button' },
   };
 }
@@ -111,6 +115,9 @@ function popupSpec() {
     'pp-msg': Object.assign({}, hidden),
     'pp-main': Object.assign({}, hidden),
     'pp-status': {},
+    'pp-status-sub': Object.assign({}, hidden),
+    'pp-actions': Object.assign({}, hidden),
+    'pp-check-status': { tag: 'button' },
     'pp-last-error': Object.assign({}, hidden),
     'pp-session': Object.assign({}, hidden),
     'pp-session-remembered': Object.assign({}, hidden),
@@ -121,7 +128,7 @@ function popupSpec() {
     'pp-share': { tag: 'input', type: 'checkbox', checked: true },
     'pp-show-others': { tag: 'input', type: 'checkbox', checked: true },
     'pp-copy-debug': Object.assign({ tag: 'button' }, hidden),
-    'pp-disconnect': Object.assign({ tag: 'button' }, hidden),
+    'pp-disconnect': Object.assign({ tag: 'button', text: 'Turn off sync' }, hidden),
     'pp-wizard': Object.assign({}, hidden),
     'pp-step-user': {},
     'pp-step-token': Object.assign({}, hidden),
@@ -197,6 +204,7 @@ function bootOptions(opts) {
       case 'qs2_revokeDevice': return { ok: true };
       case 'qs2_deleteAccountRatings': return fixtures.deleteAccountResponse || { ok: true, deleted: 0 };
       case 'qs2_deleteAllRatings': return fixtures.deleteAllResponse || { ok: true, deleted: 0 };
+      case 'qs2_deleteCloudAccount': return fixtures.deleteCloudResponse || { ok: true };
       default: return { ok: false, error: 'unknown_type' };
     }
   };
@@ -313,15 +321,19 @@ test('options boot applies settings and status tiles (unbound)', async function 
   assert.equal(els['share-row'].classList.contains('hidden'), true);
   assert.equal(els['share-ratings'].disabled, true);
   assert.equal(els['share-ratings'].checked, false);
-  assert.equal(els['status-connected'].textContent, 'Not connected');
+  assert.equal(els['status-connected'].textContent, 'Your ratings are saved on this computer.');
   assert.equal(els['status-user'].textContent, 'Not connected');
   assert.equal(els['status-pull'].textContent, 'Never');
   assert.equal(els['status-error'].textContent, 'None');
   assert.equal(els['status-queue'].textContent, '0');
-  assert.equal(els['connect-box'].classList.contains('hidden'), false);
+  // Local mode: no set-up card, no sync actions, no share switch.
+  assert.equal(els['connect-card'].classList.contains('hidden'), true);
+  assert.equal(els['sync-actions'].classList.contains('hidden'), true);
   assert.equal(els['disconnect'].classList.contains('hidden'), true);
-  assert.match(els['device-list'].textContent, /No browsers connected yet/);
-  assert.match(els['scope-list'].textContent, /No accounts kept on this browser yet/);
+  assert.equal(els['choice-local'].getAttribute('aria-pressed'), 'true');
+  assert.equal(els['choice-sync'].getAttribute('aria-pressed'), 'false');
+  assert.match(els['device-list'].textContent, /No computers connected yet\./);
+  assert.equal(els['account-list'].textContent, 'No accounts on this computer yet.');
   assert.equal(callsOf(ctx.chrome, 'qs2_getSettings').length, 1);
   assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, 1);
 });
@@ -339,31 +351,39 @@ test('options boot renders a connected account, attention line and key warning',
   });
   await flush();
   const els = ctx.els;
-  assert.equal(els['status-connected'].textContent, 'Connected as Alice');
+  assert.match(els['status-connected'].textContent, /^Synced\. Last updated .*ago$/);
   assert.match(els['status-synced'].textContent, /Last synced: .*ago/);
   assert.equal(els['status-user'].textContent, 'Alice');
-  assert.equal(els['status-error'].textContent, 'boom_code');
+  // An unknown code never prints raw: the plain fallback sentence replaces it.
+  assert.equal(els['status-error'].textContent, 'Something went wrong. Check the troubleshooting log for details.');
+  assert.doesNotMatch(els['status-error'].textContent, /boom_code/);
   assert.equal(els['status-error'].classList.contains('error-text'), true);
   assert.equal(els['status-queue'].textContent, '3');
-  assert.equal(els['status-attention'].classList.contains('hidden'), false);
-  assert.match(els['status-attention'].textContent, /Needs attention: boom_code/);
-  assert.equal(els['connect-box'].classList.contains('hidden'), true);
+  assert.equal(els['attention'].classList.contains('hidden'), false);
+  assert.equal(els['attention'].textContent, 'Something went wrong. Check the troubleshooting log for details.');
+  assert.doesNotMatch(els['attention'].textContent, /boom_code/);
+  assert.equal(els['connect-card'].classList.contains('hidden'), true);
+  assert.equal(els['sync-actions'].classList.contains('hidden'), false);
   assert.equal(els['disconnect'].classList.contains('hidden'), false);
+  assert.equal(els['disconnect'].textContent, 'Turn off sync');
   assert.equal(els['key-storage-warning'].classList.contains('hidden'), false);
   assert.match(els['key-storage-warning'].textContent, /could not protect its connection as strongly/);
   // Sync mode exposes share again, with its stored preference.
   assert.equal(els['share-row'].classList.contains('hidden'), false);
   assert.equal(els['share-ratings'].disabled, false);
   assert.equal(els['share-ratings'].checked, false);
-  // Device row with its revoke control.
+  // Computer row with its Remove control.
   assert.match(els['device-list'].textContent, /Alice/);
-  assert.match(els['device-list'].textContent, /This browser/);
+  assert.match(els['device-list'].textContent, /This computer/);
+  assert.match(els['device-list'].textContent, /syncing Alice/);
   assert.equal(els['device-list'].querySelectorAll('button').length, 1);
+  assert.equal(els['device-list'].querySelectorAll('button')[0].textContent, 'Remove');
 });
 
-test('options active-account state: a second signed-in account keeps the connect box', async function () {
+test('options active-account state: the bound account stays shown regardless of the browser session', async function () {
   const ctx = bootOptions({
     fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
       status: baseStatus({
         boundUser: 'Alice',
         devices: [{ deviceId: 'd1', account: 'Alice', name: 'Alice' }],
@@ -374,16 +394,19 @@ test('options active-account state: a second signed-in account keeps the connect
   });
   await flush();
   const els = ctx.els;
-  assert.equal(els['status-user'].textContent, 'Bob (not connected)');
-  assert.equal(els['connect-box'].classList.contains('hidden'), false);
-  assert.equal(els['connect-heading'].textContent, 'Connect Bob as a second sync account');
-  assert.match(els['connect-extra'].textContent, /already syncs as Alice/);
+  // The rebuilt page keys everything off the binding, not the session:
+  // Alice is still the account on this computer, and a connected page
+  // never shows the set-up card.
+  assert.equal(els['status-user'].textContent, 'Alice');
+  assert.match(els['status-synced'].textContent, /Not synced yet/);
+  assert.equal(els['connect-card'].classList.contains('hidden'), true);
   assert.equal(els['disconnect'].classList.contains('hidden'), false);
 });
 
-test('options signed-out session pauses the status tile without dropping the binding', async function () {
+test('options signed-out session keeps the binding and its turn-off control', async function () {
   const ctx = bootOptions({
     fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
       status: baseStatus({
         boundUser: 'Alice',
         devices: [{ deviceId: 'd1', account: 'Alice', name: 'Alice' }],
@@ -393,8 +416,9 @@ test('options signed-out session pauses the status tile without dropping the bin
     },
   });
   await flush();
-  assert.equal(ctx.els['status-user'].textContent, 'Signed out (sync paused)');
+  assert.equal(ctx.els['status-user'].textContent, 'Alice');
   assert.equal(ctx.els['disconnect'].classList.contains('hidden'), false);
+  assert.equal(ctx.els['sync-actions'].classList.contains('hidden'), false);
 });
 
 test('options getStatus failure resets the tiles instead of showing stale state', async function () {
@@ -406,11 +430,13 @@ test('options getStatus failure resets the tiles instead of showing stale state'
   assert.equal(els['status-user'].textContent, 'Not connected');
   assert.equal(els['status-pull'].textContent, '-');
   assert.match(els['status-error'].textContent, /could not finish checking your sync status/);
-  assert.equal(els['status-error'].classList.contains('error-text'), true);
+  assert.equal(els['status-error'].classList.contains('error-text'), false);
   assert.equal(els['status-queue'].textContent, '-');
-  assert.equal(els['connect-box'].classList.contains('hidden'), false);
+  assert.equal(els['status-connected'].textContent, 'Not syncing yet.');
+  assert.equal(els['connect-card'].classList.contains('hidden'), true);
   assert.equal(els['disconnect'].classList.contains('hidden'), true);
-  assert.match(els['device-list'].textContent, /No browsers connected yet/);
+  assert.match(els['device-list'].textContent, /No computers connected yet\./);
+  assert.equal(els['account-list'].textContent, 'No accounts on this computer yet.');
 });
 
 test('options Refresh button runs a real sync check and shows busy feedback', async function () {
@@ -427,8 +453,11 @@ test('options Refresh button runs a real sync check and shows busy feedback', as
   assert.equal(callsOf(ctx.chrome, 'qs2_checkSync').length, before + 1);
   // Once the check resolves the button is restored and re-enabled.
   assert.equal(btn.disabled, false);
-  assert.equal(btn.textContent, 'Check sync status again');
+  assert.equal(btn.textContent, 'Check sync status');
+  assert.equal(elsSyncResult(ctx), 'Sync status checked. Nothing new from the server.');
 });
+
+function elsSyncResult(ctx) { return ctx.els['sync-result'].textContent; }
 
 /* -------------------------------------------------------- options: settings */
 
@@ -441,9 +470,13 @@ test('options storage-mode select and checkboxes save through qs2_setSettings', 
   await flush();
   let patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches, [{ storageMode: 'sync' }]);
-  assert.equal(els['settings-result'].textContent, 'Settings saved.');
-  assert.equal(els['settings-result'].classList.contains('ok'), true);
-  assert.equal(els['share-row'].classList.contains('hidden'), false);
+  // The rebuilt page saves silently: no result line on success.
+  assert.equal(els['settings-result'].textContent, '');
+  assert.equal(els['choice-sync'].getAttribute('aria-pressed'), 'true');
+  assert.equal(els['choice-local'].getAttribute('aria-pressed'), 'false');
+  // Unbound: the share switch stays hidden until sync is set up.
+  assert.equal(els['share-row'].classList.contains('hidden'), true);
+  assert.equal(els['connect-card'].classList.contains('hidden'), false);
 
   els['show-others'].checked = false;
   els['show-others'].fire('change');
@@ -488,15 +521,21 @@ test('options Export button downloads a Blob under the dated filename', async fu
   });
   await flush();
   const els = ctx.els;
+  // The picker stays hidden until Download backup is pressed.
+  assert.equal(els['export-accounts'].classList.contains('hidden'), true);
+  els['export-button'].click();
+  await flush();
   assert.equal(els['export-accounts'].classList.contains('hidden'), false);
-  const boxes = pickerBoxes(els['export-accounts']);
+  assert.equal(els['export-pick-hint'].textContent, 'You have 2 accounts. Choose which to include in the file.');
+  const boxes = pickerBoxes(els['export-accounts-rows']);
   assert.equal(boxes.length, 2);
   assertDeep(boxes.map((b) => b.checked), [true, true]);
-  assert.match(els['export-accounts'].textContent, /Bob — 1 ratings/);
-  assert.match(els['export-accounts'].textContent, /not linked on this device/);
+  assert.match(els['export-accounts-rows'].textContent, /Alice, 2 ratings/);
+  assert.match(els['export-accounts-rows'].textContent, /Bob, 1 ratings/);
+  assert.doesNotMatch(els['export-accounts-rows'].textContent, /—/);
 
   boxes[1].checked = false; // export Alice only
-  els['export-button'].click();
+  els['export-confirm'].click();
   await flush();
 
   const sent = callsOf(ctx.chrome, 'qs2_export');
@@ -515,8 +554,10 @@ test('options Export button downloads a Blob under the dated filename', async fu
   const click = ctx.document.clickLog[0];
   assert.equal(click.href, ctx.url.created[0].url);
   assert.match(click.download, /^bgd-qs-ratings-\d{4}-\d{2}-\d{2}\.json$/);
-  assert.equal(els['export-result'].textContent, 'Exported to ' + click.download + '.');
-  assert.equal(els['export-result'].classList.contains('ok'), true);
+  assert.equal(els['backup-result'].textContent, 'Saved ' + click.download + ' with Alice.');
+  assert.equal(els['backup-result'].textContent, 'Saved ' + click.download + ' with Alice.');
+  assert.equal(els['backup-result'].classList.contains('ok'), true);
+  assert.equal(els['export-accounts'].classList.contains('hidden'), true);
   assert.equal(els['export-button'].disabled, false);
   // The anchor is removed after the click.
   assert.equal(ctx.document.body.children.some((c) => c.tagName === 'A'), false);
@@ -525,25 +566,38 @@ test('options Export button downloads a Blob under the dated filename', async fu
 test('options Export with no account selected, and a failed export, create no download', async function () {
   const ctx = bootOptions({
     fixtures: {
-      exportScopes: [{ account: 'Alice', count: 1, usernameHint: 'Alice', hasDevice: true }],
+      exportScopes: [
+        { account: 'Alice', count: 1, usernameHint: 'Alice', hasDevice: true },
+        { account: 'Bob', count: 1, usernameHint: 'Bob', hasDevice: false },
+      ],
     },
   });
   await flush();
-  pickerBoxes(ctx.els['export-accounts'])[0].checked = false;
   ctx.els['export-button'].click();
+  await flush();
+  assert.equal(ctx.els['export-accounts'].classList.contains('hidden'), false);
+  const boxes = pickerBoxes(ctx.els['export-accounts-rows']);
+  boxes.forEach((b) => { b.checked = false; b.fire('change'); });
+  // Nothing ticked: the confirm is disabled and refuses to send.
+  assert.equal(ctx.els['export-confirm'].disabled, true);
+  ctx.els['export-confirm'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_export').length, 0);
   assert.equal(ctx.url.created.length, 0);
-  assert.equal(ctx.els['export-result'].textContent, 'Select at least one account to export.');
-  assert.equal(ctx.els['export-result'].classList.contains('error'), true);
+  assert.equal(ctx.els['export-accounts'].classList.contains('hidden'), false);
 
-  pickerBoxes(ctx.els['export-accounts'])[0].checked = true;
+  boxes[0].checked = true;
+  boxes[0].fire('change');
+  assert.equal(ctx.els['export-confirm'].disabled, false);
   ctx.fixtures.exportResponse = { ok: false, error: 'export_boom' };
-  ctx.els['export-button'].click();
+  ctx.els['export-confirm'].click();
   await flush();
   assert.equal(ctx.url.created.length, 0);
   assert.equal(ctx.document.clickLog.length, 0);
-  assert.equal(ctx.els['export-result'].textContent, 'export_boom');
+  // An unknown code reads as the plain fallback, never raw.
+  assert.equal(ctx.els['backup-result'].textContent, 'Your ratings could not be saved.');
+  assert.doesNotMatch(ctx.els['backup-result'].textContent, /export_boom/);
+  assert.equal(ctx.els['backup-result'].classList.contains('error'), true);
   assert.equal(ctx.els['export-button'].disabled, false);
 });
 
@@ -571,9 +625,8 @@ test('options single-group import auto-selects the only account', async function
     },
   });
   await flush();
-  const text = v1Text([
-    { gameId: '111', stars: 4, updatedAt: 1000 },
-    { gameId: '112', stars: 3, updatedAt: 1000 },
+  const text = v2Text([
+    { account: 'Alice', ratings: [{ gameId: '111', stars: 4, updatedAt: 1000 }, { gameId: '112', stars: 3, updatedAt: 1000 }] },
   ]);
   ctx.els['import-input'].files = [makeFile('one.json', text)];
   ctx.els['import-input'].fire('change');
@@ -583,9 +636,9 @@ test('options single-group import auto-selects the only account', async function
   assertDeep(sent[0].accounts, [0]);
   assert.equal(sent[0].text, text);
   assert.equal(ctx.els['import-accounts'].classList.contains('hidden'), true);
-  assert.match(ctx.els['import-result'].textContent, /Import finished: 1 applied, 1 skipped/);
-  assert.match(ctx.els['import-result'].textContent, /Alice → linked \(syncs\)/);
-  assert.equal(ctx.els['import-result'].classList.contains('ok'), true);
+  assert.equal(ctx.els['backup-result'].textContent, 'Restored Alice to this computer.');
+  assert.equal(ctx.els['backup-result'].textContent, 'Restored Alice to this computer.');
+  assert.equal(ctx.els['backup-result'].classList.contains('ok'), true);
   assert.equal(ctx.els['import-input'].value, '');
 });
 
@@ -609,22 +662,24 @@ test('options multi-group import opens the picker and honours the selection', as
   // Picker first: nothing is sent until the user confirms.
   assert.equal(callsOf(ctx.chrome, 'qs2_import').length, 0);
   assert.equal(ctx.els['import-accounts'].classList.contains('hidden'), false);
-  assert.equal(ctx.els['import-result'].textContent, 'Choose which accounts in multi.json to import.');
+  assert.equal(ctx.els['import-pick-hint'].textContent, 'This file has 2 accounts. Choose which to restore to this computer.');
+  assert.equal(ctx.els['backup-result'].textContent, '');
   const boxes = pickerBoxes(ctx.els['import-accounts-rows']);
   assert.equal(boxes.length, 2);
   assertDeep(boxes.map((b) => b.checked), [true, true]);
-  assert.match(ctx.els['import-accounts-rows'].textContent, /Alice — 2 ratings/);
-  assert.match(ctx.els['import-accounts-rows'].textContent, /Bob — 1 ratings/);
+  assert.match(ctx.els['import-accounts-rows'].textContent, /Alice, 2 ratings in the file/);
+  assert.match(ctx.els['import-accounts-rows'].textContent, /Bob, 1 ratings in the file/);
 
   boxes[0].checked = false; // Bob only
+  boxes[0].fire('change');
   ctx.els['import-confirm'].click();
   await flush();
   const sent = callsOf(ctx.chrome, 'qs2_import');
   assert.equal(sent.length, 1);
   assertDeep(sent[0].accounts, [1]);
   assert.equal(ctx.els['import-accounts'].classList.contains('hidden'), true);
-  assert.match(ctx.els['import-result'].textContent, /Import finished: 1 applied\. 1 record in multi\.json\./);
-  assert.match(ctx.els['import-result'].textContent, /Bob → stored locally \(connect to sync\)/);
+  assert.equal(ctx.els['backup-result'].textContent, 'Restored Bob to this computer.');
+  assert.equal(ctx.els['backup-result'].textContent, 'Restored Bob to this computer.');
 });
 
 test('options import picker with nothing selected refuses to send', async function () {
@@ -637,12 +692,12 @@ test('options import picker with nothing selected refuses to send', async functi
   ctx.els['import-input'].files = [makeFile('multi.json', text)];
   ctx.els['import-input'].fire('change');
   await flush();
-  pickerBoxes(ctx.els['import-accounts-rows']).forEach((b) => { b.checked = false; });
+  pickerBoxes(ctx.els['import-accounts-rows']).forEach((b) => { b.checked = false; b.fire('change'); });
+  assert.equal(ctx.els['import-confirm'].disabled, true);
   ctx.els['import-confirm'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_import').length, 0);
-  assert.equal(ctx.els['import-result'].textContent, 'Select at least one account to import.');
-  assert.equal(ctx.els['import-result'].classList.contains('error'), true);
+  assert.equal(ctx.els['backup-result'].textContent, '');
   assert.equal(ctx.els['import-accounts'].classList.contains('hidden'), false);
 });
 
@@ -652,8 +707,8 @@ test('options import rejects an invalid file and an unreadable file', async func
   ctx.els['import-input'].files = [makeFile('bad.json', 'not json')];
   ctx.els['import-input'].fire('change');
   await flush();
-  assert.match(ctx.els['import-result'].textContent, /Invalid export file:/);
-  assert.equal(ctx.els['import-result'].classList.contains('error'), true);
+  assert.equal(ctx.els['backup-result'].textContent, 'That file could not be read.');
+  assert.equal(ctx.els['backup-result'].classList.contains('error'), true);
   assert.equal(callsOf(ctx.chrome, 'qs2_import').length, 0);
 
   ctx.els['import-input'].files = [{
@@ -662,7 +717,8 @@ test('options import rejects an invalid file and an unreadable file', async func
   }];
   ctx.els['import-input'].fire('change');
   await flush();
-  assert.equal(ctx.els['import-result'].textContent, 'Could not read the file: read_fail');
+  assert.equal(ctx.els['backup-result'].textContent, 'Could not read the file.');
+  assert.doesNotMatch(ctx.els['backup-result'].textContent, /read_fail/);
   assert.equal(callsOf(ctx.chrome, 'qs2_import').length, 0);
 });
 
@@ -674,8 +730,9 @@ test('options import failure from the worker is shown and clears the input', asy
   ctx.els['import-input'].files = [makeFile('one.json', v1Text([{ gameId: '111', stars: 4, updatedAt: 1000 }]))];
   ctx.els['import-input'].fire('change');
   await flush();
-  assert.equal(ctx.els['import-result'].textContent, 'import_boom');
-  assert.equal(ctx.els['import-result'].classList.contains('error'), true);
+  assert.equal(ctx.els['backup-result'].textContent, 'That file could not be restored.');
+  assert.doesNotMatch(ctx.els['backup-result'].textContent, /import_boom/);
+  assert.equal(ctx.els['backup-result'].classList.contains('error'), true);
   assert.equal(ctx.els['import-input'].value, '');
   assert.equal(ctx.els['import-accounts'].classList.contains('hidden'), true);
 });
@@ -700,8 +757,9 @@ test('options connect: invalid username errors, valid start shows the challenge,
   assert.equal(els['challenge-box'].classList.contains('hidden'), false);
   assert.equal(els['challenge-token-display'].textContent, 'TOK-OPTS-1');
   assert.equal(els['challenge-token'].value, 'TOK-OPTS-1');
-  assert.match(els['challenge-expiry'].textContent, /Token expires/);
-  assert.match(els['connect-result'].textContent, /Challenge created/);
+  assert.match(els['challenge-expiry'].textContent, /This code expires .*\(single use\)/);
+  assert.doesNotMatch(els['challenge-expiry'].textContent, /Token/);
+  assert.match(els['connect-result'].textContent, /Code created\. Create a public list with this code as its title, then press Check\./);
 
   els['verify-challenge'].click();
   await flush();
@@ -709,7 +767,7 @@ test('options connect: invalid username errors, valid start shows the challenge,
   assert.equal(verify.length, 1);
   assert.equal(verify[0].token, 'TOK-OPTS-1');
   assert.equal(verify[0].carrier, 'list_title');
-  assert.match(els['connect-result'].textContent, /Sync account connected: Alice/);
+  assert.equal(els['connect-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
   assert.equal(els['challenge-box'].classList.contains('hidden'), true);
   assert.equal(els['challenge-token'].value, '');
 });
@@ -735,7 +793,7 @@ test('options verify falls back to the bio carrier when the list is not visible 
   assert.equal(verify.length, 2);
   assert.equal(verify[0].carrier, 'list_title');
   assert.equal(Object.prototype.hasOwnProperty.call(verify[1], 'carrier'), false);
-  assert.match(ctx.els['connect-result'].textContent, /Sync account connected: Alice/);
+  assert.equal(ctx.els['connect-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
 });
 
 test('options Enter in the username / token fields starts and verifies', async function () {
@@ -762,6 +820,10 @@ test('options disconnect and device revoke are confirm-gated', async function ()
       }),
     },
     bootOptions: { confirm: function () { return answer; } },
+    override: function (msg, fixtures) {
+      if (msg.type === 'qs2_revokeDevice') fixtures.status = Object.assign({}, fixtures.status, { devices: [] });
+      return undefined;
+    },
   });
   await flush();
   ctx.els['disconnect'].click();
@@ -769,6 +831,7 @@ test('options disconnect and device revoke are confirm-gated', async function ()
   assert.equal(callsOf(ctx.chrome, 'qs2_disconnect').length, 0);
 
   const revoke = ctx.els['device-list'].querySelectorAll('button')[0];
+  assert.equal(revoke.textContent, 'Remove');
   revoke.click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_revokeDevice').length, 0);
@@ -781,15 +844,19 @@ test('options disconnect and device revoke are confirm-gated', async function ()
   assertDeep(
     { deviceId: revokes[0].deviceId, account: revokes[0].account },
     { deviceId: 'dev1234567890', account: 'Alice' });
-  assert.match(ctx.els['connect-result'].textContent, /removed from sync/);
+  // Success clears the attention line and the reloaded list has no row.
+  assert.equal(ctx.els['attention'].textContent, '');
+  assert.equal(ctx.els['attention'].classList.contains('hidden'), true);
+  assert.match(ctx.els['device-list'].textContent, /No computers connected yet\./);
 
   ctx.els['disconnect'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_disconnect').length, 1);
-  assert.match(ctx.els['connect-result'].textContent, /Disconnected/);
+  assert.equal(ctx.els['storage-mode'].value, 'local');
+  assert.equal(ctx.els['connect-result'].textContent, '');
 });
 
-test('options unlink button shows only on connected account rows and unlinks without deleting', async function () {
+test('options account rows: Remove this account drops the account here without a revoke', async function () {
   let answer = false;
   const ctx = bootOptions({
     fixtures: {
@@ -803,36 +870,46 @@ test('options unlink button shows only on connected account rows and unlinks wit
       }),
     },
     bootOptions: { confirm: function () { return answer; } },
+    override: function (msg, fixtures) {
+      if (msg.type === 'qs2_forgetScope') {
+        fixtures.status = Object.assign({}, fixtures.status, {
+          scopes: fixtures.status.scopes.filter((s) => s.sid !== msg.account),
+        });
+      }
+      return undefined;
+    },
   });
   await flush();
-  const rows = ctx.els['scope-list'].querySelectorAll('li.device');
+  const rows = ctx.els['account-list'].querySelectorAll('.acct-row');
   assert.equal(rows.length, 2);
   const aliceBtns = rows[0].querySelectorAll('button');
   const bobBtns = rows[1].querySelectorAll('button');
   assert.equal(aliceBtns.length, 2);
-  assert.equal(aliceBtns[0].textContent, 'Unlink from this browser');
-  assert.equal(bobBtns.length, 1);
-  assert.equal(bobBtns[0].textContent, 'Forget this account here');
-  assert.match(rows[0].textContent, /connected for backup/);
-  assert.doesNotMatch(rows[1].textContent, /connected for backup/);
+  assert.equal(aliceBtns[0].textContent, 'Remove ratings');
+  assert.equal(aliceBtns[1].textContent, 'Remove this account');
+  assert.equal(bobBtns.length, 2);
+  assert.equal(bobBtns[1].textContent, 'Remove this account');
+  assert.match(rows[0].textContent, /3 ratings · syncing/);
+  assert.match(rows[1].textContent, /1 ratings · not syncing/);
 
-  aliceBtns[0].click();
+  aliceBtns[1].click();
   await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_forgetScope').length, 0);
   assert.equal(callsOf(ctx.chrome, 'qs2_revokeDevice').length, 0);
   answer = true;
-  aliceBtns[0].click();
+  aliceBtns[1].click();
   await flush();
-  const revokes = callsOf(ctx.chrome, 'qs2_revokeDevice');
-  assert.equal(revokes.length, 1);
-  assertDeep(
-    { deviceId: revokes[0].deviceId, account: revokes[0].account },
-    { deviceId: 'dev1234567890', account: 'Alice' });
-  assert.match(ctx.els['connect-result'].textContent, /unlinked from this browser/);
+  const forgot = callsOf(ctx.chrome, 'qs2_forgetScope');
+  assert.equal(forgot.length, 1);
+  assert.equal(forgot[0].account, 'Alice');
+  // Removing here is local only: no server revoke was sent.
+  assert.equal(callsOf(ctx.chrome, 'qs2_revokeDevice').length, 0);
+  assert.equal(ctx.els['account-list'].querySelectorAll('.acct-row').length, 1);
 });
 
 /* ---------------------------------------------------------- options: delete */
 
-test('options scope rows carry a forget control that drops the account from this browser', async function () {
+test('options account rows: Remove this account drops an unbound account from this computer', async function () {
   let answer = false;
   const ctx = bootOptions({
     fixtures: {
@@ -844,87 +921,36 @@ test('options scope rows carry a forget control that drops the account from this
       }),
     },
     bootOptions: { confirm: function () { return answer; } },
-  });
-  await flush();
-  const rows = ctx.els['scope-list'].querySelectorAll('li.device');
-  assert.equal(rows.length, 2);
-  const aliceBtns = rows[0].querySelectorAll('button');
-  const bobBtns = rows[1].querySelectorAll('button');
-  // Connected row: unlink + forget; leftover row: forget only.
-  assert.equal(aliceBtns.length, 2);
-  assert.equal(bobBtns.length, 1);
-  assert.equal(bobBtns[0].textContent, 'Forget this account here');
-  bobBtns[0].click();
-  await flush();
-  assert.equal(callsOf(ctx.chrome, 'qs2_forgetScope').length, 0);
-  answer = true;
-  bobBtns[0].click();
-  await flush();
-  const forgot = callsOf(ctx.chrome, 'qs2_forgetScope');
-  assert.equal(forgot.length, 1);
-  assert.equal(forgot[0].account, 'Bob');
-  assert.match(ctx.els['connect-result'].textContent, /forgotten on this browser/);
-});
-
-test('options parked retry failure reads as a plain sentence, never the raw code', async function () {
-  const ctx = bootOptions({
-    fixtures: {
-      status: baseStatus({
-        parks: [{
-          deviceId: 'dev1234567890', sid: 'Alice', attempts: 1,
-          lastError: 'invalid_signature',
-          record: { username: 'Alice', deviceId: 'dev1234567890' },
-        }],
-      }),
-    },
-    override: function (msg) {
-      if (msg.type === 'qs2_retryParkedRevoke') return { ok: false, error: 'invalid_signature' };
+    override: function (msg, fixtures) {
+      if (msg.type === 'qs2_forgetScope') {
+        fixtures.status = Object.assign({}, fixtures.status, {
+          scopes: fixtures.status.scopes.filter((s) => s.sid !== msg.account),
+        });
+      }
       return undefined;
     },
   });
   await flush();
-  const retry = ctx.els['park-list'].querySelectorAll('button')[0];
-  retry.click();
+  const rows = ctx.els['account-list'].querySelectorAll('.acct-row');
+  assert.equal(rows.length, 2);
+  const aliceBtns = rows[0].querySelectorAll('button');
+  const bobBtns = rows[1].querySelectorAll('button');
+  // Both rows carry Remove ratings + Remove this account in the rebuilt page.
+  assert.equal(aliceBtns.length, 2);
+  assert.equal(bobBtns.length, 2);
+  assert.equal(bobBtns[1].textContent, 'Remove this account');
+  assert.match(rows[1].textContent, /0 ratings · not syncing/);
+  bobBtns[1].click();
   await flush();
-  assert.match(ctx.els['combine-result'].textContent, /did not recognise/);
-  assert.doesNotMatch(ctx.els['combine-result'].textContent, /invalid_signature/);
-});
-
-test('options parked key-drift row names the drift and stops blaming extension drift', async function () {
-  const ctx = bootOptions({
-    fixtures: {
-      status: baseStatus({
-        parks: [{
-          deviceId: 'dev1234567890', sid: 'TestUser', attempts: 3,
-          lastError: 'invalid_signature',
-          record: { username: 'TestUser', deviceId: 'dev1234567890' },
-        }],
-      }),
-    },
-  });
+  assert.equal(callsOf(ctx.chrome, 'qs2_forgetScope').length, 0);
+  answer = true;
+  bobBtns[1].click();
   await flush();
-  const row = ctx.els['park-list'].querySelector('li.device');
-  assert.match(row.textContent, /signing key no longer matches the server's copy of this device record/);
-  assert.match(row.textContent, /Reconnect this browser for the account to register a fresh key/);
-  assert.doesNotMatch(row.textContent, /drifted apart/);
-});
-
-test('options parked row without key drift keeps the explained error copy', async function () {
-  const ctx = bootOptions({
-    fixtures: {
-      status: baseStatus({
-        parks: [{
-          deviceId: 'dev1234567890', sid: 'TestUser', attempts: 1,
-          lastError: 'fetch_unavailable',
-          record: { username: 'TestUser', deviceId: 'dev1234567890' },
-        }],
-      }),
-    },
-  });
-  await flush();
-  const row = ctx.els['park-list'].querySelector('li.device');
-  assert.match(row.textContent, /could not reach the sync server/);
-  assert.doesNotMatch(row.textContent, /signing key no longer matches/);
+  const forgot = callsOf(ctx.chrome, 'qs2_forgetScope');
+  assert.equal(forgot.length, 1);
+  assert.equal(forgot[0].account, 'Bob');
+  assert.equal(ctx.els['attention'].textContent, '');
+  assert.equal(ctx.els['account-list'].querySelectorAll('.acct-row').length, 1);
 });
 
 test('options connect steps link straight to Backloggd in a new tab', function () {
@@ -936,20 +962,33 @@ test('options connect steps link straight to Backloggd in a new tab', function (
   // connect box: three anchors, all opening a new tab with noopener.
   assert.ok(links.length >= 3, 'expected at least three backloggd.com anchors, got ' + links.length);
   assert.match(html, /Open Backloggd in a new tab/);
+  // Rebuilt contract: binary states are pill switches (checkbox input kept),
+  // the verbose-debug switch lives only here, and the storage choice reads
+  // in plain language with no "back up" / em-dash wording.
+  assert.match(html, /<span class="switch"><input type="checkbox" id="verbose-debug"><span class="track"><\/span><\/span>/);
+  assert.match(html, /<span class="switch"><input type="checkbox" id="show-others" checked><span class="track"><\/span><\/span>/);
+  assert.match(html, /Just on this computer/);
+  assert.match(html, /Synced to the server/);
+  assert.doesNotMatch(html, /back up/i);
+  assert.doesNotMatch(html, /—/);
+  const popupHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'popup.html'), 'utf8');
+  assert.match(popupHtml, /<span class="pp-switch"><input type="checkbox" id="pp-share"><span class="pp-track"><\/span><\/span>/);
+  assert.match(popupHtml, /<span class="pp-switch"><input type="checkbox" id="pp-show-others"><span class="pp-track"><\/span><\/span>/);
+  assert.doesNotMatch(popupHtml, /verbose-debug/);
+  assert.doesNotMatch(popupHtml, /back up/i);
+  assert.doesNotMatch(popupHtml, /—/);
 });
 
-test('options explains the parked disconnect revoke failure in plain language', async function () {
+test('options explains the disconnect revoke failure in plain language', async function () {
   const ctx = bootOptions({
     fixtures: { status: baseStatus({ boundUser: 'Alice', lastError: 'disconnect_revoke_failed' }) },
   });
   await flush();
-  assert.match(ctx.els['status-attention'].textContent, /could not be removed from the sync account/);
-  assert.doesNotMatch(ctx.els['status-attention'].textContent, /disconnect_revoke_failed/);
-  // The next step names the two real exits instead of promising a retry that
-  // key drift can never satisfy.
-  assert.match(ctx.els['status-attention'].textContent, /under Advanced/);
-  assert.match(ctx.els['status-attention'].textContent, /reconnect this browser for the account/);
-  assert.doesNotMatch(ctx.els['status-attention'].textContent, /retried automatically/);
+  assert.match(ctx.els['attention'].textContent, /could not be removed from the sync account/);
+  assert.doesNotMatch(ctx.els['attention'].textContent, /disconnect_revoke_failed/);
+  assert.match(ctx.els['attention'].textContent, /turn off sync again/);
+  assert.doesNotMatch(ctx.els['attention'].textContent, /browser|parked|reconnect/);
+  assert.doesNotMatch(ctx.els['attention'].textContent, /retried automatically/);
 });
 
 test('options per-account and global delete rows send the right messages', async function () {
@@ -957,6 +996,7 @@ test('options per-account and global delete rows send the right messages', async
   const ctx = bootOptions({
     fixtures: {
       status: baseStatus({
+        boundUser: 'Alice',
         accountsWithData: [{ account: 'Alice', name: 'Alice', ratings: 2, queued: 1, bound: true }],
         scopes: [],
       }),
@@ -970,9 +1010,12 @@ test('options per-account and global delete rows send the right messages', async
   });
   await flush();
   const els = ctx.els;
-  assert.match(els['account-data-list'].textContent, /Alice/);
-  assert.match(els['account-data-list'].textContent, /2 saved ratings - 1 pending sync - connected/);
-  const del = els['account-data-list'].querySelectorAll('button')[0];
+  const rows = els['account-list'].querySelectorAll('.acct-row');
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].textContent, /Alice/);
+  assert.match(rows[0].textContent, /2 ratings · syncing/);
+  const del = rows[0].querySelectorAll('button')[0];
+  assert.equal(del.textContent, 'Remove ratings');
   del.click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_deleteAccountRatings').length, 0);
@@ -981,54 +1024,18 @@ test('options per-account and global delete rows send the right messages', async
   del.click();
   await flush();
   assertDeep(callsOf(ctx.chrome, 'qs2_deleteAccountRatings').map((m) => m.account), ['Alice']);
-  assert.match(els['delete-result'].textContent, /Deleted 2 saved ratings for Alice from this browser/);
+  assert.equal(els['backup-result'].textContent, 'Removed ratings for Alice from this computer.');
+  assert.equal(els['backup-result'].textContent, 'Removed ratings for Alice from this computer.');
 
   els['delete-all-data'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_deleteAllRatings').length, 1);
-  assert.match(els['delete-result'].textContent, /Deleted 5 saved ratings from this browser/);
-});
+  assert.equal(els['backup-result'].textContent, 'Removed all ratings from this computer. Ratings on the server stay.');
 
-/* --------------------------------------------------------- options: combine */
-
-test('options combine selects, preview panel and stale-pair reset are wired', async function () {
-  const ctx = bootOptions({
-    fixtures: {
-      status: baseStatus({
-        scopes: [
-          { sid: 'src1', username: 'Alice', stars: 2 },
-          { sid: 'dst2', username: 'Bob', stars: 1 },
-        ],
-      }),
-    },
-  });
+  // The visible all-accounts button sends the same message.
+  els['delete-all-local'].click();
   await flush();
-  const els = ctx.els;
-  assertDeep(els['combine-src'].options.map((o) => o.value), ['src1', 'dst2']);
-  assertDeep(els['combine-dst'].options.map((o) => o.value), ['src1', 'dst2']);
-  assert.equal(els['combine-dst'].value, 'dst2'); // defaults to "not the source"
-
-  els['combine-preview'].click();
-  await flush();
-  const previews = callsOf(ctx.chrome, 'qs2_previewCombine');
-  assert.equal(previews.length, 1);
-  assertDeep(
-    { srcSid: previews[0].srcSid, dstSid: previews[0].dstSid },
-    { srcSid: 'src1', dstSid: 'dst2' });
-  assert.equal(els['combine-panel'].classList.contains('hidden'), false);
-  assert.match(els['combine-summary'].textContent, /Preview: ratings move from Alice .* into Bob .* \(2 games\)/);
-  assert.equal(els['combine-confirm'].disabled, true);
-
-  els['combine-understand'].checked = true;
-  els['combine-understand'].fire('change');
-  assert.equal(els['combine-confirm'].disabled, false);
-
-  // Changing the pair invalidates the previewed confirmation.
-  els['combine-src'].value = 'dst2';
-  els['combine-src'].fire('change');
-  assert.equal(els['combine-panel'].classList.contains('hidden'), true);
-  assert.equal(els['combine-confirm'].disabled, true);
-  assert.equal(els['combine-understand'].checked, false);
+  assert.equal(callsOf(ctx.chrome, 'qs2_deleteAllRatings').length, 2);
 });
 
 test('options without the export core disables export/import and says why', async function () {
@@ -1036,7 +1043,7 @@ test('options without the export core disables export/import and says why', asyn
   await flush();
   assert.equal(ctx.els['export-button'].disabled, true);
   assert.equal(ctx.els['import-input'].disabled, true);
-  assert.match(ctx.els['import-result'].textContent, /Export core failed to load/);
+  assert.match(ctx.els['backup-result'].textContent, /Export core failed to load/);
 });
 
 /* ------------------------------------------------------------- popup: boot */
@@ -1051,7 +1058,9 @@ test('popup boot in local mode shows the local line and hides share', async func
   assert.equal(els['pp-mode-cloud'].classList.contains('on'), false);
   assert.equal(els['pp-main'].classList.contains('hidden'), false);
   assert.equal(els['pp-wizard'].classList.contains('hidden'), true);
-  assert.equal(els['pp-status'].textContent, 'Ratings stay in this browser.');
+  assert.equal(els['pp-status'].textContent, 'Your ratings are saved on this computer.');
+  assert.equal(els['pp-status-sub'].classList.contains('hidden'), true);
+  assert.equal(els['pp-actions'].classList.contains('hidden'), true);
   assert.equal(els['pp-share-row'].classList.contains('hidden'), true);
   assert.equal(els['pp-share'].disabled, true);
   assert.equal(els['pp-show-others'].checked, true);
@@ -1068,13 +1077,18 @@ test('popup boot in cloud mode names the syncing account and surfaces lastError'
   });
   await flush();
   const els = ctx.els;
-  assert.match(els['pp-status'].textContent, /Syncing as Alice/);
+  assert.match(els['pp-status'].textContent, /^Synced\. Last updated .*\.?$/);
+  assert.equal(els['pp-status-sub'].textContent, 'Connected as Alice.');
+  assert.equal(els['pp-status-sub'].classList.contains('hidden'), false);
   assert.equal(els['pp-mode-cloud'].classList.contains('on'), true);
+  assert.equal(els['pp-mode-cloud'].getAttribute('aria-pressed'), 'true');
   assert.equal(els['pp-share-row'].classList.contains('hidden'), false);
   assert.equal(els['pp-share'].disabled, false);
+  assert.equal(els['pp-actions'].classList.contains('hidden'), false);
   assert.equal(els['pp-disconnect'].classList.contains('hidden'), false);
+  assert.equal(els['pp-disconnect'].textContent, 'Turn off sync');
   assert.equal(els['pp-last-error'].classList.contains('hidden'), false);
-  assert.match(els['pp-last-error'].textContent, /Last sync error: .*limiting/);
+  assert.equal(els['pp-last-error'].textContent, 'The server is limiting new codes right now. Try again in a moment.');
 });
 
 test('popup signed-out session pauses sync and lists remembered accounts', async function () {
@@ -1093,10 +1107,11 @@ test('popup signed-out session pauses sync and lists remembered accounts', async
     },
   });
   await flush();
-  assert.match(ctx.els['pp-status'].textContent, /Sync paused - this browser syncs as Alice when signed in/);
-  assert.equal(ctx.els['pp-session'].textContent, 'Signed out of Backloggd - sync paused');
+  assert.equal(ctx.els['pp-status'].textContent, 'Not syncing yet.');
+  assert.equal(ctx.els['pp-session'].textContent, 'Signed out of Backloggd. Sync is paused.');
   assert.equal(ctx.els['pp-session'].classList.contains('hidden'), false);
-  assert.equal(ctx.els['pp-session-remembered'].textContent, 'Also remembered: Bob');
+  assert.equal(ctx.els['pp-session-remembered'].textContent, 'Also saved on this computer: Bob');
+  assert.equal(ctx.els['pp-session-remembered'].classList.contains('hidden'), false);
 });
 
 test('popup opens the wizard prefilled for a signed-in account with no binding', async function () {
@@ -1140,8 +1155,9 @@ test('popup resumes a stored pending challenge on the token step', async functio
   assert.equal(verify.length, 1);
   assert.equal(verify[0].token, 'RESUME1');
   assert.equal(verify[0].carrier, 'list_title');
-  assert.match(els['pp-auto-fail'].textContent, /list titled/);
+  assert.equal(els['pp-auto-fail'].textContent, 'The server cannot see a public list with this code as its title yet. Check that the list is public and the title matches the code exactly, then try again.');
   assert.equal(els['pp-retry'].classList.contains('hidden'), false);
+  assert.equal(els['pp-expiry'].textContent, 'This code works once and expires after 15 minutes.');
 });
 
 test('popup boot survives settings/status failures and renders defaults', async function () {
@@ -1153,7 +1169,7 @@ test('popup boot survives settings/status failures and renders defaults', async 
   });
   await flush();
   assert.equal(ctx.els['pp-version'].textContent, '2.0.0');
-  assert.equal(ctx.els['pp-status'].textContent, 'Ratings stay in this browser.');
+  assert.equal(ctx.els['pp-status'].textContent, 'Your ratings are saved on this computer.');
   assert.equal(ctx.els['pp-main'].classList.contains('hidden'), false);
 });
 
@@ -1171,17 +1187,19 @@ test('popup mode buttons switch storage mode for a connected account', async fun
   await flush();
   let patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches[patches.length - 1], { storageMode: 'local' });
-  assert.equal(ctx.els['pp-msg'].textContent, 'Local mode: ratings stay in this browser.');
+  assert.equal(ctx.els['pp-msg'].textContent, 'Your ratings are saved on this computer.');
   assert.equal(ctx.els['pp-msg'].classList.contains('ok'), true);
-  assert.equal(ctx.els['pp-status'].textContent, 'Connected as Alice - switch to Cloud to sync.');
+  assert.equal(ctx.els['pp-status'].textContent, 'Your ratings are saved on this computer.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, 'Connected as Alice.');
   assert.equal(ctx.els['pp-mode-local'].classList.contains('on'), true);
 
   ctx.els['pp-mode-cloud'].click();
   await flush();
   patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches[patches.length - 1], { storageMode: 'sync' });
-  assert.equal(ctx.els['pp-msg'].textContent, 'Cloud sync is on.');
-  assert.match(ctx.els['pp-status'].textContent, /Syncing as Alice/);
+  assert.equal(ctx.els['pp-msg'].textContent, 'Sync is on.');
+  assert.equal(ctx.els['pp-status'].textContent, 'Synced.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, 'Connected as Alice.');
   assert.equal(ctx.els['pp-wizard'].classList.contains('hidden'), true);
 });
 
@@ -1224,7 +1242,7 @@ test('popup start challenge: invalid username errors, valid shows token step and
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_startChallenge').length, 0);
   assert.equal(ctx.els['pp-msg'].classList.contains('error'), true);
-  assert.match(ctx.els['pp-msg'].textContent, /Enter your Backloggd username/);
+  assert.equal(ctx.els['pp-msg'].textContent, 'Type your Backloggd username. Use letters, digits, _ or -, up to 32 characters.');
 
   ctx.els['pp-username'].value = 'Alice';
   ctx.els['pp-start'].click();
@@ -1234,8 +1252,7 @@ test('popup start challenge: invalid username errors, valid shows token step and
   assert.equal(els['pp-step-token'].classList.contains('hidden'), false);
   assert.equal(els['pp-step-user'].classList.contains('hidden'), true);
   assert.equal(els['pp-token'].textContent, 'TOK123');
-  assert.equal(els['pp-instruct-token'].textContent, 'TOK123');
-  assert.match(els['pp-expiry'].textContent, /Token expires/);
+  assert.equal(els['pp-expiry'].textContent, 'This code works once and expires after 15 minutes.');
   assert.equal(els['pp-newlist-link'].href, 'https://backloggd.com/u/Alice/lists');
   assert.equal(els['pp-copy'].disabled, false);
   // The automatic list check ran once and its failure is the visible state.
@@ -1244,9 +1261,9 @@ test('popup start challenge: invalid username errors, valid shows token step and
   assert.equal(verify[0].token, 'TOK123');
   assert.equal(verify[0].carrier, 'list_title');
   assert.equal(els['pp-auto-fail'].classList.contains('hidden'), false);
-  assert.match(els['pp-auto-fail'].textContent, /list titled/);
+  assert.match(els['pp-auto-fail'].textContent, /cannot see a public list with this code as its title yet/);
   assert.equal(els['pp-retry'].classList.contains('hidden'), false);
-  assert.equal(els['pp-connect-status'].textContent, 'Connect check stopped.');
+  assert.equal(els['pp-connect-status'].textContent, 'The check stopped. Press Check to try again.');
 });
 
 test('popup Retry after a failed list check connects, cleans up and turns sync on', async function () {
@@ -1262,12 +1279,13 @@ test('popup Retry after a failed list check connects, cleans up and turns sync o
   assert.equal(callsOf(ctx.chrome, 'qs2_verify').length, 2);
   assert.equal(
     callsOf(ctx.chrome, 'qs2_setSettings').some((m) => m.patch.storageMode === 'sync'), true);
-  assert.match(els['pp-msg'].textContent, /Syncing as Alice/);
+  assert.equal(els['pp-msg'].textContent, 'Sync is on for Alice. You can delete the list now.');
   assert.equal(els['pp-main'].classList.contains('hidden'), false);
   assert.equal(els['pp-wizard'].classList.contains('hidden'), true);
-  assert.match(els['pp-status'].textContent, /Syncing as Alice/);
+  assert.equal(els['pp-status'].textContent, 'Synced.');
+  assert.equal(els['pp-status-sub'].textContent, 'Connected as Alice.');
   assert.equal(els['pp-cleanup'].classList.contains('hidden'), false);
-  assert.match(els['pp-cleanup-text'].textContent, /delete the test list/);
+  assert.equal(els['pp-cleanup-text'].textContent, 'Sync is set up. You can delete the list now.');
   assert.equal(els['pp-cleanup-link'].href, 'https://backloggd.com/u/Alice/lists');
 });
 
@@ -1288,9 +1306,10 @@ test('popup Verify bio paste uses the default carrier and connects', async funct
   const verify = callsOf(ctx.chrome, 'qs2_verify');
   assert.equal(verify.length, 2);
   assert.equal(Object.prototype.hasOwnProperty.call(verify[1], 'carrier'), false);
-  assert.match(ctx.els['pp-cleanup-text'].textContent, /delete the token from your bio/);
+  assert.equal(ctx.els['pp-cleanup-text'].textContent, 'Sync is set up. You can remove the code from your profile now.');
   assert.equal(ctx.els['pp-cleanup-link'].href, 'https://backloggd.com/settings');
-  assert.match(ctx.els['pp-status'].textContent, /Syncing as Alice/);
+  assert.equal(ctx.els['pp-status'].textContent, 'Synced.');
+  assert.equal(ctx.els['pp-status-sub'].textContent, 'Connected as Alice.');
 });
 
 test('popup Use a different account discards the token so a refresh cannot re-adopt it', async function () {
@@ -1318,7 +1337,7 @@ test('popup Copy copies the token through the clipboard API', async function () 
   ctx.els['pp-copy'].click();
   await flush();
   assertDeep(ctx.clipboardCalls, ['TOK123']);
-  assert.equal(ctx.els['pp-msg'].textContent, 'Token copied. Paste it as the title of a new public list.');
+  assert.equal(ctx.els['pp-msg'].textContent, 'Code copied. Paste it as the title of a new public list.');
   assert.equal(ctx.els['pp-msg'].classList.contains('ok'), true);
 });
 
@@ -1330,7 +1349,7 @@ test('popup Copy without the clipboard API selects the token as the fallback', a
   await drivePopupToTokenFailure(ctx);
   ctx.els['pp-copy'].click();
   await flush();
-  assert.match(ctx.els['pp-msg'].textContent, /Copy manually: the token is selected/);
+  assert.equal(ctx.els['pp-msg'].textContent, 'Copy manually: the code is selected. Press Ctrl+C.');
   assert.equal(ctx.selection.ranges.length, 1);
   assert.equal(ctx.selection.ranges[0].selectedNode, ctx.els['pp-token']);
 });
@@ -1360,12 +1379,12 @@ test('popup share / show-others toggles save and announce', async function () {
   ctx.els['pp-share'].checked = false;
   ctx.els['pp-share'].fire('change');
   await flush();
-  assert.equal(ctx.els['pp-msg'].textContent, 'Sharing off.');
+  assert.equal(ctx.els['pp-msg'].textContent, 'Other players cannot see your ratings.');
 
   ctx.els['pp-show-others'].checked = false;
   ctx.els['pp-show-others'].fire('change');
   await flush();
-  assert.match(ctx.els['pp-msg'].textContent, /Hiding others/);
+  assert.equal(ctx.els['pp-msg'].textContent, 'Not showing other players ratings.');
 
   const patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches.slice(-2), [
@@ -1386,7 +1405,10 @@ test('popup a failed settings save surfaces the error and reloads', async functi
   ctx.els['pp-show-others'].fire('change');
   await flush();
   assert.equal(ctx.els['pp-msg'].classList.contains('error'), true);
-  assert.match(ctx.els['pp-msg'].textContent, /save_boom/);
+  // save_boom is not a connect-flow code: the popup's own fallback sentence
+  // replaces it, and the raw code never prints.
+  assert.equal(ctx.els['pp-msg'].textContent, 'Could not save. Try again.');
+  assert.doesNotMatch(ctx.els['pp-msg'].textContent, /save_boom/);
   assert.equal(ctx.els['pp-show-others'].checked, true);
 });
 
@@ -1400,15 +1422,15 @@ test('popup disconnect is armed on first click and sent on the second', async fu
   await flush();
   ctx.els['pp-disconnect'].click();
   await flush();
-  assert.equal(ctx.els['pp-disconnect'].textContent, 'Really disconnect? Click again to confirm');
+  assert.equal(ctx.els['pp-disconnect'].textContent, 'Turn off sync again to confirm');
   assert.equal(callsOf(ctx.chrome, 'qs2_disconnect').length, 0);
 
   ctx.fixtures.status = baseStatus({});
   ctx.els['pp-disconnect'].click();
   await flush(20);
   assert.equal(callsOf(ctx.chrome, 'qs2_disconnect').length, 1);
-  assert.equal(ctx.els['pp-disconnect'].textContent, 'Disconnect this browser');
-  assert.equal(ctx.els['pp-msg'].textContent, 'Disconnected.');
+  assert.equal(ctx.els['pp-disconnect'].textContent, 'Turn off sync');
+  assert.equal(ctx.els['pp-msg'].textContent, 'Sync is turned off on this computer.');
 });
 
 test('popup open-site and open-options buttons reach chrome.tabs / runtime', async function () {
@@ -1430,10 +1452,10 @@ test('shared error copy: a known code never prints raw on either page', async fu
     fixtures: { status: baseStatus({ boundUser: 'Alice', lastError: 'invalid_signature' }) },
   });
   await flush();
-  assert.match(optsCtx.els['status-error'].textContent, /did not recognise this browser's signature/);
+  assert.equal(optsCtx.els['status-error'].textContent, 'The server no longer recognises this computer.');
   assert.doesNotMatch(optsCtx.els['status-error'].textContent, /invalid_signature/);
-  assert.match(optsCtx.els['status-attention'].textContent, /did not recognise/);
-  assert.doesNotMatch(optsCtx.els['status-attention'].textContent, /invalid_signature/);
+  assert.match(optsCtx.els['attention'].textContent, /no longer recognises this computer\. Reload the extension, or set up sync on this computer again below\./);
+  assert.doesNotMatch(optsCtx.els['attention'].textContent, /invalid_signature/);
 
   const popCtx = bootPopup({
     fixtures: {
@@ -1443,7 +1465,7 @@ test('shared error copy: a known code never prints raw on either page', async fu
   });
   await flush();
   assert.equal(popCtx.els['pp-last-error'].textContent,
-    'Last sync error: The token is malformed - start the challenge again.');
+    'That code is not valid. Get a new code and try again.');
   assert.doesNotMatch(popCtx.els['pp-last-error'].textContent, /invalid_token/);
 });
 
@@ -1456,23 +1478,27 @@ test('shared error copy: options and popup share friendly wording and keep their
   // mapper), the shared module resolves a code identically on either page,
   // and the options explain layer falls through to that same headline.
   assert.equal(optCopy.friendly('invalid_token'), popCopy.friendly('invalid_token'));
-  assert.equal(optCopy.friendly('invalid_token'), 'The token is malformed - start the challenge again.');
+  assert.equal(optCopy.friendly('invalid_token'), 'That code is not valid. Get a new code and try again.');
   assert.equal(optCopy.explainError('invalid_token')[0], optCopy.friendly('invalid_token'));
-  // The popup opts pass-through (carrier/hasToken) is preserved byte-identical.
-  assert.match(popCopy.friendly('token_not_found', undefined, { carrier: 'bio' }), /in your bio yet/);
-  assert.match(popCopy.friendly('token_not_found', undefined, { carrier: 'list' }), /list titled with the token yet/);
+  // The rebuilt connect-flow copy no longer branches on the carrier: both
+  // opts resolve to the same plain sentence.
+  const notFound = 'The server cannot see a public list with this code as its title yet. Check that the list is public and the title matches the code exactly, then try again.';
+  assert.equal(popCopy.friendly('token_not_found', undefined, { carrier: 'bio' }), notFound);
+  assert.equal(popCopy.friendly('token_not_found', undefined, { carrier: 'list' }), notFound);
   // Where they differ today - codes the options ERROR_MESSAGES table owns -
   // the options headline and the popup friendly line stay exactly as they
   // were, mechanism unified but wording untouched.
   assert.equal(optCopy.explainError('rate_limited')[0], 'The server is asking us to slow down for a moment.');
-  assert.equal(popCopy.friendly('rate_limited'), 'The server is limiting new tokens right now.');
-  assert.equal(optCopy.explainError('queue_full')[0], 'Too many changes are waiting to be sent.');
+  assert.equal(popCopy.friendly('rate_limited'), 'The server is limiting new codes right now. Try again in a moment.');
+  assert.equal(optCopy.explainError('queue_full')[0], 'Too many changes are waiting to sync.');
   assert.equal(popCopy.friendly('queue_full'),
-    'The sync queue is full - changes stay saved on this device and push once it drains.');
-  // codeText: known code -> headline, unknown code -> raw, empty -> fallback.
-  assert.match(optCopy.codeText('invalid_signature', 'Fallback sentence.'),
-    /did not recognise this browser's signature/);
-  assert.equal(optCopy.codeText('totally_unknown_code', 'Fallback sentence.'), 'totally_unknown_code');
+    'Too many changes are waiting to sync. Your ratings stay saved on this computer and will sync once the server catches up.');
+  // codeText: known code -> headline, unknown code -> caller's fallback (or
+  // the troubleshooting-log default), never the raw code; empty -> fallback.
+  assert.equal(optCopy.codeText('invalid_signature', 'Fallback sentence.'),
+    'The server no longer recognises this computer.');
+  assert.equal(optCopy.codeText('totally_unknown_code', 'Fallback sentence.'), 'Fallback sentence.');
+  assert.equal(optCopy.codeText('totally_unknown_code'), 'Something went wrong. Check the troubleshooting log for details.');
   assert.equal(optCopy.codeText('', 'Fallback sentence.'), 'Fallback sentence.');
   assert.equal(optCopy.friendly('totally_unknown_code'), null);
 });

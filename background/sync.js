@@ -1274,13 +1274,6 @@
       // A started-but-unverified challenge survives popup close (it lives in
       // storage); expose it so the popup can rehydrate the wizard instead of
       // silently invalidating the token the user already pasted.
-      let parkedDeviceIds = [];
-      try {
-        if (typeof store.listParked === 'function') {
-          const parks = await store.listParked();
-          parkedDeviceIds = (parks || []).map(function (pk) { return pk.deviceId; });
-        }
-      } catch (_) { parkedDeviceIds = []; }
       const storedPending = await store.getPending();
       const keyStorage = identity.getKeyStorageKind ? identity.getKeyStorageKind() : null;
       return {
@@ -1306,7 +1299,6 @@
             createdAt: d.boundAt,
             userId: Number.isSafeInteger(Number(d.userId)) ? Number(d.userId) : null,
             publicId: d.publicId || null,
-            parkedRevokePending: parkedDeviceIds.indexOf(d.deviceId) !== -1,
             current: Boolean(device && d.deviceId === device.deviceId),
           };
         }),

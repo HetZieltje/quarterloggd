@@ -40,7 +40,7 @@
   // (the bootstrap passes the importScripts globals; tests pass the modules).
   const powApi = deps.pow || globalThis.QS2Pow || null;
   const connectApi = deps.connect || globalThis.QS2Connect || null;
-  // Device disconnect/revoke and parked-removal retries live in
+  // Device disconnect/revoke live in
   // devices.js, built by createDevices(deps) with this router's own
   // store/engine references (the same injection shape as QS2Connect above):
   // the bootstrap passes the importScripts handler set as deps.devices,
@@ -172,10 +172,6 @@
     }
     try { status.scopes = typeof store.listScopes === 'function' ? await store.listScopes() : []; }
     catch (_) { status.scopes = []; }
-    try { status.parks = typeof store.listParked === 'function' ? await store.listParked() : []; }
-    catch (_) { status.parks = []; }
-    try { status.combineJournals = typeof store.listCombineJournals === 'function' ? await store.listCombineJournals() : []; }
-    catch (_) { status.combineJournals = []; }
     return { ok: true, status: status };
   }
 
@@ -195,7 +191,7 @@
     const serverUrl = settings.serverUrl;
     const kp = await identity.getKeypair();
     // Reuse the existing device credential only when the registry guards
-    // (alias + indexes + live device + freshness + no park/conflict) all
+    // (alias + indexes + live device + freshness + conflict check) all
     // agree; otherwise mint fresh. The decision is recorded on the pending
     // record so a later audit can see why this deviceId was chosen.
     let reuseDecision = null;
@@ -288,9 +284,8 @@
     // under the pending lock, re-checking that THIS challenge is still the
     // stored one, so an old verify can neither consume a newer challenge nor
     // resurrect a disconnected device. Lock order is pending > registry:
-    // planBind/commitBind run inside the registry section (they take no lock),
-    // while the park (which takes the registry lock itself) runs with only
-    // the pending lock held, so the registry lock is never nested.
+    // planBind/commitBind take no lock and run inside this section, so the
+    // registry lock is never nested.
     const claimed = await store.withPendingLock(async function () {
       const current = await store.getPending();
       if (!current || current.token !== pending.token || current.deviceId !== pending.deviceId) {
@@ -305,19 +300,6 @@
         }
         throw err;
       }
-      let supersededParkedId = null;
-      if (peek.superseded && peek.superseded.deviceId !== pending.deviceId) {
-        // Park the slot occupant verbatim before its slot is reused; a failed
-        // park aborts with no batch writes and keeps the pending challenge.
-        let parked = null;
-        try {
-          parked = await store.parkDevice(peek.canonicalSid, 'superseded');
-        } catch (_) {
-          return { error: 'scope_batch_failed' };
-        }
-        if (!parked) return { error: 'scope_batch_failed' };
-        supersededParkedId = peek.superseded.deviceId;
-      }
       const committed = await store.withRegistryLock(async function () {
         const again = await store.getPending();
         if (!again || again.token !== pending.token || again.deviceId !== pending.deviceId) {
@@ -327,7 +309,7 @@
         return store.commitBind(fresh);
       });
       if (!committed) return { error: 'challenge_superseded' };
-      return { sid: committed.sid, supersededParkedId: supersededParkedId };
+      return { sid: committed.sid };
     });
     if (claimed.error) return { ok: false, error: claimed.error };
     const account = claimed.sid;
@@ -346,36 +328,6 @@
     } catch (_) {
       await store.setSharePushPending(true);
     }
-    // Revoke a superseded slot occupant signed by the new device. Failure
-    // keeps the park for boot/manual retry; the bind is already committed.
-    if (claimed.supersededParkedId) {
-      try {
-        const res = await engine.signedRequest(
-          { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
-          'DELETE',
-          '/v1/devices/' + encodeURIComponent(claimed.supersededParkedId),
-        );
-        const alreadyDead = res && res.status === 401 && res.json &&
-          (res.json.error === 'revoked_device' || res.json.error === 'unknown_device');
-        if ((res && res.ok) || alreadyDead) {
-          try { await store.removePark(claimed.supersededParkedId); } catch (_) { /* park stays */ }
-        }
-      } catch (_) { /* park stays for retry */ }
-    }
-    // A reconnect registers a fresh key under a new device id, and the server
-    // lets any bound device of a user revoke another, so removals parked for
-    // this identity - including the one whose signing key was lost - can now
-    // be finished signed by the new device.
-    await finishParksForIdentity(userId, pending.serverUrl,
-      { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
-      claimed.supersededParkedId);
-    // The disconnect banner describes the finished disconnect event; a fresh
-    // bind supersedes it, so clear the stale failure and let the parks box
-    // carry any removal that is still unfinished.
-    const boundSettings = await store.getSettings();
-    if (boundSettings && boundSettings.lastError === 'disconnect_revoke_failed') {
-      await store.setLastError(null);
-    }
     if (settings.storageMode === 'sync') await engine.enableSync();
     return { ok: true, username: username, userId: userId, account: account };
   }
@@ -388,9 +340,11 @@
     // carrier: 'bio' (default) or 'list_title' (release 2.3.0 Read A).
     const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : undefined;
     const signed = await signVerifyBody(token, pending);
-    const body = carrier
-      ? Object.assign({}, signed.base, { carrier: carrier })
-      : signed.base;
+    // claimNewAccount forks a genuinely fresh account server-side; forward the
+    // explicit flag on every carrier that can bind so the claim retry works.
+    const body = Object.assign({}, signed.base,
+      carrier ? { carrier: carrier } : {},
+      msg && msg.claimNewAccount === true ? { claimNewAccount: true } : {});
     const res = await http(signed.serverUrl, '/v1/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -419,7 +373,8 @@
     const res = await http(signed.serverUrl, '/v1/verify-pow/begin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({}, signed.base, { carrier: carrier })),
+      body: JSON.stringify(Object.assign({}, signed.base, { carrier: carrier },
+        msg && msg.claimNewAccount === true ? { claimNewAccount: true } : {})),
     });
     if (!res.ok) return { ok: false, error: apiError(res, 'pow_begin_failed'), retryAfterMs: res.retryAfterMs || 0 };
     const challenge = res.json && res.json.challenge;
@@ -517,7 +472,7 @@
           response: pow.response,
           elapsedTimeMs: elapsedTimeMs,
         },
-      })),
+      }, msg && msg.claimNewAccount === true ? { claimNewAccount: true } : {})),
     });
     if (!res.ok) return { ok: false, error: apiError(res, 'pow_complete_failed'), retryAfterMs: res.retryAfterMs || 0 };
     const username = res.json && res.json.username;
@@ -553,6 +508,9 @@
   // disconnect/revokeDevice delegate to devices.js (see the wiring at
   // the top of this factory); the wrappers keep the message switch and the
   // bind path calling the same names they always did.
+  async function setDeviceName(msg) {
+    return devices && devices.setDeviceName ? devices.setDeviceName(msg) : { ok: false, error: 'not_bound' };
+  }
   async function disconnect() {
     return devices ? devices.disconnect() : { ok: false, error: 'not_bound' };
   }
@@ -1031,87 +989,8 @@
     return !sender.tab;
   }
 
-  async function previewCombine(msg) {
-    const srcSid = msg && msg.srcSid; const dstSid = msg && msg.dstSid;
-    if (typeof srcSid !== 'string' || !srcSid || typeof dstSid !== 'string' || !dstSid) {
-      return { ok: false, error: 'combine_not_found' };
-    }
-    if (typeof store.previewCombine !== 'function') return { ok: false, error: 'combine_not_found' };
-    const plan = await store.previewCombine(srcSid, dstSid);
-    if (plan && plan.error) return { ok: false, error: plan.error };
-    return { ok: true, plan: plan };
-  }
-
-  async function combineScopes(msg) {
-    const srcSid = msg && msg.srcSid; const dstSid = msg && msg.dstSid;
-    if (msg && msg.discard === true) {
-      if (typeof srcSid !== 'string' || !srcSid || typeof store.discardCombine !== 'function') {
-        return { ok: false, error: 'combine_not_found' };
-      }
-      const discarded = await store.discardCombine(srcSid);
-      if (discarded && discarded.error) return { ok: false, error: discarded.error };
-      return { ok: true, result: discarded };
-    }
-    if (msg && msg.resume === true) {
-      if (typeof srcSid !== 'string' || !srcSid || typeof store.resumeCombine !== 'function') {
-        return { ok: false, error: 'combine_not_found' };
-      }
-      engine.disableSync();
-      try {
-        const resumed = await store.resumeCombine(srcSid, {
-          revokeParked: async function (parkRecord, signer) {
-            const res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(parkRecord.deviceId));
-            return !!(res && res.ok) || (res && res.status === 401 && res.json &&
-              (res.json.error === 'revoked_device' || res.json.error === 'unknown_device'));
-          },
-        });
-        if (resumed && resumed.error) return { ok: false, error: resumed.error };
-        return { ok: true, result: resumed };
-      } finally {
-        await engine.refreshMode();
-      }
-    }
-    if (typeof srcSid !== 'string' || !srcSid || typeof dstSid !== 'string' || !dstSid) {
-      return { ok: false, error: 'combine_not_found' };
-    }
-    if (msg && msg.confirm !== true) return { ok: false, error: 'combine_plan_stale' };
-    if (typeof store.previewCombine !== 'function' || typeof store.executeCombine !== 'function') {
-      return { ok: false, error: 'combine_not_found' };
-    }
-    const plan = await store.previewCombine(srcSid, dstSid);
-    if (plan && plan.error) return { ok: false, error: plan.error };
-    engine.disableSync();
-    try {
-      const result = await store.withRegistryLock(function () {
-        return store.executeCombine(plan, {
-          revokeParked: async function (parkRecord, signer) {
-            const res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(parkRecord.deviceId));
-            return !!(res && res.ok) || (res && res.status === 401 && res.json &&
-              (res.json.error === 'revoked_device' || res.json.error === 'unknown_device'));
-          },
-        });
-      });
-      return { ok: true, result: result };
-    } catch (err) {
-      return { ok: false, error: String(err && err.message || err).indexOf('combine_') === 0 ? String(err.message) : 'combine_failed' };
-    } finally {
-      await engine.refreshMode();
-    }
-  }
-
-  // Parked-removal finishing delegates to devices.js as well: the bind
-  // path calls finishParksForIdentity by this name, and the retry /
-  // forget message cases call theirs.
-  async function finishParksForIdentity(userId, serverUrl, signer, skipDeviceId) {
-    if (devices) await devices.finishParksForIdentity(userId, serverUrl, signer, skipDeviceId);
-  }
-
-  async function retryParkedRevoke(msg) {
-    return devices ? devices.retryParkedRevoke(msg) : { ok: false, error: 'not_bound' };
-  }
-
-  async function forgetParked(msg) {
-    return devices ? devices.forgetParked(msg) : { ok: false, error: 'invalid_device_id' };
+  async function deleteCloudAccount(msg) {
+    return devices && devices.deleteCloudAccount ? devices.deleteCloudAccount(msg) : { ok: false, error: 'not_bound' };
   }
 
   function dbg(event, data) {
@@ -1167,6 +1046,7 @@
         case 'bgd_qs2_session': return await sessionReport(msg, sender);
         case 'qs2_startChallenge': return await startChallenge(msg);
         case 'qs2_verify': return await verify(msg);
+        case 'qs2_setDeviceName': return await setDeviceName(msg);
         case 'qs2_disconnect': return await disconnect();
         case 'qs2_revokeDevice': return await revokeDevice(msg);
         case 'qs2_deleteAllRatings': return await deleteAllRatings();
@@ -1180,10 +1060,7 @@
         case 'qs2_verifyPowBegin': return await verifyPowBegin(msg);
         case 'qs2_verifyPowSolve': return await verifyPowSolve(msg);
         case 'qs2_verifyPowComplete': return await verifyPowComplete(msg);
-        case 'qs2_previewCombine': return await previewCombine(msg);
-        case 'qs2_combineScopes': return await combineScopes(msg);
-        case 'qs2_retryParkedRevoke': return await retryParkedRevoke(msg);
-        case 'qs2_forgetParked': return await forgetParked(msg);
+        case 'qs2_deleteCloudAccount': return await deleteCloudAccount(msg);
         case 'qs2_getDebugLog': return await getDebugLog();
         default: return { ok: false, error: 'unknown_type' };
       }
@@ -1251,7 +1128,4 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
     return store.setLastError('scope_registry_failed');
   });
   registryReady.then(function () { return engine.start(); }).catch(function () {});
-  // Park retries after repair: complete revokes whose park survived a crash
-  // or a failed disconnect. Best-effort only; never blocks engine start.
-  registryReady.then(function () { return devices.retryParkedOnBoot(); }).catch(function () {});
 }

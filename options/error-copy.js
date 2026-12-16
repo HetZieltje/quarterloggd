@@ -40,34 +40,34 @@
   // The raw code is never the headline; it stays only in the Advanced tile
   // fallback for unrecognised codes and in the diagnostic log.
   var ERROR_MESSAGES = {
-    invalid_signature: ['The server did not recognise this browser\'s signature. Either the extension and the sync server have drifted apart, or this browser\'s signing key no longer matches the server\'s copy of this device record.', 'Reload the extension at chrome://extensions, or reconnect this browser below to register a fresh key.'],
-    device_revoked: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
-    revoked_device: ['This browser has been removed from the sync account, so it can no longer sync.', 'Reconnect this browser below if you still want to use it.'],
-    unknown_device: ['The server does not know this browser, so it refused the request.', 'Reconnect this browser below.'],
+    invalid_signature: ['The server no longer recognises this computer.', 'Reload the extension, or set up sync on this computer again below.'],
+    device_revoked: ['This computer was removed from the sync account and can no longer sync.', 'Set up sync for this computer again if you still want to use it.'],
+    revoked_device: ['This computer was removed from the sync account and can no longer sync.', 'Set up sync for this computer again if you still want to use it.'],
+    unknown_device: ['The server does not recognise this computer.', 'Set up sync for this computer again below.'],
     save_boom: ['Your settings could not be saved.', 'Change the setting again. If it keeps failing, reload the extension at chrome://extensions.'],
-    invalid_verbose_debug: ['The diagnostic setting could not be saved.', 'Turn it off and on again, or reload the extension at chrome://extensions.'],
-    queue_full: ['Too many changes are waiting to be sent.', 'Your ratings stay saved on this browser. Leave sync on and they will send when the backlog clears.'],
-    ratings_guard: ['The server sent more ratings than expected, so this fetch stopped safely.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
-    rate_limited: ['The server is asking us to slow down for a moment.', 'Wait a minute, then choose "Check sync status again" above.'],
-    http_503: ['The sync server is temporarily unavailable.', 'Wait a moment, then choose "Check sync status again" above.'],
-    not_bound: ['This browser is not connected to a sync account yet.', 'Connect this browser above.'],
-    worker_down: ['Quarterloggd could not finish checking your sync status.', 'Choose "Check sync status again" above. If it keeps failing, reload the extension at chrome://extensions.'],
-    fetch_unavailable: ['This browser could not reach the sync server.', 'Check your internet connection, then choose "Check sync status again" above.'],
-    pull_failed: ['Your latest ratings could not be fetched.', 'Check your internet connection, then choose "Check sync status again" above.'],
-    push_failed: ['Your latest changes could not be sent.', 'Your ratings stay saved on this browser. Check your connection, then choose "Check sync status again" above.'],
-    drain_failed: ['Waiting changes could not be sent.', 'Your ratings stay saved on this browser. Check your connection, then choose "Check sync status again" above.'],
-    retry_failed: ['Sync could not be retried.', 'Check your internet connection, then choose "Check sync status again" above.'],
-    sync_failed: ['Sync ran into a problem.', 'Choose "Check sync status again" above. If it keeps happening, reload the extension at chrome://extensions.'],
-    revoke_failed: ['That browser could not be removed.', 'Check your connection and try again.'],
-    disconnect_revoke_failed: ['This browser could not be removed from the sync account on the server.', 'The removal is parked; you can finish or forget it under Advanced, or reconnect this browser for the account so the removal finishes signed by the fresh key.']
+    invalid_verbose_debug: ['The logging setting could not be saved.', 'Turn it off and on again, or reload the extension.'],
+    queue_full: ['Too many changes are waiting to sync.', 'Your ratings stay saved on this computer. Leave sync on and they will be sent when the server catches up.'],
+    ratings_guard: ['The server sent more ratings than expected, so Quarterloggd stopped safely.', 'Choose "Check sync status" in Your ratings. If it keeps happening, reload the extension.'],
+    rate_limited: ['The server is asking us to slow down for a moment.', 'Wait a minute, then choose "Check sync status" in Your ratings.'],
+    http_503: ['The sync server is temporarily unavailable.', 'Wait a moment, then choose "Check sync status" in Your ratings.'],
+    not_bound: ['This computer is not set up for sync yet.', 'Set up sync for this computer below.'],
+    worker_down: ['Quarterloggd could not finish checking your sync status.', 'Choose "Check sync status" in Your ratings. If it keeps failing, reload the extension at chrome://extensions.'],
+    fetch_unavailable: ['This computer could not reach the sync server.', 'Check your internet connection, then choose "Check sync status" in Your ratings.'],
+    pull_failed: ['Quarterloggd could not get your latest ratings.', 'Check your internet connection, then choose "Check sync status" in Your ratings.'],
+    push_failed: ['Your latest changes could not be sent.', 'Your ratings stay saved on this computer. Check your connection, then choose "Check sync status" in Your ratings.'],
+    drain_failed: ['Changes that were waiting could not be sent.', 'Your ratings stay saved on this computer. Check your connection, then choose "Check sync status" in Your ratings.'],
+    retry_failed: ['Sync could not run again.', 'Check your internet connection, then choose "Check sync status" in Your ratings.'],
+    sync_failed: ['Sync ran into a problem.', 'Choose "Check sync status" in Your ratings. If it keeps happening, reload the extension at chrome://extensions.'],
+    revoke_failed: ['That computer could not be removed from the sync account.', 'Check your connection and try again.'],
+    disconnect_revoke_failed: ['This computer could not be removed from the sync account on the server.', 'Check your connection, then turn off sync again. If it keeps failing, reload the extension.']
   };
   function explainError(error) {
     var code = String(error || '');
     if (ERROR_MESSAGES[code]) return ERROR_MESSAGES[code];
     var flowText = friendly(code);
     if (flowText) return [flowText, ''];
-    if (/failed to fetch|network error|fetch/i.test(code)) return ['Could not reach the sync server.', 'Check your internet connection, then choose "Check sync status again" above.'];
-    if (code.indexOf('http_') === 0) return ['The sync server returned an error.', 'Wait a moment, then choose "Check sync status again" above.'];
+    if (/failed to fetch|network error|fetch/i.test(code)) return ['Could not reach the sync server.', 'Check your internet connection, then choose "Check sync status" in Your ratings.'];
+    if (code.indexOf('http_') === 0) return ['The sync server returned an error.', 'Wait a moment, then choose "Check sync status" in Your ratings.'];
     return null;
   }
 
@@ -76,7 +76,8 @@
   function codeText(code, fallback) {
     var ex = explainError(code);
     if (ex) return ex[0];
-    return code || fallback || 'Something went wrong.';
+    if (fallback && fallback !== 'Something went wrong.') return fallback;
+    return 'Something went wrong. Check the troubleshooting log for details.';
   }
 
   return {

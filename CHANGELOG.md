@@ -2,6 +2,28 @@
 
 ### Changed
 
+- (2.8.0) The settings page and the popup are rebuilt in plain language:
+  the page now runs header, Your ratings, Set up sync, What other people
+  see, Your accounts, Advanced, footer; binary states are pill switches;
+  buttons carry only their label with the detail in hover text; one
+  consolidated account list holds every account with inline backup and
+  restore picking; one Advanced drawer opens from a bare arrow pinned to
+  its heading; the active problem lives once in a top attention box and
+  raw codes never reach the main UI. Sync semantics: turning off sync and
+  removing a computer clear the local binding only after the server
+  confirms; the parked queue, the unfinished-merge journals and the
+  combine controls are gone; two local accounts that resolve to the same
+  server account now merge silently in the background with newer-rating-
+  wins; "Delete everything from the server" removes the server account
+  and its ratings while this computer keeps its copy. The rating
+  histogram now uses the site's own column flex model, so the graph fills
+  the bottom axis and scales with the widget at every window width while
+  every seam keeps the stock 2 px spacing and the lowest column keeps its
+  half-width collapse. Vocabulary throughout: computer instead of
+  browser or device, set up sync instead of connect, code instead of
+  challenge or token, check instead of verify; the word "back up" is
+  retired.
+
 - (2.7.3) The settings page is rebuilt from the ground up around proper
   UI/UX design principles: a token-based visual system, one clear primary
   path per section, everything technical behind progressive-disclosure
