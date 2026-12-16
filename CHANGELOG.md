@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.9) A hover tooltip no longer sticks after you press its button with
+  the mouse; it shows only while hovering or when the control has keyboard
+  focus.
+
 - (2.8.8) The popup now keeps one vertical rhythm: every stacked block is
   separated by the same 8px and lines within the same fact by 4px, instead
   of a mix of 12px, 8px and 4px gaps plus extra container padding.
