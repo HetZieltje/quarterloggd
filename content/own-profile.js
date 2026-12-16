@@ -3286,14 +3286,13 @@
           return;
         }
         // The shared histogram module (content/histogram.js) paints the
-        // quarter bars from the prepared counts: second native bar,
-        // pixel-exact geometry, hover/click wiring. Scaling by the largest
-        // DISPLAYED quarter count (after the moves above) lives there.
+        // quarter bars from the prepared counts: one bar per quarter column,
+        // hover/click wiring. Scaling by the largest DISPLAYED quarter count
+        // (after the moves above) lives there.
         const hist = window.__bgdQSHistogram;
         if (!hist) return; // module missing: leave the native histogram standing
         // Rebuild the site's half-star columns into nineteen one-bar quarter
-        // columns and lay them out with one shared integer bar width computed
-        // from the host width: identical spacing at every monitor and scaling.
+        // columns; the site's own CSS lays them out as equal-share columns.
         // The rebuild detaches the captured columns from the host, so the
         // host (and the axis row beside it) is captured before it.
         const host = cols[0] && cols[0].parentElement;

@@ -6,8 +6,8 @@
  * content/foreign.js renderGraph (foreign profile, counts moved by the
  * fetched exact-quarter map). Each caller keeps its data preparation, its
  * bail-outs and its console lines; this module only treats the columns it
- * is pointed at: second native bar, per-quarter heights, the pixel-exact
- * geometry, full-height hover/click wiring, the axis-legend rewrite, and
+ * is pointed at: the nineteen one-bar quarter columns, their per-quarter
+ * heights, whole-column hover/click wiring, the axis-legend rewrite, and
  * the undo that restores the native shape.
  *
  * Loaded after content/geometry.js and before the content layer
@@ -35,17 +35,18 @@
   }
 
 
-  // lastLayout records the host and its columns so the resize listener can
-  // re-place the legend. The bars and columns carry no inline geometry - the
-  // site's own CSS lays them out - so there is nothing pixel-level to re-apply.
-  let lastLayout = null; // { host, cols, axisRow }
+  // lastLayout records the histogram host so the resize listener can confirm it
+  // is still on screen before re-placing the legend. The bars and columns carry
+  // no inline geometry - the site's own CSS lays them out - so there is nothing
+  // pixel-level to re-apply. rewriteAxis hangs the legend row off lastLayout.
+  let lastLayout = null; // { host, axisRow }
 
   function layoutHistogram(cols) {
     cols = (cols || []).filter(Boolean);
     if (!cols.length) return;
     const host = cols[0].parentElement;
     if (!host) return;
-    lastLayout = { host: host, cols: cols };
+    lastLayout = { host: host };
   }
 
   if (typeof window !== 'undefined') {
@@ -285,7 +286,6 @@
 
   function treatNativeColumn(n, qc, opts) {
     const a = n.a, bar = n.bar, qi = n.qi;
-    a.__qsQc = qc;
     const max = Math.max(1, ...qc.slice(1));
     const c = qc[qi] || 0;
     setBarStyle(bar, 'height', (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%');
@@ -296,8 +296,9 @@
 
   // Treat every column; returns the total painted (non-zero) quarters. The
   // site's half-star columns are rebuilt into nineteen one-bar quarter columns
-  // first, then laid out with the shared integer geometry.
+  // first, then each column's single bar is painted to its quarter height.
   function treatColumns(cols, qc, opts) {
+    opts = opts || {};
     cols = (cols || []).filter(Boolean);
     if (!cols.length) return 0;
     const host = cols[0].parentElement;
@@ -415,16 +416,15 @@
     [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
       if (/^\s*0\.5\s*★\s*$/.test(el.textContent || '')) el.textContent = '1★';
     });
-  }  // Undo is optionally scoped to the caller's own histogram columns. When
-  // scopes are supplied, only those anchors are restored; otherwise the legacy
-  // document-wide sweep remains available to existing callers. This prevents
-  // foreign toggle-off from undoing a separate own-profile histogram.
-  // Remove added bars and
-  // restore the native first-bar height/empty class/width/left (display
-  // cleared, as the native inline shape carries none), the column marks
-  // and node guards dropped with their listeners, and the axis legend
-  // back to the site's 1-star minimum. axisRow is the caller's located
-  // legend row, or null/undefined to skip the axis restore.
+  }
+
+  // Undo the histogram treatment. While the host still carries its saved native
+  // columns they go back and the generated quarter columns are dropped. Only
+  // when that saved set is gone does the scoped fallback run, restoring the
+  // anchors it is pointed at (the caller's own columns, or a document-wide
+  // sweep) and dropping their marks, listeners and inline geometry. Either way
+  // the axis legend returns to the site's shape. axisRow is the caller's
+  // located legend row, or null/undefined to skip the axis restore.
   function undo(axisRow, scope) {
     // Native quarter columns: put the site's original half-star columns back
     // and drop the generated ones, then restore the axis minimum.
@@ -451,9 +451,8 @@
       targets = [...document.querySelectorAll('[data-qs-quarters="1"]')];
     }
     targets.forEach(a => {
-      const seed = a.__qsGraphSeed;
       const bars = [...a.querySelectorAll('.bar-h')];
-      // Drop the flex-row geometry so the anchor and bars return to the site's
+      // Drop any inline geometry so the anchor and bars return to the site's
       // own block/absolute shape before the native shape is restored.
       a.style.removeProperty('display');
       a.style.position = '';
@@ -469,22 +468,20 @@
         b.style.left = '';
         b.style.display = '';
       });
-      if (seed && seed.synthetic) bars.forEach(b => b.remove());
-      else bars.slice(1).forEach(b => b.remove());
-      const bar = seed && seed.synthetic ? null : bars[0];
+      bars.slice(1).forEach(b => b.remove());
+      const bar = bars[0];
       if (bar) {
-        bar.style.height = seed ? seed.height : '1%';
-        bar.classList.toggle('empty', seed ? seed.empty : true);
+        bar.style.height = '1%';
+        bar.classList.toggle('empty', true);
         bar.style.display = '';
-        bar.style.width = seed && seed.width ? seed.width : '';
-        bar.style.left = seed && seed.left ? seed.left : '';
+        bar.style.width = '';
+        bar.style.left = '';
       }
       // The half-width lowest column goes back to a full column; the inline
       // fixed share goes with it.
       const col = a.closest('.top-tooltip');
       if (col) {
-        const originalFlex = seed ? seed.colFlex : '';
-        if (col.style.flex !== originalFlex) col.style.flex = originalFlex;
+        if (col.style.flex) col.style.flex = '';
         if (col.parentElement) { col.parentElement.style.columnGap = ''; col.parentElement.style.gap = ''; }
       }
       // Drop the listeners with the guard: re-wiring on the next treatment
@@ -496,9 +493,7 @@
       }
       delete a.__qsTipHandlers;
       a.removeAttribute('data-qs-quarters');
-      delete a.__qsQc;
       delete a.__qsTipWired;
-      delete a.__qsGraphSeed;
     });
     restoreAxis(axisRow);
   }

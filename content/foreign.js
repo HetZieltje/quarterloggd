@@ -617,7 +617,7 @@
       }
     });
     if (!hist) return 0; // shared module missing: leave the native widget untouched
-    const painted = hist.treatColumns(cols, qc, { cacheTip: true });
+    const painted = hist.treatColumns(cols, qc);
     // The axis legend must start at the real minimum (0.5-star), not 1-star
     // (own-profile v1.11.9 rule); the undo puts the site's minimum back.
     hist.rewriteAxis(graphAxisRow());
@@ -626,9 +626,9 @@
   }
 
   // Undo the histogram treatment to the native shape (the toggle-off path):
-  // the second bar removed, the first bar's preserved height/empty class
-  // restored, the column-1 display restored, the quarters mark and the node
-  // guards dropped, and the axis legend back to the site's 1-star minimum.
+  // the generated quarter columns are dropped, the site's saved native columns
+  // go back, the quarters mark and the node guards are dropped, and the axis
+  // legend returns to the site's own labels.
   function undoGraph() {
     if (hist) hist.undo(graphAxisRow(), graphColumns());
   }
