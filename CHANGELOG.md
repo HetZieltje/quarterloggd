@@ -2,10 +2,13 @@
 
 ### Changed
 
+- (2.8.14) The Name this computer field now defaults to the name this
+  computer already carries in the extension instead of an empty box. The
+  browser does not expose the OS system name, so the polled computer name is
+  the default; the field lives in the Advanced drawer's Computers group.
+
 - (2.8.13) The optional Name this computer field moved out of the top of
-  Your ratings into the Advanced drawer's Computers group, and the input no
-  longer prefills the polled device name; the current name now shows only
-  as a placeholder.
+  Your ratings into the Advanced drawer's Computers group.
 
 - (2.8.12) After an extension update the popup no longer asks you to log in
   again until you open a Backloggd page. The worker re-injects the sign-in
