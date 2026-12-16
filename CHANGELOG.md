@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.33) The quarter histogram's right-hand legend label now reads 5★ to
+  match the site's own end-label formatting instead of 5.0★; the left stays at
+  the quarter minimum 0.5★.
 - (2.8.32) Browser back and forward no longer adds another row of bars; when a
   restored page carries the built quarter columns without the saved originals,
   the treatment re-paints the existing columns instead of rebuilding on top.

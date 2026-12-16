@@ -673,7 +673,7 @@
         // text is never clipped, the max right-aligned to the last column.
         const first = rects[0], last = rects[rects.length - 1];
         place(first.left, null, 'left', '0.5★');
-        place(last.left + last.width, null, 'left', '5.0★', true);
+        place(last.left + last.width, null, 'left', '5★', true);
       }
       axisRow.__qsNativeAxis = true;
       if (lastLayout) lastLayout.axisRow = axisRow;
