@@ -273,12 +273,8 @@
       setBarStyle(b, 'flex', '');
     });
     // The lowest column holds ONE real quarter (0.5 - the 0.25 slot is never
-    // a rating). Its dead half used to reserve a whole half-column of empty
-    // space beside the 0.5 bar. It now shrinks to HALF a column (inline grow
-    // 0.5 beats every site rule): the single 0.5 bar fills the half column
-    // and the dead 0.25 slot takes no space, so 0.5, 0.75 and 1.0 read as
-    // contiguous bars with the normal 2 px seams. Full columns keep their
-    // native flex.
+    // a rating). It shrinks to HALF a column so its single 0.5 bar is the same
+    // width as every other bar and the dead 0.25 slot takes no space.
     const hasHalfFlex = col.style.flexGrow === '0.5' &&
       col.style.flexShrink === '1' &&
       (col.style.flexBasis === '0px' || col.style.flexBasis === '0');
@@ -302,6 +298,12 @@
   function treatColumns(cols, qc, opts) {
     let painted = 0;
     (cols || []).forEach(col => { painted += treatColumn(col, qc, opts); });
+    // The columns are contiguous (no container column gap); each painted bar
+    // is inset 2px from its column's shared edge, so the seam between every
+    // adjacent pair of bars, inside and between columns, is exactly 2px at
+    // any window width and zoom.
+    const parent = cols && cols[0] && cols[0].parentElement;
+    if (parent) { parent.style.columnGap = '0'; parent.style.gap = '0'; }
     return painted;
   }
 
@@ -379,6 +381,7 @@
         const originalFlex = seed ? seed.colFlex : '';
         if (col.style.flex !== originalFlex) col.style.flex = originalFlex;
         col.classList.remove('qs-eq-col');
+        if (col.parentElement) { col.parentElement.style.columnGap = ''; col.parentElement.style.gap = ''; }
       }
       // Drop the listeners with the guard: re-wiring on the next treatment
       // pass must not leave the previous closures attached (each closed

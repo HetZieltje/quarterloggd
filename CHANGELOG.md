@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.26) The profile histogram columns are contiguous with a forced zero
+  container gap, so the seam between every adjacent pair of bars is exactly
+  the same 2px at any window width and zoom, and every bar is the same width.
 - (2.8.25) The rename confirmation now appears under the Computers list where
   the name was changed, instead of at the top of the page.
 - (2.8.24) Your accounts keeps the account name even when the computer has a
