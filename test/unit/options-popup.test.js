@@ -373,7 +373,10 @@ test('options boot renders a connected account, attention line and key warning',
   assert.equal(els['share-ratings'].checked, false);
   // Computer row with its Remove control.
   assert.match(els['device-list'].textContent, /Alice/);
-  assert.match(els['device-list'].textContent, /This computer/);
+  const nameInput = els['device-list'].querySelector('.device-name-input');
+  assert.ok(nameInput, 'the current computer name is typeable in place');
+  assert.equal(nameInput.getAttribute('placeholder'), 'Name this computer');
+  assert.equal(nameInput.value, '');
   assert.match(els['device-list'].textContent, /syncing Alice/);
   assert.equal(els['device-list'].querySelectorAll('button').length, 1);
   assert.equal(els['device-list'].querySelectorAll('button')[0].textContent, 'Remove');

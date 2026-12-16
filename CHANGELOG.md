@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.21) The current computer's name on the Computers row is now typeable in
+  place; typing a name and leaving the field or pressing Enter saves it, with
+  the account badge kept beside it.
 - (2.8.20) The Name this computer field now sits below the device list with a
   proper gap instead of crowding the last computer row.
 - (2.8.19) The popup username field and its Get a code button now share one
