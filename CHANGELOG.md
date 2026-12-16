@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.19) The popup username field and its Get a code button now share one
+  40px control height, the field's vertical padding is trimmed so the small
+  text is not sitting in an oversized box, and the field's focus ring is
+  drawn inside the border so the focused field reads the same height as the
+  button.
 - (2.8.18) The username field and its Get a code button on the settings page
   now share one 44px control height so they read as a pair, and the field's
   vertical padding is trimmed so the small text is not sitting in an

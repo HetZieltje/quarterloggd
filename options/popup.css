@@ -212,8 +212,9 @@ body {
 input[type="text"] {
   flex: 1;
   min-width: 0;
-  min-height: 44px;
-  padding: var(--space-3);
+  height: 40px;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
   font: inherit;
   font-size: var(--pp-text-sm);
   border: 1px solid var(--pp-border);
@@ -222,7 +223,7 @@ input[type="text"] {
   background: var(--pp-input);
 }
 .pp-row button, .pp-primary, .pp-secondary, button {
-  padding: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   font: inherit;
   font-size: var(--pp-text-sm);
   font-weight: 600;
@@ -230,7 +231,7 @@ input[type="text"] {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.pp-row button, .pp-primary, .pp-secondary, .pp-danger-btn { min-height: 44px; }
+.pp-row button, .pp-primary, .pp-secondary, .pp-danger-btn { height: 40px; min-height: 40px; }
 .pp-row button {
   color: #fff;
   background: var(--pp-accent);
@@ -319,3 +320,6 @@ input[type="text"]:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
+/* The username field shows its ring on mouse focus too; draw it inside the
+   border so the focused field reads the same height as its button. */
+.pp-row input[type="text"]:focus-visible { outline-offset: -2px; }
