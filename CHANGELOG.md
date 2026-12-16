@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.6) The storage-mode pills on the settings page no longer sit almost
+  touch the label above them, and their height now comes from equal padding
+  on all four sides instead of a forced minimum, so the proportions match
+  around the whole pill.
+
 - (2.8.5) The popup puts the syncing account and the last-updated time on
   one line instead of two. The connected status now reads Syncing as
   <name>. Last updated <time>. on a single line.
