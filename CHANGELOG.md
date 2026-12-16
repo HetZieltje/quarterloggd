@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.24) Your accounts keeps the account name even when the computer has a
+  custom name; the server's account list no longer lets the device name
+  replace the account label.
 - (2.8.23) The duplicate Name this computer field under the Computers list is
   removed; the inline name on the computer row is now the only way to rename.
 - (2.8.22) The inline computer name on the Computers row no longer overlaps
