@@ -164,10 +164,10 @@
     a.addEventListener('mousemove', onMove);
     a.addEventListener('click', onClick);
     a.addEventListener('mouseleave', onLeave);
-    // Keep the handler references on the anchor: undo removes exactly
-    // these listeners, so a toggle off/on cycle cannot stack a fresh
-    // handler set (the old ones closed over bars undo already removed).
-    a.__qsTipHandlers = { move: onMove, click: onClick, leave: onLeave };
+    // Keep the handler references on the anchor keyed by event name: undo
+    // removes exactly these listeners, so a toggle off/on cycle cannot stack
+    // a fresh handler set (the old ones closed over bars undo already removed).
+    a.__qsTipHandlers = { mousemove: onMove, click: onClick, mouseleave: onLeave };
   }
 
   // Treat one histogram column against the prepared quarter counts qc
@@ -269,6 +269,8 @@
   // ONE real quarter, every other column holds two.
   function columnSlots(col) {
     const a = col.querySelector('a[href]');
+    // A native quarter column always holds exactly one bar.
+    if (a && a.getAttribute('data-qs-native')) return 1;
     const m = a && /rating:(\d+)/.exec(a.getAttribute('href') || '');
     const n = m ? parseInt(m[1], 10) : 0;
     return n === 1 ? 1 : 2;
@@ -342,39 +344,340 @@
 
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', () => {
+      // A visible native tooltip was placed against the old column rects.
+      hideNativeTip(false);
       if (lastLayout && lastLayout.host && lastLayout.host.isConnected) {
         applyLayout(lastLayout.host, lastLayout.cols);
+        // The native axis labels are placed in pixels against the column
+        // rects, so they move with the columns.
+        if (lastLayout.axisRow && lastLayout.axisRow.__qsNativeAxis) {
+          rewriteAxis(lastLayout.axisRow);
+        }
       }
     });
   }
 
-  // Treat every column; returns the total painted (non-zero) quarters.
+  // ---- native quarter columns (one bar per column) -----------------------
+  // The shape the site would ship natively for quarter stars: nineteen equal
+  // columns, one bar each, buckets 0.5..5.0 step 0.25. buildNativeColumns
+  // replaces the site's ten half-star columns with nineteen one-bar columns;
+  // treatNativeColumn paints the single bar and wires whole-column hover and
+  // click for that quarter. The integer layout below then gives each column a
+  // fixed whole-pixel width with the shared 2px seams.
+  function quarterHref(href, qi) {
+    const v = qi / 4;
+    const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
+    return href.replace(/rating:\d+/, 'rating:' + bin);
+  }
+
+  // Native-column tooltip. The site attaches one tippy instance per ORIGINAL
+  // column (col._tippy, trigger "mouseenter focus", theme "backloggd"), and
+  // the rebuild replaces those columns, so the new quarter columns carry
+  // their own popper that mirrors the site's markup and theme exactly: a
+  // [data-tippy-root] wrapper holding .tippy-box with data-theme="backloggd",
+  // data-animation="shift-away", data-placement="top", plus .tippy-backdrop
+  // and .tippy-content, so the site's own tippy CSS styles it identically.
+  // The wrapper is fixed-positioned and translated above the column centre,
+  // like the site's fixed-strategy popper with its [0, 5] offset. One root
+  // lives at a time: entering another column drops the old one at once, and
+  // leaving fades it out through the site's own shift-away states and removes
+  // it when the transition ends.
+  let nativeTipRoot = null;
+  let nativeTipSeq = 0;
+
+  // Drop a root now; each hidden root owns its removal timer, so a fast sweep
+  // never piles dead roots up behind the live one.
+  function removeNativeTip(root) {
+    if (root.__qsTimer) { clearTimeout(root.__qsTimer); root.__qsTimer = 0; }
+    if (root.parentNode) root.parentNode.removeChild(root);
+  }
+
+  // fade=false drops the tip at once (enter on another column, resize, undo,
+  // rebuild); fade=true runs the site's own shift-away fade-out and removes
+  // the root when the transition ends (leave).
+  function hideNativeTip(fade) {
+    const root = nativeTipRoot;
+    nativeTipRoot = null;
+    if (!root) return;
+    const ref = root.__qsRef;
+    if (ref && ref.getAttribute && ref.getAttribute('aria-describedby') === root.id) {
+      ref.removeAttribute('aria-describedby');
+    }
+    root.__qsRef = null;
+    if (!fade) { removeNativeTip(root); return; }
+    const box = root.querySelector('.tippy-box');
+    if (box) {
+      box.setAttribute('data-state', 'hidden');
+      const bd = box.querySelector('.tippy-backdrop');
+      if (bd) bd.setAttribute('data-state', 'hidden');
+      const ct = box.querySelector('.tippy-content');
+      if (ct) ct.setAttribute('data-state', 'hidden');
+    }
+    root.__qsTimer = setTimeout(() => removeNativeTip(root), 320);
+  }
+
+  function showNativeTip(col, text) {
+    // The pointer moved to another column: the previous tip goes now, not
+    // after a fade, so only one tooltip is ever on screen.
+    const prev = nativeTipRoot;
+    nativeTipRoot = null;
+    if (prev) removeNativeTip(prev);
+    const root = document.createElement('div');
+    root.id = 'qs-native-tippy-' + (++nativeTipSeq);
+    root.setAttribute('data-tippy-root', '');
+    root.style.cssText = 'pointer-events:none;z-index:9999;visibility:visible;' +
+      'position:fixed;left:0;top:0;margin:0;';
+    const box = document.createElement('div');
+    box.className = 'tippy-box';
+    box.setAttribute('data-state', 'visible');
+    box.setAttribute('tabindex', '-1');
+    box.setAttribute('data-theme', 'backloggd');
+    box.setAttribute('data-animation', 'shift-away');
+    box.setAttribute('role', 'tooltip');
+    box.setAttribute('data-animatefill', '');
+    box.setAttribute('data-placement', 'top');
+    box.style.cssText = 'max-width:350px;overflow:hidden;transition-duration:300ms;';
+    const bd = document.createElement('div');
+    bd.className = 'tippy-backdrop';
+    bd.setAttribute('data-state', 'visible');
+    bd.style.transitionDuration = '300ms';
+    const ct = document.createElement('div');
+    ct.className = 'tippy-content';
+    ct.setAttribute('data-state', 'visible');
+    ct.style.transitionDuration = '300ms';
+    ct.style.transitionDelay = '30ms';
+    ct.textContent = text;
+    box.appendChild(bd);
+    box.appendChild(ct);
+    root.appendChild(box);
+    document.body.appendChild(root);
+    root.__qsRef = col;
+    col.setAttribute('aria-describedby', root.id);
+    // Above the column centre, clamped into the viewport.
+    const r = col.getBoundingClientRect();
+    const bw = box.offsetWidth || 1;
+    const bh = box.offsetHeight || 1;
+    let bx = r.left + r.width / 2 - bw / 2;
+    bx = Math.max(8, Math.min(bx, window.innerWidth - bw - 8));
+    const by = r.top - bh - 5;
+    root.style.transform = 'translate(' + Math.round(bx) + 'px, ' + Math.round(by) + 'px)';
+    nativeTipRoot = root;
+  }
+
+  function wireNativeHover(a, col, qc, opts) {
+    a.__qsTipWired = true;
+    const qi = parseInt(a.getAttribute('data-qs-qi'), 10) || 0;
+    // The quarter text for this column, in the site's tooltip format.
+    const tipText = () => {
+      const cnt = qc[qi] || 0;
+      const total = qc.reduce((x, y) => x + y, 0) || 1;
+      const stars = qi / 4;
+      const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
+      return cnt + ' | ' + shown + ' ★ Ratings (' + (cnt / total * 100).toFixed(1) + '%)';
+    };
+    // A native column is one quarter: the whole column lights its single bar
+    // at any height and shows the quarter tooltip on enter/focus.
+    const onEnter = () => {
+      const bar = a.querySelector('.bar-h');
+      if (bar) bar.classList.add('qs-hover');
+      showNativeTip(col, tipText());
+    };
+    const onLeave = () => {
+      const bar = a.querySelector('.bar-h');
+      if (bar) bar.classList.remove('qs-hover');
+      hideNativeTip(true);
+    };
+    const onClick = ev => {
+      if (ev.detail === 0) return;
+      if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      if (opts.onClickIntent) opts.onClickIntent(qi / 4);
+    };
+    a.addEventListener('mouseenter', onEnter);
+    a.addEventListener('mouseleave', onLeave);
+    a.addEventListener('focus', onEnter);
+    a.addEventListener('blur', onLeave);
+    a.addEventListener('click', onClick);
+    a.__qsTipHandlers = {
+      mouseenter: onEnter, mouseleave: onLeave,
+      focus: onEnter, blur: onLeave, click: onClick
+    };
+  }
+
+  function buildNativeColumns(host, cols, qc, opts) {
+    const native = [];
+    cols.forEach(col => {
+      const a = col.querySelector('a[href]');
+      if (!a) return;
+      const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
+      const n = m ? parseInt(m[1], 10) : 0;
+      if (n < 1 || n > 10) return;
+      const qis = n === 1 ? [2] : [2 * n - 1, 2 * n];
+      qis.forEach(qi => {
+        const nc = document.createElement('div');
+        nc.className = 'col px-0 top-tooltip';
+        const na = a.cloneNode(false);
+        [...na.querySelectorAll('.bar-h')].forEach(b => b.remove());
+        na.setAttribute('href', quarterHref(a.getAttribute('href') || '', qi));
+        na.setAttribute('data-qs-quarters', '1');
+        na.setAttribute('data-qs-native', '1');
+        na.setAttribute('data-qs-qi', String(qi));
+        const bar = document.createElement('div');
+        bar.className = 'bar-h empty';
+        na.appendChild(bar);
+        nc.appendChild(na);
+        // The site carries the tooltip text on the column div; the quarter
+        // column gets its own quarter text there too.
+        const cnt = qc[qi] || 0;
+        const total = qc.reduce((x, y) => x + y, 0) || 1;
+        const stars = qi / 4;
+        const shown = qi % 2 === 0 ? stars.toFixed(1) : stars.toFixed(2);
+        nc.setAttribute('data-tippy-content',
+          cnt + ' | ' + shown + ' ★ Ratings (' + (cnt / total * 100).toFixed(1) + '%)');
+        native.push({ col: nc, a: na, qi: qi, bar: bar });
+      });
+    });
+    if (!native.length) return null;
+    // Keep the site's original columns for the undo path.
+    host.__qsOriginalCols = cols.slice();
+    native.forEach(n => host.appendChild(n.col));
+    cols.forEach(c => c.remove());
+    return native;
+  }
+
+  function treatNativeColumn(n, qc, opts) {
+    const a = n.a, bar = n.bar, qi = n.qi;
+    a.__qsQc = qc;
+    const max = Math.max(1, ...qc.slice(1));
+    const c = qc[qi] || 0;
+    setBarStyle(bar, 'height', (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%');
+    bar.classList.toggle('empty', c === 0);
+    if (!a.__qsTipWired) wireNativeHover(a, n.col, qc, opts);
+    return c > 0 ? 1 : 0;
+  }
+
+  // Treat every column; returns the total painted (non-zero) quarters. The
+  // site's half-star columns are rebuilt into nineteen one-bar quarter columns
+  // first, then laid out with the shared integer geometry.
   function treatColumns(cols, qc, opts) {
+    cols = (cols || []).filter(Boolean);
+    if (!cols.length) return 0;
+    const host = cols[0].parentElement;
+    if (!host) return 0;
+    // A rebuild replaces the columns under any visible native tooltip.
+    hideNativeTip(false);
+    const native = buildNativeColumns(host, cols, qc, opts) || [];
     let painted = 0;
-    (cols || []).forEach(col => { painted += treatColumn(col, qc, opts); });
-    layoutHistogram(cols);
+    native.forEach(n => { painted += treatNativeColumn(n, qc, opts); });
+    layoutHistogram(native.map(n => n.col));
     return painted;
   }
 
-  // The axis legend must start at the real minimum (0.5-star), not 1-star.
+  // The axis legend must match the columns. With native quarter columns the
+  // legend is rebuilt to one quarter label per column, placed under that
+  // column; without them it only rewrites the site's minimum label to 0.5.
   // The caller locates the legend row (its sibling search differs per
-  // surface); this only rewrites the minimum label.
+  // surface); the host is derived from the row's parent.
   function rewriteAxis(axisRow) {
     if (!axisRow) return;
+    // The native columns live in their host; group them by host so two
+    // treated histograms on one page never mix their columns, and prefer the
+    // host that shares the axis row's parent (the axis row is the host's
+    // sibling, so that parent is the shared container).
+    const allNative = [...document.querySelectorAll('.top-tooltip')]
+      .filter(c => c.querySelector('a[data-qs-native]'));
+    let host = null;
+    let nativeCols = [];
+    if (allNative.length) {
+      const groups = new Map();
+      allNative.forEach(c => {
+        const h = c.parentElement;
+        if (!h) return;
+        if (!groups.has(h)) groups.set(h, []);
+        groups.get(h).push(c);
+      });
+      let chosen = null;
+      groups.forEach((cols, h) => {
+        if (chosen) return;
+        if (axisRow.parentElement && h.parentElement === axisRow.parentElement) chosen = h;
+      });
+      if (!chosen) chosen = groups.keys().next().value || null;
+      host = chosen;
+      nativeCols = (host && groups.get(host)) || [];
+    }
+    if (nativeCols.length) {
+      if (!axisRow.__qsNativeAxis) axisRow.__qsOriginalAxis = [...axisRow.children];
+      axisRow.style.position = 'relative';
+      axisRow.style.display = 'block';
+      [...axisRow.children].forEach(el => el.remove());
+      // Absolute children position against the axis row's own box, which can
+      // start left of the host, so the column offsets are measured from the
+      // row's rect, not the host's.
+      const axisRect = axisRow.getBoundingClientRect();
+      // One label per column when the columns are wide enough to hold one;
+      // the site's own axis only carries the two end labels at narrow widths,
+      // so fall back to that shape (0.5 at the left end, 5.0 at the right)
+      // instead of squeezing nineteen unreadable labels together.
+      const rects = nativeCols.map(c => c.getBoundingClientRect());
+      const wide = rects.map(r => r.width >= 24);
+      const anyWide = wide.some(Boolean);
+      const place = (left, width, align, text, flip) => {
+        const s = document.createElement('span');
+        s.className = 'subtitle-text';
+        s.style.position = 'absolute';
+        s.style.top = '0';
+        s.style.left = (left - axisRect.left) + 'px';
+        if (width != null) s.style.width = width + 'px';
+        s.style.textAlign = align;
+        if (flip) s.style.transform = 'translateX(-100%)';
+        s.style.fontSize = '.65rem';
+        s.style.lineHeight = '1.2';
+        s.style.whiteSpace = 'nowrap';
+        if (width != null) s.style.overflow = 'hidden';
+        s.textContent = text;
+        axisRow.appendChild(s);
+      };
+      if (anyWide) {
+        rects.forEach((r, i) => {
+          if (!wide[i]) return;
+          const v = 0.5 + i * 0.25;
+          place(r.left, r.width, 'center',
+            (v % 1 === 0 ? v.toFixed(1) : v.toFixed(2)) + '★');
+        });
+      } else if (rects.length) {
+        // The site's own axis carries only the two end labels at narrow
+        // widths; mirror that shape at quarter resolution, auto-width so the
+        // text is never clipped, the max right-aligned to the last column.
+        const first = rects[0], last = rects[rects.length - 1];
+        place(first.left, null, 'left', '0.5★');
+        place(last.left + last.width, null, 'left', '5.0★', true);
+      }
+      axisRow.__qsNativeAxis = true;
+      if (lastLayout) lastLayout.axisRow = axisRow;
+      return;
+    }
     [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
-      if (/^\s*1\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '0.5\u2605';
+      if (/^\s*1\s*★\s*$/.test(el.textContent || '')) el.textContent = '0.5★';
     });
   }
 
-  // Put the site's minimum label back (the undo path).
+  // Put the site's legend back (the undo path): the saved original children
+  // for a native axis, otherwise the site's 1-star minimum label.
   function restoreAxis(axisRow) {
     if (!axisRow) return;
+    if (axisRow.__qsNativeAxis) {
+      const orig = axisRow.__qsOriginalAxis || [];
+      orig.forEach(el => axisRow.appendChild(el));
+      [...axisRow.children].forEach(el => { if (orig.indexOf(el) === -1) el.remove(); });
+      axisRow.style.position = '';
+      axisRow.style.display = '';
+      delete axisRow.__qsNativeAxis;
+      delete axisRow.__qsOriginalAxis;
+      return;
+    }
     [...axisRow.querySelectorAll('.subtitle-text')].forEach(el => {
-      if (/^\s*0\.5\s*\u2605\s*$/.test(el.textContent || '')) el.textContent = '1\u2605';
+      if (/^\s*0\.5\s*★\s*$/.test(el.textContent || '')) el.textContent = '1★';
     });
-  }
-
-  // Undo is optionally scoped to the caller's own histogram columns. When
+  }  // Undo is optionally scoped to the caller's own histogram columns. When
   // scopes are supplied, only those anchors are restored; otherwise the legacy
   // document-wide sweep remains available to existing callers. This prevents
   // foreign toggle-off from undoing a separate own-profile histogram.
@@ -385,6 +688,22 @@
   // back to the site's 1-star minimum. axisRow is the caller's located
   // legend row, or null/undefined to skip the axis restore.
   function undo(axisRow, scope) {
+    // Native quarter columns: put the site's original half-star columns back
+    // and drop the generated ones, then restore the axis minimum.
+    let hostEl = null;
+    [document.getElementById('ratings-bars-height'),
+     document.getElementById('ratings-bars-height-global')].forEach(h => {
+      if (h && h.__qsOriginalCols) hostEl = h;
+    });
+    if (hostEl) {
+      hideNativeTip(false);
+      const orig = hostEl.__qsOriginalCols;
+      orig.forEach(c => { if (c.parentElement !== hostEl) hostEl.insertBefore(c, hostEl.firstChild); });
+      [...hostEl.children].forEach(c => { if (orig.indexOf(c) === -1) c.remove(); });
+      delete hostEl.__qsOriginalCols;
+      restoreAxis(axisRow);
+      return;
+    }
     let targets;
     if (Array.isArray(scope)) {
       targets = scope.map(item => item && item.matches && item.matches('a[href]')
@@ -437,9 +756,7 @@
       // over bars this undo just removed).
       const handlers = a.__qsTipHandlers;
       if (handlers) {
-        a.removeEventListener('mousemove', handlers.move);
-        a.removeEventListener('click', handlers.click);
-        a.removeEventListener('mouseleave', handlers.leave);
+        Object.keys(handlers).forEach(ev => a.removeEventListener(ev, handlers[ev]));
       }
       delete a.__qsTipHandlers;
       a.removeAttribute('data-qs-quarters');

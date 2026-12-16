@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.28) The profile histogram now shows one bar per quarter column,
+  nineteen columns from 0.5 to 5.0, instead of two bars packed inside each
+  half-star column, and hovering a column shows that quarter's own count and
+  percentage in the site's tooltip.
 - (2.8.27) The profile histogram bars are now sized in whole pixels computed
   from the widget's own width, so the seam between every adjacent pair of bars
   is exactly the same 2px and every bar is the same width on every monitor and

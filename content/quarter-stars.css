@@ -119,15 +119,15 @@
   outline-offset: 1px;
 }
 
-/* v1.7.0: the Personal Ratings columns get TWO native .bar-h bars (one per
- * quarter) inside the EXISTING anchor. These rules only lay them out;
- * the bars themselves keep the site's own .bar-h styling (no new look).
+/* v2.8.28: the Personal Ratings widget is rebuilt into NINETEEN one-bar
+ * quarter columns (one .bar-h per column inside its anchor). These rules only
+ * lay the bars out; the bars keep the site's own .bar-h styling (no new look).
  *
- * Width/left are written INLINE by the content script (it splits the column
- * per quarter): full columns use calc(50% - 2px) per bar; the lowest half-width
- * column uses calc(100% - 2px) for its single real bar. This keeps all rendered
- * bars the same width with the stock 2 px seams at every widget width. The
- * seam lives in the inline geometry because inline styles win over these rules. */
+ * Width/left are written INLINE by the content script as whole pixels from the
+ * host width, one shared integer bar width plus the stock 2 px seams, so every
+ * rendered bar is the same width and every seam the stock 2 px at every widget
+ * width. The seam lives in the inline geometry because inline styles win over
+ * these rules. */
 .top-tooltip a[data-qs-quarters] {
   position: relative;
 }

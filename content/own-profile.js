@@ -3284,16 +3284,17 @@
         // DISPLAYED quarter count (after the moves above) lives there.
         const hist = window.__bgdQSHistogram;
         if (!hist) return; // module missing: leave the native histogram standing
-        own.forEach(col => hist.treatColumn(col, qc, {
-          fillBars: true,
+        // Rebuild the site's half-star columns into nineteen one-bar quarter
+        // columns and lay them out with one shared integer bar width computed
+        // from the host width: identical spacing at every monitor and scaling.
+        // The rebuild detaches the captured columns from the host, so the
+        // host (and the axis row beside it) is captured before it.
+        const host = own[0] && own[0].parentElement;
+        hist.treatColumns(own, qc, {
           onClickIntent: v => setFilterIntent(v),
-        }));
-        // One shared integer bar width across every column, computed from the
-        // host width (content/histogram.js layoutHistogram): identical spacing
-        // at every monitor and scaling instead of per-monitor percentage drift.
-        hist.layoutHistogram(own);
-        // v1.11.9: the axis legend must start at the real minimum (0.5★), not 1★.
-        const host = own[0] && (own[0].closest('#ratings-bars-height') || own[0].parentElement);
+        });
+        // v1.11.9: the axis legend must match the columns - one quarter
+        // label under each native column, not the site's 1★ minimum.
         const axisRow = (() => {
           if (!host) return null;
           for (const sib of [host.nextElementSibling, host.previousElementSibling]) {
