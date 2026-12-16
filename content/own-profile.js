@@ -3238,6 +3238,13 @@
         if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return; // retry later
         personalRatingsDone = true;
         const own = personalColumns(); // v1.7.6: fresh list, not the captured one
+        // The home page can carry two histogram hosts (the visible native one
+        // plus a collapsed duplicate). Treat the host that is actually on
+        // screen so the rebuilt chart lands in the native place instead of
+        // stacking below it.
+        const visHost = own.map(c => c.parentElement)
+          .find(h => h && h.getBoundingClientRect().height > 0);
+        const cols = visHost ? own.filter(c => c.parentElement === visHost) : own;
         // v1.8.1: only THIS account's keys (v1.7.3 scoped them; reading every
         // bgd_qs_stars_* key mixed other accounts' values into this histogram).
         const scope = accountKey();
@@ -3252,7 +3259,7 @@
         // count to their nearest quarter.
         const qc = new Array(21).fill(0);
         let parsedCols = 0;
-        own.forEach(col => {
+        cols.forEach(col => {
           const a = col.querySelector('a[href]');
           const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
           const n = m ? parseInt(m[1], 10) : 0;
@@ -3289,8 +3296,8 @@
         // from the host width: identical spacing at every monitor and scaling.
         // The rebuild detaches the captured columns from the host, so the
         // host (and the axis row beside it) is captured before it.
-        const host = own[0] && own[0].parentElement;
-        hist.treatColumns(own, qc, {
+        const host = cols[0] && cols[0].parentElement;
+        hist.treatColumns(cols, qc, {
           onClickIntent: v => setFilterIntent(v),
         });
         // v1.11.9: the axis legend must match the columns - one quarter

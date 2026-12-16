@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.31) On the home page the rebuilt quarter histogram now lands in the
+  visible native histogram's place instead of stacking below it; the treatment
+  picks the host that is actually on screen when a page carries more than one.
 - (2.8.30) Returning to the profile page no longer adds another row of bars to
   the chart; the rebuild now detects the quarter columns by the marker on their
   link, drops the previously built columns, and starts from the site's saved
