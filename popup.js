@@ -335,10 +335,12 @@
       return;
     }
     var line = sessionLine(state.status);
-    // The main status line already carries the same sentence in the common
-    // connected case; only add information the user cannot see above.
+    // The main status line or the secondary line already carries the same
+    // sentence in the common connected case; only add information the user
+    // cannot see above, never repeat the account name a second time.
     var mainText = els.status.textContent || '';
-    if (line && mainText.indexOf(line) === 0) line = null;
+    var subText = (els.statusSub && els.statusSub.textContent) || '';
+    if (line && (mainText.indexOf(line) === 0 || subText.indexOf(line) === 0)) line = null;
     els.session.textContent = line || '';
     els.session.classList.toggle('hidden', !line);
     var signedOut = !!(line && state.status && state.status.session &&
@@ -643,6 +645,8 @@
       } else {
         els.status.textContent = pull ? 'Synced. Last updated ' + pull + '.' : 'Synced.';
       }
+      // The account name lives on the secondary line only; the session line
+      // below suppresses itself when this line already carries the sentence.
       if (els.statusSub) {
         els.statusSub.textContent = (!signedOutNow() && connected) ? 'Syncing as ' + connected + '.' : '';
         els.statusSub.classList.toggle('hidden', !els.statusSub.textContent);

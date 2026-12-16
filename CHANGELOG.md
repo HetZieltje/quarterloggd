@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.2) The popup no longer prints the syncing account twice. The account
+  name now appears once, on the line under the sync status, and the repeated
+  second line is gone.
+
 - (2.8.1) The all-ember megaswarm fix wave: every audit finding across
   the whole codebase is fixed. The settings page and popup are rebuilt
   with plain language, pill switches, and consolidated account lists.
