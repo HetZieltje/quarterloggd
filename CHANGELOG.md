@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.30) Returning to the profile page no longer adds another row of bars to
+  the chart; the rebuild now detects the quarter columns by the marker on their
+  link, drops the previously built columns, and starts from the site's saved
+  original columns.
 - (2.8.29) Re-applying the profile histogram after a rating change or an
   account switch no longer doubles the columns; the rebuild now starts from the
   site's saved original columns instead of the already-built quarter columns.

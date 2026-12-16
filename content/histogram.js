@@ -563,11 +563,14 @@
     if (!cols.length) return 0;
     const host = cols[0].parentElement;
     if (!host) return 0;
-    // Idempotence: a re-treat (the done-guard resets on storage/scope changes)
-    // would otherwise capture the native columns as the "originals". Re-treat
-    // from the saved site columns instead, so the shape never double-builds.
-    if (cols[0].getAttribute && cols[0].getAttribute('data-qs-native') === '1' &&
+    // Idempotence: a re-treat (the done-guard resets on storage/scope changes
+    // and on Turbo navigation back to the page) would otherwise capture the
+    // native columns as the "originals" and build on top of them. The native
+    // marker lives on the anchor inside each column, so detect it there, drop
+    // the previously built columns, and re-treat from the saved site columns.
+    if (cols[0].querySelector && cols[0].querySelector('a[data-qs-native]') &&
         host.__qsOriginalCols && host.__qsOriginalCols.length) {
+      cols.forEach(c => c.remove());
       cols = host.__qsOriginalCols;
     }
     // A rebuild replaces the columns under any visible native tooltip.
