@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.13) The optional Name this computer field moved out of the top of
+  Your ratings into the Advanced drawer's Computers group, and the input no
+  longer prefills the polled device name; the current name now shows only
+  as a placeholder.
+
 - (2.8.12) After an extension update the popup no longer asks you to log in
   again until you open a Backloggd page. The worker re-injects the sign-in
   report into every open Backloggd tab on start, so the stored session stays
