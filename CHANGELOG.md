@@ -2,6 +2,8 @@
 
 ### Changed
 
+- (2.8.20) The Name this computer field now sits below the device list with a
+  proper gap instead of crowding the last computer row.
 - (2.8.19) The popup username field and its Get a code button now share one
   40px control height, the field's vertical padding is trimmed so the small
   text is not sitting in an oversized box, and the field's focus ring is
