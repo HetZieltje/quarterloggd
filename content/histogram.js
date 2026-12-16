@@ -568,10 +568,24 @@
     // native columns as the "originals" and build on top of them. The native
     // marker lives on the anchor inside each column, so detect it there, drop
     // the previously built columns, and re-treat from the saved site columns.
-    if (cols[0].querySelector && cols[0].querySelector('a[data-qs-native]') &&
-        host.__qsOriginalCols && host.__qsOriginalCols.length) {
-      cols.forEach(c => c.remove());
-      cols = host.__qsOriginalCols;
+    const firstNative = cols[0].querySelector && cols[0].querySelector('a[data-qs-native]');
+    if (firstNative) {
+      if (host.__qsOriginalCols && host.__qsOriginalCols.length) {
+        cols.forEach(c => c.remove());
+        cols = host.__qsOriginalCols;
+      } else if (cols.every(c => c.querySelector && c.querySelector('a[data-qs-native]'))) {
+        // Turbo back/forward carried the built shape over without the saved
+        // originals (a restored node loses the JS property). Re-paint the
+        // existing columns instead of rebuilding a second row on top.
+        const repainted = cols.map(c => {
+          const a = c.querySelector('a[data-qs-native]');
+          return { col: c, a: a, qi: parseInt(a.getAttribute('data-qs-qi'), 10), bar: c.querySelector('.bar-h') };
+        });
+        let painted = 0;
+        repainted.forEach(n => { painted += treatNativeColumn(n, qc, opts); });
+        layoutHistogram(repainted.map(n => n.col));
+        return painted;
+      }
     }
     // A rebuild replaces the columns under any visible native tooltip.
     hideNativeTip(false);

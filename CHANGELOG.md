@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.32) Browser back and forward no longer adds another row of bars; when a
+  restored page carries the built quarter columns without the saved originals,
+  the treatment re-paints the existing columns instead of rebuilding on top.
 - (2.8.31) On the home page the rebuilt quarter histogram now lands in the
   visible native histogram's place instead of stacking below it; the treatment
   picks the host that is actually on screen when a page carries more than one.
