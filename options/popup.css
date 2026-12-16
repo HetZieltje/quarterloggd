@@ -266,14 +266,23 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .pp-fallback[open] summary { margin-bottom: var(--space-1); }
 .pp-fallback .pp-secondary { width: 100%; }
 
-.pp-foot {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  margin-top: var(--space-3);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--pp-border);
+/* Full settings lives as a gear icon pinned to the top right of the header. */
+.pp-icon-btn {
+  margin-left: auto;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--pp-muted);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
 }
+.pp-icon-btn:hover { color: var(--pp-text); background: rgba(255, 255, 255, .06); }
 .pp-link {
   align-self: flex-start;
   padding: 0;

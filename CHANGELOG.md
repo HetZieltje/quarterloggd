@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.7) The popup's Full settings control is now a gear icon pinned to
+  the top right of the header instead of a text button at the bottom; the
+  footer is gone.
+
 - (2.8.6) The storage-mode pills on the settings page no longer sit almost
   touch the label above them, and their height now comes from equal padding
   on all four sides instead of a forced minimum, so the proportions match
