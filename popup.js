@@ -674,12 +674,10 @@
         els.statusSub.textContent = user ? 'Signed up as ' + user + '. Sync is off.' : '';
         els.statusSub.classList.toggle('hidden', !user);
       }
-      // A remembered account can still be turned off here.
-      els.disconnect.classList.toggle('hidden', !user);
-      if (els.actions) {
-        els.actions.classList.toggle('hidden', !user);
-        els.checkStatus.classList.toggle('hidden', true);
-      }
+      // Sync is off in local mode, so there is nothing to turn off here;
+      // the sync actions and the remembered account are managed in settings.
+      els.disconnect.classList.add('hidden');
+      if (els.actions) els.actions.classList.add('hidden');
     } else {
       // Cloud mode without a connected session account: the wizard drives.
       // For a signed-in account with no binding it opens automatically (and

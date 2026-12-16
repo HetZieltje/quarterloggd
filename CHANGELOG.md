@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.4) The popup no longer shows a Turn off sync button while sync is
+  off. In local mode the sync actions are hidden entirely; the remembered
+  account and its binding are managed in the full settings page.
+
 - (2.8.3) One alignment and spacing system now runs through the popup and
   the settings page: every gap sits on the 4px grid, numbered lists hang
   flush to the shared left edge instead of indenting the whole block, rows
