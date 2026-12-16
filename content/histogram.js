@@ -247,64 +247,49 @@
       setBarStyle(bar, 'height', (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%');
       bar.classList.toggle('empty', c === 0);
     });
-    // Side-by-side geometry: the site's .bar-h is absolutely positioned at
-    // the full column width, so two bars left at the native shape stack on
-    // top of each other and the column reads as ONE bar. Split the column
-    // in half - left quarter on the left half, right quarter on the right
-    // half - matching the hover hitbox's half split.
-    setBarStyle(bars[0], 'display', '');
-    setBarStyle(bars[1], 'display', '');
-    // Flex row instead of percentage left/width. Percentage positions round
-    // independently per column at fractional column widths, so one seam could
-    // land a pixel wider than its neighbour (the user caught blue at 1.5x red).
-    // A flex row with a fixed 2px gap and a 2px right pad gives every column
-    // the same internal and external seam at every window width while the two
-    // bars split the column equally and still scale to fill the axis. The pad
-    // is border-box so it sits INSIDE the column width instead of overflowing
-    // into the neighbour (content-box made every anchor 2px wider than its
-    // slot and collapsed the between-column seam to zero).
-    // The site stylesheet forces display:block !important on these anchors,
-    // so the flex row only wins with an inline important flag (compare first:
-    // an unchanged value performs no CSSOM write, keeping the style observer
-    // settled like every other bar write here).
-    if (a.style.getPropertyValue('display') !== 'flex' ||
-        a.style.getPropertyPriority('display') !== 'important') {
-      a.style.setProperty('display', 'flex', 'important');
-    }
-    setBarStyle(a, 'align-items', 'flex-end');
-    setBarStyle(a, 'box-sizing', 'border-box');
-    setBarStyle(a, 'gap', '2px');
-    setBarStyle(a, 'padding-right', '2px');
+    // Stock geometry: the site's native bars are absolutely positioned at
+    // left 0 / left 50% with width calc(50% - 2px), so every seam between
+    // adjacent painted bars is exactly 2 px and the columns fill the bottom
+    // axis contiguously at any window width (first bar flush at the axis
+    // left, last bar flush at the axis right). A hardcoded 2 px matches the
+    // measured stock spacing and keeps every adjacent visible pair equal
+    // (the user's 1.5x-seam complaint) instead of letting per-column flex
+    // rounding drift one seam wider than its neighbour.
+    setBarStyle(a, 'position', 'relative');
+    const isLowest = n === 1;
+    const barWidth = isLowest ? 'calc(100% - 2px)' : 'calc(50% - 2px)';
+    setBarStyle(bars[0], 'position', 'absolute');
+    setBarStyle(bars[0], 'bottom', '0');
+    setBarStyle(bars[0], 'left', '0');
+    setBarStyle(bars[0], 'width', barWidth);
+    setBarStyle(bars[1], 'position', 'absolute');
+    setBarStyle(bars[1], 'bottom', '0');
+    setBarStyle(bars[1], 'left', '50%');
+    setBarStyle(bars[1], 'width', isLowest ? '0' : barWidth);
+    // Clear any leftover flex/static overrides so the absolute stock shape
+    // wins on every surface (the home widget included).
     bars.forEach(b => {
-      setBarStyle(b, 'position', 'static');
-      setBarStyle(b, 'flex', '1 1 0');
-      setBarStyle(b, 'width', 'auto');
-      setBarStyle(b, 'left', 'auto');
+      setBarStyle(b, 'display', '');
+      setBarStyle(b, 'flex', '');
     });
-    // The lowest column holds ONE real quarter (0.5 - the 0.25 slot is
-    // never a rating). Its dead half used to reserve a whole half-column
-    // of empty space beside the 0.5 bar, so the 0.5-1.0 span showed three
-    // bars with a hole between them. The lowest column now shrinks to HALF a
-    // column through the stock flex model (grow 0.5 instead of 1, same basis):
-    // its single 0.5 bar fills the half column and the dead second bar takes
-    // none, so 0.5, 0.75 and 1.0 read as contiguous bars with the normal seams.
-    // The half grow is written INLINE so it beats every site rule on every
-    // surface (the home widget included). Full columns keep their native flex.
+    // The lowest column holds ONE real quarter (0.5 - the 0.25 slot is never
+    // a rating). Its dead half used to reserve a whole half-column of empty
+    // space beside the 0.5 bar. It now shrinks to HALF a column (inline grow
+    // 0.5 beats every site rule): the single 0.5 bar fills the half column
+    // and the dead 0.25 slot takes no space, so 0.5, 0.75 and 1.0 read as
+    // contiguous bars with the normal 2 px seams. Full columns keep their
+    // native flex.
     const hasHalfFlex = col.style.flexGrow === '0.5' &&
       col.style.flexShrink === '1' &&
       (col.style.flexBasis === '0px' || col.style.flexBasis === '0');
-    if (n === 1) {
+    if (isLowest) {
       if (!hasHalfFlex) col.style.flex = '0.5 1 0';
     } else if (hasHalfFlex) {
       const originalFlex = a.__qsGraphSeed ? a.__qsGraphSeed.colFlex : '';
       if (col.style.flex !== originalFlex) col.style.flex = originalFlex;
     }
     if (!col.classList.contains('qs-eq-col')) col.classList.add('qs-eq-col');
-    if (n === 1) {
-      // The single real quarter fills the half column; the dead 0.25 slot
-      // takes no space, keeping the seam to the next column at the stock 2 px.
-      // The flex gap would still bill the dead slot its 2 px, so the half
-      // column drops the gap entirely (one visible bar needs no inner seam).
+    if (isLowest) {
       setBarStyle(a, 'gap', '0');
       setBarStyle(bars[1], 'flex', '0 0 0');
       setBarStyle(bars[1], 'width', '0');
@@ -362,13 +347,15 @@
       const bars = [...a.querySelectorAll('.bar-h')];
       // Drop the flex-row geometry so the anchor and bars return to the site's
       // own block/absolute shape before the native shape is restored.
-      a.style.display = '';
+      a.style.removeProperty('display');
+      a.style.position = '';
       a.style.alignItems = '';
       a.style.boxSizing = '';
       a.style.gap = '';
       a.style.paddingRight = '';
       bars.forEach(b => {
         b.style.position = '';
+        b.style.bottom = '';
         b.style.flex = '';
         b.style.width = '';
         b.style.left = '';

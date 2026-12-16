@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.17) The personal-ratings histogram bars now carry the site's own bar
+  geometry instead of a flex row that rounded each bar's width independently:
+  both bars are absolutely positioned at the stock left offsets with the
+  stock width formula, so the fractional parts of every shared edge cancel
+  and each gap measures exactly the stock 2px at every window width and every
+  zoom level. The lowest column keeps its half width with the single 0.5 bar
+  filling it, the dead quarter slot takes no space, and the last bar stops
+  one stock seam short of the axis edge exactly like the site's own bars.
 - (2.8.16) The personal-ratings histogram bars no longer round their gaps
   independently per column: the quarter bars now sit in a flex row with one
   fixed 2px seam inside each column and one fixed 2px seam between columns,
