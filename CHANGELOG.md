@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.36) The bars and legend are now vertically centred inside the widget
+  column the same way the native site centres them on its widget container,
+  with the heading left outside the centred group; shared columns are unchanged.
 - (2.8.35) The quarter legend is now placed the same way the native site does:
   the legend row sits in normal flow directly under the bars with its labels
   pinned to the row's top, landing on the bars' baseline, with no arbitrary

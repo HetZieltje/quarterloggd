@@ -632,6 +632,19 @@
       if (!axisRow.__qsNativeAxis) axisRow.__qsOriginalAxis = [...axisRow.children];
       axisRow.style.position = 'relative';
       axisRow.style.display = 'block';
+      // The native widget vertically centres the bars+legend inside its column
+      // when that column holds only the histogram (the heading lives outside).
+      // Mirror that with a centred flex column; shared columns are left alone.
+      const centCol = host && host.parentElement;
+      if (centCol) {
+        const histKids = [...centCol.children].filter(k => k === host || k === axisRow).length;
+        if (histKids > 0 && centCol.children.length === histKids) {
+          centCol.style.display = 'flex';
+          centCol.style.flexDirection = 'column';
+          centCol.style.justifyContent = 'center';
+          centCol.__qsCentred = true;
+        }
+      }
       [...axisRow.children].forEach(el => el.remove());
       // Absolute children position against the axis row's own box, which can
       // start left of the host, so the column offsets are measured from the
@@ -700,6 +713,13 @@
       axisRow.style.position = '';
       axisRow.style.display = '';
       axisRow.style.marginTop = '';
+      const centCol = axisRow.parentElement;
+      if (centCol && centCol.__qsCentred) {
+        centCol.style.display = '';
+        centCol.style.flexDirection = '';
+        centCol.style.justifyContent = '';
+        delete centCol.__qsCentred;
+      }
       delete axisRow.__qsNativeAxis;
       delete axisRow.__qsOriginalAxis;
       return;
