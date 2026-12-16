@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.11) The numbered step lists put the marker inside the text flow, so
+  a wrapped second line starts under the number instead of jumping in under
+  the text.
+
 - (2.8.10) The numbered step lists keep a horizontal padding of their own
   again; the hanging indent only affects wrapped lines, so the numbers and
   text are no longer flush against the edge.

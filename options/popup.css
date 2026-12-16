@@ -168,8 +168,8 @@ body {
 .pp-wizard { margin-top: 0; }
 .pp-hint { margin: 0 0 var(--space-1); font-size: 12px; color: var(--pp-muted); }
 .pp-hint strong { color: var(--pp-text); }
-.pp-steps { margin: 0 0 var(--space-2); padding-left: var(--space-2); color: var(--pp-muted); font-size: 12px; }
-.pp-steps li { padding-left: 1.4em; text-indent: -1.4em; margin: var(--space-2) 0; }
+.pp-steps { margin: 0 0 var(--space-2); padding-left: var(--space-2); list-style-position: inside; color: var(--pp-muted); font-size: 12px; }
+.pp-steps li { margin: var(--space-2) 0; }
 .pp-steps strong { color: var(--pp-text); }
 .pp-exp { margin-top: var(--space-2); }
 .pp-warn { color: var(--pp-err); }
