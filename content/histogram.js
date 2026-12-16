@@ -419,15 +419,13 @@
   }
 
   // Undo the histogram treatment. While the host still carries its saved native
-  // columns they go back and the generated quarter columns are dropped. Only
-  // when that saved set is gone does the scoped fallback run, restoring the
-  // anchors it is pointed at (the caller's own columns, or a document-wide
-  // sweep) and dropping their marks, listeners and inline geometry. Either way
-  // the axis legend returns to the site's shape. axisRow is the caller's
-  // located legend row, or null/undefined to skip the axis restore.
-  function undo(axisRow, scope) {
-    // Native quarter columns: put the site's original half-star columns back
-    // and drop the generated ones, then restore the axis minimum.
+  // columns they go back and the generated quarter columns are dropped. When
+  // the host carries no saved originals (the columns were never treated, or a
+  // Turbo restore lost the saved set) there is nothing to put back, so the
+  // columns are left exactly as the site left them and only the axis legend is
+  // restored. axisRow is the caller's located legend row, or null/undefined to
+  // skip the axis restore.
+  function undo(axisRow) {
     let hostEl = null;
     [document.getElementById('ratings-bars-height'),
      document.getElementById('ratings-bars-height-global')].forEach(h => {
@@ -439,62 +437,7 @@
       orig.forEach(c => { if (c.parentElement !== hostEl) hostEl.insertBefore(c, hostEl.firstChild); });
       [...hostEl.children].forEach(c => { if (orig.indexOf(c) === -1) c.remove(); });
       delete hostEl.__qsOriginalCols;
-      restoreAxis(axisRow);
-      return;
     }
-    let targets;
-    if (Array.isArray(scope)) {
-      targets = scope.map(item => item && item.matches && item.matches('a[href]')
-        ? item
-        : (item && item.querySelector ? item.querySelector('a[href]') : null)).filter(Boolean);
-    } else {
-      targets = [...document.querySelectorAll('[data-qs-quarters="1"]')];
-    }
-    targets.forEach(a => {
-      const bars = [...a.querySelectorAll('.bar-h')];
-      // Drop any inline geometry so the anchor and bars return to the site's
-      // own block/absolute shape before the native shape is restored.
-      a.style.removeProperty('display');
-      a.style.position = '';
-      a.style.alignItems = '';
-      a.style.boxSizing = '';
-      a.style.gap = '';
-      a.style.paddingRight = '';
-      bars.forEach(b => {
-        b.style.position = '';
-        b.style.bottom = '';
-        b.style.flex = '';
-        b.style.width = '';
-        b.style.left = '';
-        b.style.display = '';
-      });
-      bars.slice(1).forEach(b => b.remove());
-      const bar = bars[0];
-      if (bar) {
-        bar.style.height = '1%';
-        bar.classList.toggle('empty', true);
-        bar.style.display = '';
-        bar.style.width = '';
-        bar.style.left = '';
-      }
-      // The half-width lowest column goes back to a full column; the inline
-      // fixed share goes with it.
-      const col = a.closest('.top-tooltip');
-      if (col) {
-        if (col.style.flex) col.style.flex = '';
-        if (col.parentElement) { col.parentElement.style.columnGap = ''; col.parentElement.style.gap = ''; }
-      }
-      // Drop the listeners with the guard: re-wiring on the next treatment
-      // pass must not leave the previous closures attached (each closed
-      // over bars this undo just removed).
-      const handlers = a.__qsTipHandlers;
-      if (handlers) {
-        Object.keys(handlers).forEach(ev => a.removeEventListener(ev, handlers[ev]));
-      }
-      delete a.__qsTipHandlers;
-      a.removeAttribute('data-qs-quarters');
-      delete a.__qsTipWired;
-    });
     restoreAxis(axisRow);
   }
 

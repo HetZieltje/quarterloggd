@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.39) Toggling show-others off no longer flattens a foreign histogram that
+  was never painted. The undo now only puts the site's saved native columns back
+  when the treatment actually saved them; when nothing was ever painted the
+  native chart is left untouched instead of being reset to empty stubs.
 - (2.8.38) The quarter histogram's hover tooltip now behaves like the site's
   own: it fades in over 300 ms, cross-fades between columns, fades out over
   250 ms and hides on click, matching the native tooltip's timing and states.

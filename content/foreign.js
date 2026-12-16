@@ -626,11 +626,12 @@
   }
 
   // Undo the histogram treatment to the native shape (the toggle-off path):
-  // the generated quarter columns are dropped, the site's saved native columns
-  // go back, the quarters mark and the node guards are dropped, and the axis
-  // legend returns to the site's own labels.
+  // the generated quarter columns are dropped and the site's saved native
+  // columns go back, and the axis legend returns to the site's own labels.
+  // When nothing was ever painted the host carries no saved columns, so the
+  // native chart is left untouched.
   function undoGraph() {
-    if (hist) hist.undo(graphAxisRow(), graphColumns());
+    if (hist) hist.undo(graphAxisRow());
   }
 
   async function load() {
