@@ -653,8 +653,10 @@
         if (width != null) s.style.width = width + 'px';
         s.style.textAlign = align;
         if (flip) s.style.transform = 'translateX(-100%)';
-        s.style.fontSize = '.65rem';
-        s.style.lineHeight = '1.2';
+        // The site's own legend spans carry no inline size; they inherit the
+        // .subtitle-text 0.9rem. Match that instead of forcing a smaller size.
+        s.style.fontSize = '.9rem';
+        s.style.lineHeight = 'normal';
         s.style.whiteSpace = 'nowrap';
         if (width != null) s.style.overflow = 'hidden';
         s.textContent = text;
@@ -675,6 +677,9 @@
         place(first.left, null, 'left', '0.5★');
         place(last.left + last.width, null, 'left', '5★', true);
       }
+      // Lift the legend row so it tucks up against the bars' baseline the way
+      // the site's native legend does, instead of hanging below it.
+      axisRow.style.marginTop = '-6px';
       axisRow.__qsNativeAxis = true;
       if (lastLayout) lastLayout.axisRow = axisRow;
       return;
@@ -694,6 +699,7 @@
       [...axisRow.children].forEach(el => { if (orig.indexOf(el) === -1) el.remove(); });
       axisRow.style.position = '';
       axisRow.style.display = '';
+      axisRow.style.marginTop = '';
       delete axisRow.__qsNativeAxis;
       delete axisRow.__qsOriginalAxis;
       return;

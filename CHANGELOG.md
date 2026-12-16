@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.34) The quarter histogram's legend now uses the site's own label size
+  instead of a smaller one, and the legend row is lifted to tuck against the
+  bars' baseline the way the native legend does.
 - (2.8.33) The quarter histogram's right-hand legend label now reads 5★ to
   match the site's own end-label formatting instead of 5.0★; the left stays at
   the quarter minimum 0.5★.
