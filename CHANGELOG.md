@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.18) The username field and its Get a code button on the settings page
+  now share one 44px control height so they read as a pair, and the field's
+  vertical padding is trimmed so the small text is not sitting in an
+  oversized box.
 - (2.8.17) The personal-ratings histogram bars now carry the site's own bar
   geometry instead of a flex row that rounded each bar's width independently:
   both bars are absolutely positioned at the stock left offsets with the

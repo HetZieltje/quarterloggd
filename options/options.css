@@ -59,7 +59,11 @@ button:focus-visible, .file-button:has(input:focus-visible),
   background: var(--warn-bg); border-left: 3px solid var(--warn); border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 .row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; margin: var(--space-2) 0; }
-.row input[type="text"] { flex: 1 1 240px; max-width: none; width: auto; }
+/* The input and its row button share one explicit control height so they read
+   as a pair; the input's vertical padding is trimmed so small text is not
+   swimming in an oversized box. */
+.row input[type="text"] { flex: 1 1 240px; max-width: none; width: auto; height: 44px; min-height: 44px; padding: var(--space-2) var(--space-3); }
+.row button { height: 44px; min-height: 44px; padding: var(--space-2) var(--space-3); }
 .row a, .acct-actions a, .device a { line-height: inherit; }
 button, .file-button {
   display: inline-flex; align-items: center; justify-content: center; min-height: var(--control-h);
