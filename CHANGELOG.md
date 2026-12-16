@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.37) The rebuilt histogram now carries the same markup the native site
+  uses: plain equal-share columns, plain block anchors, bars with only their
+  height, and a two-column legend row, all laid out by the site's own CSS
+  instead of forced pixel geometry; the leftover rule that hid the native
+  anchors is gone so the bars stay visible.
 - (2.8.36) The bars and legend are now vertically centred inside the widget
   column the same way the native site centres them on its widget container,
   with the heading left outside the centred group; shared columns are unchanged.

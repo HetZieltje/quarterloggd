@@ -3476,10 +3476,8 @@
       diagModal();
       diagListing();
       diagSearch();
-      // keep natives we already replaced hidden (site JS may re-show them)
-      document.querySelectorAll('[data-qs-native]').forEach(f => {
-        if (f.style.display !== 'none') f.style.display = 'none';
-      });
+      // The native quarter anchor IS the visible bar now, so it must stay
+      // shown; the old two-bar model hid it and that would blank the chart.
       // v2.4.0: every scan (init, Turbo re-scan, observer re-runs) re-evaluates
       // the browser session report; dedupe keeps unchanged pairs silent.
       reportSession();

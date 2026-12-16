@@ -276,61 +276,13 @@
     return n === 1 ? 1 : 2;
   }
 
+  // The native histogram carries no inline geometry: the host has no gap, the
+  // columns are plain equal-share flex columns, the anchors are plain blocks and
+  // each bar carries only its height, all laid out by the site's own CSS. The
+  // rebuild now matches that exactly instead of forcing pixel geometry, so the
+  // shape, spacing and bottom alignment come from the same rules the native uses.
   function applyLayout(host, cols) {
-    const cs = getComputedStyle(host);
-    const hostW = host.clientWidth -
-      (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
-    if (hostW <= 0) return;
-    // Contiguous columns: the whole seam lives in the bar insets below.
-    host.style.columnGap = '0';
-    host.style.gap = '0';
-    const slots = cols.map(columnSlots);
-    const totalSlots = slots.reduce((x, y) => x + y, 0);
-    if (totalSlots <= 0) return;
-    const totalSeams = totalSlots - 1;
-    // One shared integer bar width for every bar. The leftover pixels (fewer
-    // than one per bar) go to the first bars one pixel wider each, so the row
-    // fills the host exactly while every seam stays the same SEAM pixels.
-    const b = Math.max(1, Math.floor((hostW - totalSeams * SEAM) / totalSlots));
-    const rem = hostW - (totalSlots * b + totalSeams * SEAM);
-    const last = cols.length - 1;
-    let unit = 0;
-    cols.forEach((col, ci) => {
-      const sc = slots[ci];
-      let sumBar = 0;
-      for (let s = 0; s < sc; s++) sumBar += b + (unit + s < rem ? 1 : 0);
-      // Column width = its bars + the seams it owns: one between its bars and
-      // one trailing seam to the next column (the last column has none).
-      const colW = sumBar + sc * SEAM - (ci === last ? SEAM : 0);
-      const a = col.querySelector('a[href]');
-      const bars = a ? [...a.querySelectorAll('.bar-h')] : [];
-      if (a) setBarStyle(a, 'position', 'relative');
-      let off = 0;
-      for (let s = 0; s < sc; s++) {
-        const w = b + (unit + s < rem ? 1 : 0);
-        const bar = bars[s];
-        if (bar) {
-          setBarStyle(bar, 'position', 'absolute');
-          setBarStyle(bar, 'bottom', '0');
-          setBarStyle(bar, 'left', off + 'px');
-          setBarStyle(bar, 'width', w + 'px');
-          setBarStyle(bar, 'display', '');
-          setBarStyle(bar, 'flex', '');
-        }
-        off += w + SEAM;
-      }
-      // The lowest column's dead second slot takes no space.
-      if (sc === 1 && bars[1]) {
-        setBarStyle(bars[1], 'position', 'absolute');
-        setBarStyle(bars[1], 'bottom', '0');
-        setBarStyle(bars[1], 'left', '0');
-        setBarStyle(bars[1], 'width', '0');
-        setBarStyle(bars[1], 'flex', '0 0 0');
-      }
-      col.style.flex = '0 0 ' + colW + 'px';
-      if (!col.classList.contains('qs-eq-col')) col.classList.add('qs-eq-col');
-      unit += sc;
-    });
+    // Intentionally a no-op: layout is the site's CSS, not inline styles.
   }
 
   function layoutHistogram(cols) {
@@ -630,69 +582,18 @@
     }
     if (nativeCols.length) {
       if (!axisRow.__qsNativeAxis) axisRow.__qsOriginalAxis = [...axisRow.children];
-      axisRow.style.position = 'relative';
-      axisRow.style.display = 'block';
-      // The native widget vertically centres the bars+legend inside its column
-      // when that column holds only the histogram (the heading lives outside).
-      // Mirror that with a centred flex column; shared columns are left alone.
-      const centCol = host && host.parentElement;
-      if (centCol) {
-        const histKids = [...centCol.children].filter(k => k === host || k === axisRow).length;
-        if (histKids > 0 && centCol.children.length === histKids) {
-          centCol.style.display = 'flex';
-          centCol.style.flexDirection = 'column';
-          centCol.style.justifyContent = 'center';
-          centCol.__qsCentred = true;
-        }
-      }
+      // The site's native legend is a plain row with two subtitle-text columns:
+      // the minimum at the left and the maximum pushed to the right. Mirror that
+      // structure with quarter-resolution text instead of absolute spans.
       [...axisRow.children].forEach(el => el.remove());
-      // Absolute children position against the axis row's own box, which can
-      // start left of the host, so the column offsets are measured from the
-      // row's rect, not the host's.
-      const axisRect = axisRow.getBoundingClientRect();
-      // One label per column when the columns are wide enough to hold one;
-      // the site's own axis only carries the two end labels at narrow widths,
-      // so fall back to that shape (0.5 at the left end, 5.0 at the right)
-      // instead of squeezing nineteen unreadable labels together.
-      const rects = nativeCols.map(c => c.getBoundingClientRect());
-      const wide = rects.map(r => r.width >= 24);
-      const anyWide = wide.some(Boolean);
-      const place = (left, width, align, text, flip) => {
-        const s = document.createElement('span');
-        s.className = 'subtitle-text';
-        s.style.position = 'absolute';
-        s.style.top = '0';
-        s.style.left = (left - axisRect.left) + 'px';
-        if (width != null) s.style.width = width + 'px';
-        s.style.textAlign = align;
-        if (flip) s.style.transform = 'translateX(-100%)';
-        // The site's own legend spans carry no inline size; they inherit the
-        // .subtitle-text 0.9rem. Match that instead of forcing a smaller size.
-        s.style.fontSize = '.9rem';
-        s.style.lineHeight = 'normal';
-        s.style.whiteSpace = 'nowrap';
-        if (width != null) s.style.overflow = 'hidden';
-        s.textContent = text;
-        axisRow.appendChild(s);
-      };
-      if (anyWide) {
-        rects.forEach((r, i) => {
-          if (!wide[i]) return;
-          const v = 0.5 + i * 0.25;
-          place(r.left, r.width, 'center',
-            (v % 1 === 0 ? v.toFixed(1) : v.toFixed(2)) + '★');
-        });
-      } else if (rects.length) {
-        // The site's own axis carries only the two end labels at narrow
-        // widths; mirror that shape at quarter resolution, auto-width so the
-        // text is never clipped, the max right-aligned to the last column.
-        const first = rects[0], last = rects[rects.length - 1];
-        place(first.left, null, 'left', '0.5★');
-        place(last.left + last.width, null, 'left', '5★', true);
-      }
-      // The site's native legend row sits in normal flow directly under the
-      // host with its labels pinned to the row's top, so the legend's top lands
-      // exactly on the bars' baseline. Mirror that with no extra margin.
+      const left = document.createElement('div');
+      left.className = 'col subtitle-text';
+      left.textContent = '0.5★';
+      const right = document.createElement('div');
+      right.className = 'col ml-auto text-right subtitle-text';
+      right.textContent = '5★';
+      axisRow.appendChild(left);
+      axisRow.appendChild(right);
       axisRow.__qsNativeAxis = true;
       if (lastLayout) lastLayout.axisRow = axisRow;
       return;
