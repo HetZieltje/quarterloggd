@@ -1,4 +1,9 @@
-/* Quarterloggd — clone widget styles.
+/* Native-mirror exception: the widget geometry values in this file
+ * (0.5rem, 0.2rem, 5px, 0.7rem, and -1px vertical alignment) intentionally
+ * mirror the native Backloggd UI and are exempt from the extension's 4px scale.
+ * Do not substitute popup/options radii or control heights for these values.
+ *
+ * Quarterloggd — clone widget styles.
  *
  * The clone mirrors the native widget's font, size, glyph and colors at
  * runtime (see content/quarter-stars.js mirrorMetrics), exposed here as
@@ -18,6 +23,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
+  padding-left: 1rem; /* reserve a leading hit-area slot for the clear button */
   font-family: var(--qs-font, FontAwesome);
   font-size: var(--qs-size, 1.7rem);
   line-height: normal;
@@ -31,6 +37,12 @@
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.qs-stars:focus-visible {
+  outline: 2px solid var(--back-interact, currentColor);
+  outline-offset: 1px;
+  border-radius: 5px;
 }
 
 .qs-star {

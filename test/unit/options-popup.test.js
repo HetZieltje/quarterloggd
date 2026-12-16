@@ -1230,8 +1230,8 @@ test('popup mode buttons switch storage mode for a connected account', async fun
   await flush();
   let patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches[patches.length - 1], { storageMode: 'local' });
-  assert.equal(ctx.els['pp-msg'].textContent, 'Your ratings are saved on this computer.');
-  assert.equal(ctx.els['pp-msg'].classList.contains('ok'), true);
+  assert.equal(ctx.els['pp-msg'].textContent, '');
+  assert.equal(ctx.els['pp-msg'].classList.contains('hidden'), true);
   assert.equal(ctx.els['pp-status'].textContent, 'Your ratings are saved on this computer.');
   assert.equal(ctx.els['pp-status-sub'].textContent, 'Signed up as Alice. Sync is off.');
   assert.equal(ctx.els['pp-mode-local'].classList.contains('on'), true);
@@ -1240,7 +1240,8 @@ test('popup mode buttons switch storage mode for a connected account', async fun
   await flush();
   patches = callsOf(ctx.chrome, 'qs2_setSettings').map((m) => m.patch);
   assertDeep(patches[patches.length - 1], { storageMode: 'sync' });
-  assert.equal(ctx.els['pp-msg'].textContent, 'Sync is on.');
+  assert.equal(ctx.els['pp-msg'].textContent, '');
+  assert.equal(ctx.els['pp-msg'].classList.contains('hidden'), true);
   assert.equal(ctx.els['pp-status'].textContent, 'Syncing as Alice. Synced.');
   assert.equal(ctx.els['pp-status-sub'].textContent, '');
   assert.equal(ctx.els['pp-wizard'].classList.contains('hidden'), true);

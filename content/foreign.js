@@ -630,7 +630,7 @@
   // restored, the column-1 display restored, the quarters mark and the node
   // guards dropped, and the axis legend back to the site's 1-star minimum.
   function undoGraph() {
-    if (hist) hist.undo(graphAxisRow());
+    if (hist) hist.undo(graphAxisRow(), graphColumns());
   }
 
   async function load() {

@@ -461,10 +461,16 @@
 
     const stars = document.createElement('span');
     stars.className = 'qs-stars';
+    stars.setAttribute('role', 'radiogroup');
+    stars.setAttribute('aria-label', 'Rating');
+    stars.setAttribute('tabindex', '0');
+    stars.dataset.keyboardStars = '0';
     for (let pos = 1; pos <= 5; pos++) {
       const label = document.createElement('span');
       label.className = 'qs-star';
       label.dataset.pos = String(pos);
+      label.setAttribute('role', 'radio');
+      label.setAttribute('aria-label', pos + (pos === 1 ? ' star' : ' stars'));
       const base = document.createElement('span');
       base.className = 'qs-base';
       base.textContent = m.glyph;
@@ -550,46 +556,17 @@
     widget.append(stars);
 
     // interaction (delegated on the stars wrapper)
-    stars.addEventListener('mousemove', e => {
-      const pos = zoneAt(stars, e.clientX);
-      if (pos) { previews.set(gameId, pos.stars); renderAll(gameId); }
-    });
-    stars.addEventListener('mouseleave', () => { previews.delete(gameId); renderAll(gameId); });
-    stars.addEventListener('click', e => {
-      const pos = zoneAt(stars, e.clientX);
-      if (!pos) return;
-      // v1.6.6 (user-reported "bar stuck at 5 stars"): a hover preview paints in
-      // preference to the committed value, so a click must end it. Without this,
-      // clicking a lower quarter right after hovering the last star kept the bar
-      // at the old preview until the next mousemove/mouseleave.
+    const commitStars = pos => {
       previews.delete(gameId);
       interactionEpoch++;
       if (opts.filter) {
-        // The site's own rating picker, made quarter-capable as an INPUT: the
-        // native radio submits the rounded-down half-star, we remember the exact
-        // quarter, and paint it locally.
         applyFilterQuarter(pos.stars);
         return;
       }
       if (opts.modal) {
-        // Log-modal path: no immediate POST. The site collects the checked
-        // rating_modal radio at log-save time; our hidden mirror radio carries
-        // the exact decimal (see upgradeModal / syncMirrorRadio).
-        // v1.5.6: snapshot for the cancel/save rollback (s is not in scope in
-        // this builder otherwise).
         const s = state.get(gameId);
-        // F1: take the next op number so an in-flight submit/clear for this game
-        // drops its post-await writes instead of clobbering this newer click.
         nextOp(gameId);
-        // v1.5.6 (parity MAJOR): DISPLAY-ONLY optimistic update. The old branch
-        // persisted starsKey + repainted listing rows here, so closing the modal
-        // without saving left a phantom rating (and a later × could delete the
-        // real log). Persistence now happens only after the save is observed
-        // (hidden.bs.modal handler below).
         if (!modalOptimistic.has(gameId)) {
-          // Snapshot for the close reconcile (v1.12.0): the PAGE widget's radio
-          // (never the modal group our mirror mutates) is the observable save
-          // signal; null = cannot verify on this surface -> rollback only.
           const nativeRadio = [...document.querySelectorAll('input.star-radio')]
             .find(r => r.name === 'rating_' + String(gameId) && r.checked && !r.closest('#modal-rating'));
           modalOptimistic.set(gameId, {
@@ -599,26 +576,47 @@
           });
         }
         const mo = modalOptimistic.get(gameId);
-        mo.clicked = pos.stars; // rollback only while memory holds the latest click
+        mo.clicked = pos.stars;
         setStateStars(gameId, pos.stars);
-        // Surface NEW-1 (v1.3.15): the site owns the actual POST on this path, so we
-        // never see the created game_log_id in a response. When the site already
-        // renders a delete control for this log, adopt its id now; otherwise scan()
-        // adopts it after the save (see adoptSiteLogId). Without it, a later clear
-        // can only reconcile locally and the rating resurrects after reload.
-        // v1.10.2: contain any synchronous adoption failure in the click handler.
         try { adoptSiteLogId(gameId); } catch (err) { console.error(LOG, 'modal adopt failed:', err); }
-        // Parity with the site's own #modal-rating input click handler
-        // (bundle @558331): clicking a star reveals the journal cancel button
-        // and checks the play toggle (= marks the log played/completed). The
-        // native radios are hidden, so replicate it on our clone's clicks.
         const pt = document.getElementById('play_toggle_checkbox');
         if (pt) pt.checked = true;
         const cj = document.getElementById('cancel-journal-rating');
         if (cj) cj.classList.remove('d-none');
       } else {
-        // v1.5.2 (parity audit F9): contain any rejection the event caller can't see.
         Promise.resolve(submitRating(gameId, pos.stars)).catch(err => console.error(LOG, 'submit failed:', err));
+      }
+    };
+    stars.addEventListener('mousemove', e => {
+      const pos = zoneAt(stars, e.clientX);
+      if (pos) { previews.set(gameId, pos.stars); renderAll(gameId); }
+    });
+    stars.addEventListener('mouseleave', () => { previews.delete(gameId); renderAll(gameId); });
+    stars.addEventListener('click', e => {
+      const pos = zoneAt(stars, e.clientX);
+      if (!pos) return;
+      commitStars(pos);
+    });
+    stars.addEventListener('keydown', e => {
+      const s = state.get(gameId);
+      const current = parseFloat(stars.dataset.keyboardStars) || (s && s.stars) || 0;
+      let next = current;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = current > 0 ? Math.min(5, current + 0.25) : 0.5;
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = Math.max(0.5, current - 0.25);
+      else if (e.key === 'Home') next = 0.5;
+      else if (e.key === 'End') next = 5;
+      else if (/^[1-5]$/.test(e.key)) next = parseFloat(e.key);
+      else if (e.key === 'Enter' || e.key === ' ') next = current > 0 ? current : 0.5;
+      else return;
+      e.preventDefault();
+      next = Math.round(next * 4) / 4;
+      stars.dataset.keyboardStars = String(next);
+      stars.setAttribute('aria-valuenow', String(next));
+      stars.setAttribute('aria-valuetext', next + (next === 1 ? ' star' : ' stars'));
+      previews.set(gameId, next);
+      renderAll(gameId);
+      if (e.key === 'Enter' || e.key === ' ' || /^[1-5]$/.test(e.key)) {
+        commitStars({ pos: Math.ceil(next), stars: next });
       }
     });
 
@@ -671,6 +669,14 @@
     widget.dataset.qsLog = s && s.logId != null ? String(s.logId) : '';
     if (isPreview) widget.dataset.qsPreview = String(stars);
     else widget.removeAttribute('data-qs-preview');
+    const starsGroup = widget.querySelector('.qs-stars');
+    if (starsGroup) {
+      starsGroup.setAttribute('aria-valuemin', '0.5');
+      starsGroup.setAttribute('aria-valuemax', '5');
+      starsGroup.setAttribute('aria-valuenow', String(stars));
+      starsGroup.setAttribute('aria-valuetext', stars + (stars === 1 ? ' star' : ' stars'));
+      if (!isPreview && stars > 0) starsGroup.dataset.keyboardStars = String(stars);
+    }
     const labels = widget.querySelectorAll('.qs-star');
     // Two passes: measure every star first, then write. Interleaving
     // getBoundingClientRect with style writes forced a synchronous layout per
@@ -693,6 +699,8 @@
       const lr = m.lr;
       const fill = m.fill;
       const pos = m.pos;
+      const label = m.base.closest('.qs-star');
+      if (label) label.setAttribute('aria-checked', stars >= pos ? 'true' : 'false');
       if (br.width <= 0) { fill.style.width = '0px'; fill.style.visibility = 'hidden'; return; }
       // align the fill layer exactly over the base glyph box
       fill.style.left = (br.left - lr.left) + 'px';

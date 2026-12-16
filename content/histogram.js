@@ -325,15 +325,26 @@
     });
   }
 
-  // This document-wide sweep is currently used by the foreign surface;
-  // own-profile has no treatment toggle-off path. Remove added bars and
+  // Undo is optionally scoped to the caller's own histogram columns. When
+  // scopes are supplied, only those anchors are restored; otherwise the legacy
+  // document-wide sweep remains available to existing callers. This prevents
+  // foreign toggle-off from undoing a separate own-profile histogram.
+  // Remove added bars and
   // restore the native first-bar height/empty class/width/left (display
   // cleared, as the native inline shape carries none), the column marks
   // and node guards dropped with their listeners, and the axis legend
   // back to the site's 1-star minimum. axisRow is the caller's located
   // legend row, or null/undefined to skip the axis restore.
-  function undo(axisRow) {
-    document.querySelectorAll('[data-qs-quarters="1"]').forEach(a => {
+  function undo(axisRow, scope) {
+    let targets;
+    if (Array.isArray(scope)) {
+      targets = scope.map(item => item && item.matches && item.matches('a[href]')
+        ? item
+        : (item && item.querySelector ? item.querySelector('a[href]') : null)).filter(Boolean);
+    } else {
+      targets = [...document.querySelectorAll('[data-qs-quarters="1"]')];
+    }
+    targets.forEach(a => {
       const seed = a.__qsGraphSeed;
       const bars = [...a.querySelectorAll('.bar-h')];
       if (seed && seed.synthetic) bars.forEach(b => b.remove());

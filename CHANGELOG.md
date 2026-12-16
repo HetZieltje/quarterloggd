@@ -2,6 +2,27 @@
 
 ### Changed
 
+- (2.8.15) A presentation sweep across the popup, the settings page and the
+  injected site surfaces put every control on one geometry: pill switches
+  are 40x24 with a 16px knob and 4px insets, checkboxes and switch labels
+  sit on the 4px grid, every text control has an explicit 44px height, the
+  selected segment fill is one shared tint on both surfaces, the popup uses
+  a three-step type scale and the settings page a full token scale, code
+  chips and badges sit on the grid, the heading underline is 32px, tooltips
+  can no longer escape a narrow viewport, device and account rows are grid
+  layouts so their buttons never wrap to a stray line, the Advanced arrow
+  keeps its bare form but no longer collides with the heading, busy button
+  labels reserve their width so neighbours never shift, the rating stars
+  are keyboard-operable with a visible focus ring and a reserved slot so
+  the clear button never covers the first star, turning the foreign
+  ratings off can no longer strip the own-profile histogram, and the
+  settings mock mirrors the real page's computer-name placement and result
+  slots.
+- (2.8.15) Choosing a storage mode no longer stacks the same sentence twice:
+  the green banner that repeated the status line directly below the mode
+  buttons is gone, since the line and the selected button already state the
+  new mode.
+
 - (2.8.14) The Name this computer field now defaults to the name this
   computer already carries in the extension instead of an empty box. The
   browser does not expose the OS system name, so the polled computer name is

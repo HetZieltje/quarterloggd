@@ -814,7 +814,9 @@
       }
       if (response.settings) state.settings = response.settings;
       else state.settings.storageMode = mode;
-      showMsg(true, mode === 'sync' ? 'Sync is on.' : 'Your ratings are saved on this computer.');
+      // The status line directly below the mode buttons already states the
+      // new mode's fact, so a success banner here would only repeat it.
+      clearMsg();
       return loadAll();
     }));
   }
@@ -1050,6 +1052,7 @@
       state.checkStatusBusy = true;
       els.checkStatus.setAttribute('aria-busy', 'true');
       els.checkStatus.setAttribute('aria-disabled', 'true');
+      els.checkStatus.style.minWidth = els.checkStatus.offsetWidth + 'px';
       els.checkStatus.textContent = 'Checking...';
       var beforePullAt = state.status && state.status.lastPullAt;
       var beforeError = state.status && state.status.lastError;
@@ -1058,6 +1061,7 @@
         els.checkStatus.removeAttribute('aria-busy');
         els.checkStatus.removeAttribute('aria-disabled');
         els.checkStatus.textContent = 'Check sync status';
+        els.checkStatus.style.minWidth = '';
         if (!response || !response.ok) {
           showMsg(false, friendly(response && response.error) || 'Could not check the server. Try again.');
           els.checkStatus.focus();
