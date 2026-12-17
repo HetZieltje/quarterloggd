@@ -590,15 +590,12 @@
       els.cleanupText.textContent = 'Sync is on for ' + username + '. You can remove the code from your profile now.';
       els.cleanupLink.textContent = 'Open profile settings';
       els.cleanupLink.href = SETTINGS_URL;
+      els.cleanupLink.classList.remove('hidden');
       els.cleanupDelete.classList.add('hidden');
     } else {
       els.cleanupText.textContent = 'Sync is on for ' + username + '. You can delete the list now.';
-      els.cleanupLink.textContent = 'Open the list';
-      // The list slug is the lowercased challenge code, so deep-link straight to
-      // its edit page instead of the generic lists index.
-      els.cleanupLink.href = slug
-        ? 'https://backloggd.com/u/' + encodeURIComponent(username || '') + '/list/' + encodeURIComponent(slug) + '/edit/'
-        : 'https://backloggd.com/u/' + encodeURIComponent(username || '') + '/lists';
+      // The delete button is the only action now; the deep link is redundant.
+      els.cleanupLink.classList.add('hidden');
       els.cleanupDelete.classList.toggle('hidden', !slug);
       els.cleanupDelete.dataset.slug = slug;
       els.cleanupDelete.dataset.username = username || '';

@@ -124,9 +124,9 @@ body {
 
 .pp-cleanup {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1) var(--space-2);
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
   margin: 0 0 var(--space-2);
   padding: var(--space-3);
   font-size: var(--pp-text-sm);
@@ -136,6 +136,22 @@ body {
   border-radius: var(--radius-sm);
 }
 .pp-cleanup .pp-link { color: var(--pp-ok); }
+/* The delete action is a real button, not an underlined link, sitting on its
+   own line under the message so the block reads as one clean column. */
+#pp-cleanup-delete {
+  appearance: none;
+  background: rgba(123, 216, 143, 0.12);
+  border: 1px solid rgba(123, 216, 143, 0.4);
+  color: var(--pp-ok);
+  border-radius: var(--radius-sm);
+  padding: 6px 14px;
+  font: inherit;
+  font-size: var(--pp-text-sm);
+  line-height: 1.2;
+  cursor: pointer;
+}
+#pp-cleanup-delete:hover { background: rgba(123, 216, 143, 0.2); }
+#pp-cleanup-delete:disabled { opacity: 0.6; cursor: default; }
 
 /* Pill switches: the clickable area is 44px tall, matching other controls. */
 .pp-check {

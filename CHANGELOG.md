@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.43) The post-connect cleanup block is a clean single column: the message
+  on its own line and the Delete list button beneath it as a real button. The
+  redundant "Open the list" deep link is gone for the list flow (the delete
+  button is the only action); the bio flow keeps its profile-settings link.
 - (2.8.42) The post-connect popup shows one success message instead of two
   duplicated boxes. The cleanup link deep-links to the code list's edit page
   (the lowercased challenge code is the list slug) instead of the generic lists
