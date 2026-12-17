@@ -3257,6 +3257,10 @@
           .filter(k => scope || /^bgd_qs_stars_\d+$/.test(k)) // harness: legacy numeric only
           .map(k => validStoredStars(items[k]))
           .filter(v => v != null);
+        // v2.8.41: with no quarter ratings of our own (nothing local and nothing
+        // seeded from the server) there is nothing to refine; leave the site's
+        // native histogram standing instead of splitting it into empty columns.
+        if (!exact.length) return;
         // Quarter counts (index 1..20 = 0.25★..5★). Server counts are exact
         // half-stars, i.e. even quarter positions; exact local values move one
         // count to their nearest quarter.
@@ -3274,8 +3278,13 @@
         exact.forEach(v => {
           const sq = 2 * Math.floor(v * 2); // where the server counted it
           const tq = Math.round(v * 4); // nearest quarter
-          if (sq >= 1 && sq <= 20 && tq >= 1 && tq <= 20 && tq !== sq && qc[sq] > 0) {
+          if (sq < 1 || sq > 20 || tq < 1 || tq > 20) return;
+          if (tq !== sq && qc[sq] > 0) {
+            // The site counted this game at the half star; refine it to the quarter.
             qc[sq]--; qc[tq]++;
+          } else if (qc[sq] === 0) {
+            // The site never counted it (a server-only quarter rating); still show it.
+            qc[tq]++;
           }
         });
         if (!parsedCols) {
@@ -3314,6 +3323,43 @@
         if (axisRow) hist.rewriteAxis(axisRow);
       });
     } catch (_) { /* storage unavailable: leave the native histogram standing */ }
+  }
+
+  /* ---------------- own server-rating seed (v2.8.41) ---------------- */
+  // On a fresh install the logged-in user's own quarter ratings may already live
+  // on the sync server (from another computer) while this computer's local
+  // storage is empty. Without a seed the own pages would show nothing until this
+  // computer is linked. This seeds those server ratings into local storage, but
+  // ONLY for games that have no local value yet, so local edits are never
+  // overwritten and an unlinked computer stays unlinked. The storage.onChanged
+  // listener re-renders the page once the seed lands. Gated by the SW's own
+  // show-others flag (it returns an empty list when that flag is off).
+  let ownSeedDone = false;
+  function seedOwnServerRatings() {
+    if (ownSeedDone) return;
+    const self = selfUsername();
+    if (!self) return;
+    ownSeedDone = true;
+    try {
+      chrome.storage.local.get(null, items => {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
+        const scope = accountKey();
+        const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
+        const localCount = Object.keys(items || {}).filter(k => k.startsWith(prefix)).length;
+        if (localCount > 0) return; // already has local quarter ratings; nothing to seed
+        chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username: self }, resp => {
+          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
+          if (!resp || !resp.ok || !Array.isArray(resp.ratings) || !resp.ratings.length) return;
+          const patch = {};
+          resp.ratings.forEach(r => {
+            if (r && /^\d{1,12}$/.test(String(r.gameId)) && typeof r.stars === 'number') {
+              patch[prefix + r.gameId] = r.stars;
+            }
+          });
+          if (Object.keys(patch).length) chrome.storage.local.set(patch);
+        });
+      });
+    } catch (_) { /* dead context: no seed this page */ }
   }
 
   // v1.10.6: the active-filter chip ("Rating: 3.5 x") is the site's own element.
@@ -3470,6 +3516,7 @@
       guardRender('recent rows', healRecentRows);
       guardRender('log id adoption', adoptRenderedLogIds); // Surface NEW-1: recover log ids the site knows but we never captured
       guardRender('personal ratings', refinePersonalRatings); // v1.6.7: exact values appended to the site's own ratings tooltips
+      guardRender('own server seed', seedOwnServerRatings); // v2.8.41: seed own server ratings on a fresh install
       guardRender('active filter chip', refineActiveFilterChip); // v1.10.6: the active-filter chip shows the exact quarter
       // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
       // response can still run bridgeRespond after any age-based forget, and ids

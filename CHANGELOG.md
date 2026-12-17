@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.41) Own histograms now stay native on a fresh install until there is
+  quarter data to show, instead of splitting into empty columns. A logged-in
+  user's own server ratings are seeded into local storage on first visit (only
+  for games with no local value, so local edits are never overwritten and an
+  unlinked computer stays unlinked), so their own pages show quarter precision
+  before this computer is ever linked. Server-only quarter ratings that the site
+  never counted at the half star now still appear in the personal histogram.
 - (2.8.40) Release hardening pass. The MAIN-world bridge now loads at
   document_start, so its fetch/XHR log-save observers are installed before any
   site script runs instead of at document_idle. Security audit fixes: the
