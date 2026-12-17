@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.52) A quarter star now fills exactly to the upper elbow. The fill edge
+  used to run past the elbow and up the top point's edge, where the rise gets
+  steeper, so the quarter read heavy. The edge is now placed on the star's
+  elbow notch (the highest pink point stops there), measured from the glyph's
+  own top boundary. .25 clips at the left elbow and .75 at the mirrored right
+  elbow; the half and whole steps are unchanged.
 - (2.8.50) The star colours now match the site's three-level hover model. Each
   star segment is gray when neither hovered nor clicked, dark pink when hovered
   or clicked, and light pink when both. Hovering a new rating over the existing

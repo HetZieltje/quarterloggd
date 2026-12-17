@@ -130,9 +130,48 @@
     const cum = new Array(canvas.width).fill(0);
     let run = 0;
     for (let x = 0; x < canvas.width; x++) { run += col[x]; cum[x] = run / total; }
-    const curve = { cum: cum, ox: ox, scale: 1, status: status };
+    // v2.8.52: also record the topmost inked row per column (canvas y, -1 when the
+    // column has no solid ink). The quarter fill must stop at the star's upper
+    // elbow (the notch between an outer point and the top point), which is a
+    // feature of the top boundary, not of the area curve, so the boundary has to
+    // be measured too. Alpha >= 128 keeps antialiased fringe from shifting it.
+    const topY = new Array(canvas.width).fill(-1);
+    for (let x = 0; x < canvas.width; x++) {
+      for (let y = 0; y < canvas.height; y++) {
+        if (data[(y * canvas.width + x) * 4 + 3] >= 128) { topY[x] = y; break; }
+      }
+    }
+    const curve = { cum: cum, ox: ox, scale: 1, status: status, topY: topY };
     glyphCurveCache[key] = curve;
     return curve;
+  }
+  // v2.8.52: page-x offset (from the glyph origin) of the star's elbow on one
+  // side. Scanning outward from the top point (the column with the smallest
+  // topY), the top boundary descends (canvas y grows) into the elbow notch and
+  // then ascends again toward the outer point; the elbow is where that ascent
+  // begins. Returns null when the boundary is too thin to locate a notch, so
+  // callers fall back to the area curve.
+  function elbowOffsetForSide(curve, side) {
+    const topY = curve && curve.topY;
+    if (!topY) return null;
+    let left = -1, right = -1;
+    for (let x = 0; x < topY.length; x++) {
+      if (topY[x] >= 0) { if (left < 0) left = x; right = x; }
+    }
+    if (left < 0 || right - left < 2) return null;
+    let xTop = left;
+    for (let x = left; x <= right; x++) if (topY[x] >= 0 && topY[x] < topY[xTop]) xTop = x;
+    const step = side === 'left' ? -1 : 1;
+    let prevX = -1, rising = false;
+    for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
+      if (topY[x] < 0) continue;
+      if (prevX >= 0) {
+        if (topY[x] > topY[prevX]) rising = true; // boundary descending into the notch
+        else if (rising && topY[x] < topY[prevX]) return prevX - curve.ox; // ascent began: prevX was the elbow
+      }
+      prevX = x;
+    }
+    return null;
   }
   // Page-px offset from the glyph's origin (the cell's content edge) to the clip
   // boundary whose visible coverage area equals frac. The curve is piecewise
@@ -196,6 +235,16 @@
     // Whole and quarter steps are unaffected: whole stars already use the
     // integer width-clip and .25/.75 keep the area-curve clip.
     if (frac === 0.5) return starLeft + cellWidth / 2;
+    // v2.8.52: the quarter steps stop at the star's upper elbow, not at the
+    // area-curve column. Past the elbow the top boundary climbs the top point's
+    // edge faster (the user's "growth rate increases"), which read as an
+    // overfilled quarter. .25 clips at the left elbow, .75 at the mirrored
+    // right elbow, so the highest pink point sits exactly on the notch. Falls
+    // back to the area curve when the boundary is too thin to locate it.
+    if (frac === 0.25 || frac === 0.75) {
+      const elbow = elbowOffsetForSide(curve, frac === 0.25 ? 'left' : 'right');
+      if (elbow != null) return starLeft + Math.max(0, Math.min(cellWidth, elbow));
+    }
     const ideal = clipOffsetForFrac(curve, frac, cellWidth);
     if (!(frac > 0 && frac < 1)) return starLeft + ideal;
     const phase = starLeft - Math.floor(starLeft);
