@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.48) A half star now fills to exactly half. The pink fill on a half-rated
+  star used to run a touch past the middle, reading about 52% of the star
+  instead of 50%. The fill edge is now placed at the star's true centre for the
+  half step, so a half star looks like half on game pages, listings, profiles
+  and tooltips alike. The quarter fills at .25 and .75 are unchanged.
 - (2.8.47) The popup syncing line and the options account rows now read
   "Ratings last changed <age>" instead of "Last updated <age>". The time is
   the same one, when that account's ratings last changed on this computer,

@@ -157,7 +157,14 @@
   // column. Measured live against the rendered site glyph (fill sweeps at
   // quarter fractions across stars 0/1/3, 2026-12-14): the shift is a smooth
   // function of the fraction and of phase = frac(starLeft). Calibrated at
-  // 12.8px; scales linearly with glyph size. Bound: the linear scaling to
+  // 12.8px; scales linearly with glyph size. 2.8.48 refit the base term to
+  // zero at frac=0.5: the half star is the symmetric case where the area
+  // curve already lands the boundary on the glyph's centre, so the nine-point
+  // fit's positive base there (+0.20px) overfilled it (user-reported
+  // 2026-12-17, a half star reading ~52% of the glyph). The base is now an
+  // upward parabola pinned to the same 0.25/0.75 values and crossing zero at
+  // 0.5; only frac=0.5 moves, the quarter fills are untouched, and the
+  // phase term is unchanged. Bound: the linear scaling to
   // other sizes is asserted, not re-measured per size, and there is no
   // in-extension recalibration path (the constants come from a live-site
   // measurement sweep). The correction itself is <~0.35px at 12.8px, so any
@@ -167,7 +174,7 @@
   // fitted shape. A non-positive/non-finite size falls back to the 12.8px
   // calibration scale rather than poisoning the edge.
   function edgeCorrectionForFrac(frac, phase, size) {
-    const base = -0.0288 + 0.5893 * frac - 0.26236 * frac * frac;
+    const base = 0.57198 - 2.61486 * frac + 2.9418 * frac * frac;
     const slope = 0.14958 - 0.02522 * frac;
     const scale = Number.isFinite(size) && size > 0 ? size / 12.8 : 1;
     return (base + slope * phase) * scale;
