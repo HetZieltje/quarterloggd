@@ -866,7 +866,17 @@
         !(signedOutNow() && anyBinding())) {
       clearMsg();
       state.wizardOpen = true;
+      // Persist the Cloud choice at once. The engine stays unbound until the
+      // code verifies, but the mode must survive closing and reopening the
+      // popup, or the next open snaps back to Local in the middle of setup.
+      state.settings.storageMode = 'sync';
       renderModeControl();
+      guard(send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (response) {
+        if (response && response.ok && response.settings) state.settings = response.settings;
+        else if (response && !response.ok) {
+          showMsg(false, friendly(response.error) || 'Could not change where your ratings live. Try again.');
+        }
+      }));
       if (run.controller && run.controller.isActive()) {
         showWizard();
         return;

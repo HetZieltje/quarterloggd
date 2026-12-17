@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.46) Choosing Cloud in the popup now sticks even before you finish
+  connecting. If you pick Cloud while not signed in, copy your code and close
+  the popup before the list is made, reopening it lands you back on Cloud with
+  the same code instead of dropping you to Local. The choice is saved the moment
+  you press Cloud, and pressing Local still clears it.
 - (2.8.45) Each account now shows when its ratings were last updated. The
   options page adds a "Last updated" time next to the rating count and
   syncing state on every account row, and the popup shows the same relative
