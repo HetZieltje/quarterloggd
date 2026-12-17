@@ -186,8 +186,15 @@ function build(buildDir, manifest, shipped) {
   for (const cs of mirrorManifest.content_scripts || []) {
     cs.matches = [...new Set([...(cs.matches || []), 'http://127.0.0.1/*', 'http://localhost/*'])];
   }
+  // The shipping manifest carries no loopback permissions (the web store would
+  // show them); the mirror adds the full dev set the suites need: harness 8765,
+  // rating mock 8766, PoW proxy 8767, stub 8787, TLS fixture 8443.
   mirrorManifest.host_permissions = [...new Set([
     ...(mirrorManifest.host_permissions || []),
+    'http://localhost/*',
+    'https://localhost/*',
+    'http://127.0.0.1/*',
+    'https://127.0.0.1/*',
     'http://localhost:8787/*',
   ])];
   fs.writeFileSync(path.join(buildDir, 'manifest.json'), JSON.stringify(mirrorManifest, null, 2));
