@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.54) The quarter fill now really stops at the elbow. The previous elbow
+  detector looked for the point where the top boundary reverses direction, but
+  on a real star the boundary only kinks at the elbow and never reverses, so
+  the detector always returned nothing and the fill fell back to the over-wide
+  area curve, which is why nothing appeared to change. The elbow is now found
+  as the top-boundary point closest to the star's centre (the inner vertex),
+  measured from the glyph's own ink centroid, and both quarter steps clip
+  there. Verified against a rasterized star before shipping.
 - (2.8.53) The .75 quarter now stops at the elbow too. The right-side elbow
   scan could fail on a noisy boundary and fall back to the over-wide area
   curve, so the .75 fill ran past the upper-right elbow. The star glyph is

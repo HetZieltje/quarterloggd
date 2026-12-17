@@ -136,23 +136,37 @@
     // feature of the top boundary, not of the area curve, so the boundary has to
     // be measured too. Alpha >= 128 keeps antialiased fringe from shifting it.
     const topY = new Array(canvas.width).fill(-1);
+    let sumX = 0, sumY = 0, inkN = 0;
     for (let x = 0; x < canvas.width; x++) {
       for (let y = 0; y < canvas.height; y++) {
-        if (data[(y * canvas.width + x) * 4 + 3] >= 128) { topY[x] = y; break; }
+        if (data[(y * canvas.width + x) * 4 + 3] >= 128) {
+          if (topY[x] < 0) topY[x] = y;
+          sumX += x; sumY += y; inkN++;
+        }
       }
     }
-    const curve = { cum: cum, ox: ox, scale: 1, status: status, topY: topY };
+    // v2.8.54: ink centroid, used to locate the elbows as the nearest
+    // top-boundary points to the star's centre.
+    const curve = {
+      cum: cum, ox: ox, scale: 1, status: status, topY: topY,
+      cx: inkN ? sumX / inkN : canvas.width / 2,
+      cy: inkN ? sumY / inkN : canvas.height / 2
+    };
     glyphCurveCache[key] = curve;
     return curve;
   }
-  // v2.8.52: canvas columns of the star's two upper elbows. Scanning outward
-  // from the top point (the column with the smallest topY), the top boundary
-  // descends (canvas y grows) into an elbow notch and then ascends again toward
-  // the outer point; the elbow is where that ascent begins. The glyph is
-  // symmetric about its vertical centre, so a side whose scan fails (noisy
-  // boundary) is derived from the other side as (left+right) - elbow, instead
-  // of falling back to the over-wide area curve. Returns null only when neither
-  // side can be located.
+  // v2.8.54: canvas columns of the star's two upper elbows. The elbow is the
+  // inner vertex between the top point and a side point, i.e. the top-boundary
+  // point closest to the star's centre (the outer tips and the side tips are all
+  // much farther out). The earlier direction-reversal scan was wrong: on a real
+  // star the top boundary descends monotonically from the top point to the side
+  // point with only a slope kink at the elbow, so it never reversed and the
+  // scan always returned null, falling back to the over-wide area curve (the
+  // user-reported 2026-12-17 "nothing has changed"). Measure the centroid of the
+  // ink and take, per side, the top-boundary column nearest it. The glyph is
+  // symmetric about its vertical centre, so a side that fails is derived from
+  // the other as (left+right) - elbow. Returns null only when neither side can
+  // be located.
   function elbowColumnsForCurve(curve) {
     const topY = curve && curve.topY;
     if (!topY) return null;
@@ -163,19 +177,17 @@
     if (left < 0 || right - left < 2) return null;
     let xTop = left;
     for (let x = left; x <= right; x++) if (topY[x] >= 0 && topY[x] < topY[xTop]) xTop = x;
-    const scan = function (step) {
-      let prevX = -1, rising = false;
+    const cx = curve.cx, cy = curve.cy;
+    const near = function (step) {
+      let best = -1, bd = Infinity;
       for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
         if (topY[x] < 0) continue;
-        if (prevX >= 0) {
-          if (topY[x] > topY[prevX]) rising = true; // boundary descending into the notch
-          else if (rising && topY[x] < topY[prevX]) return prevX; // ascent began: prevX was the elbow
-        }
-        prevX = x;
+        const d = (x - cx) * (x - cx) + (topY[x] - cy) * (topY[x] - cy);
+        if (d < bd) { bd = d; best = x; }
       }
-      return -1;
+      return best;
     };
-    let le = scan(-1), re = scan(1);
+    let le = near(-1), re = near(1);
     const sum = left + right;
     if (le >= 0 && re < 0) re = sum - le; // symmetry fallback for the right elbow
     if (re >= 0 && le < 0) le = sum - re; // symmetry fallback for the left elbow
