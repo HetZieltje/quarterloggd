@@ -200,6 +200,20 @@
     }
   }
 
+  // Relative "2 hours ago" wording, shared with the options page so the
+  // popup and settings never disagree about how old a timestamp looks.
+  function timeAgo(ts) {
+    if (typeof ts !== 'number' || !ts) return 'never';
+    var s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (s < 60) return 'just now';
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + (m === 1 ? ' minute ago' : ' minutes ago');
+    var h = Math.floor(m / 60);
+    if (h < 24) return h + (h === 1 ? ' hour ago' : ' hours ago');
+    var d = Math.floor(h / 24);
+    return d + (d === 1 ? ' day ago' : ' days ago');
+  }
+
   function boundUser() {
     var status = state.status || {};
     if (status.device && status.device.username) return status.device.username;
@@ -259,6 +273,32 @@
     return 'Signed in as ' + username + '. Set up sync to start syncing.';
   }
 
+  // The newest time the given account's ratings changed on this computer,
+  // read from the status the worker already built (accountsWithData first,
+  // then scopes). Matches by account scope or display name. 0 when the
+  // status carries no timestamp for the account.
+  function lastUpdatedForAccount(status, account, username) {
+    status = status || {};
+    var sources = [
+      { arr: status.accountsWithData, keys: ['account', 'name'] },
+      { arr: status.scopes, keys: ['sid', 'usernameHint'] },
+    ];
+    for (var i = 0; i < sources.length; i++) {
+      var arr = Array.isArray(sources[i].arr) ? sources[i].arr : [];
+      for (var j = 0; j < arr.length; j++) {
+        var entry = arr[j];
+        if (!entry) continue;
+        for (var k = 0; k < sources[i].keys.length; k++) {
+          var val = entry[sources[i].keys[k]];
+          if ((account && val === account) || (username && val === username)) {
+            if (Number.isFinite(entry.lastUpdated) && entry.lastUpdated > 0) return entry.lastUpdated;
+          }
+        }
+      }
+    }
+    return 0;
+  }
+
   // Accounts with a device binding remembered on this browser (bindings
   // survive sign-out). Only records carrying their account scope count;
   // duplicates collapse. The display username is shown when the record has
@@ -276,7 +316,7 @@
       var display = (typeof device.username === 'string' && device.username ? device.username
         : (typeof device.name === 'string' && device.name ? device.name : account));
       if (exclude && (display === exclude || account === exclude)) return;
-      out.push(display);
+      out.push({ name: display, lastUpdated: lastUpdatedForAccount(status, account, display) });
     });
     return out;
   }
@@ -354,8 +394,11 @@
     var signedOut = !!(line && state.status && state.status.session &&
       state.status.session.signedIn === false);
     var remembered = signedOut ? rememberedAccounts(state.status, boundUser()) : [];
+    var rememberedParts = remembered.map(function (r) {
+      return r.lastUpdated ? r.name + ' (' + timeAgo(r.lastUpdated) + ')' : r.name;
+    });
     els.sessionRemembered.textContent =
-      remembered.length ? 'Also saved on this computer: ' + remembered.join(', ') : '';
+      rememberedParts.length ? 'Also saved on this computer: ' + rememberedParts.join(', ') : '';
     els.sessionRemembered.classList.toggle('hidden', !remembered.length);
   }
 
@@ -689,14 +732,18 @@
     if (isConnected) {
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
-      var pull = formatTime(state.status && state.status.lastPullAt);
+      var activeSid = state.status && state.status.device && state.status.device.account;
       var connected = sessionConnectedUser() || user;
+      // The account's own last-change time when the worker reports one, else
+      // the global last pull, shown as relative age like the options page.
+      var lastUpdated = lastUpdatedForAccount(state.status, activeSid, connected) ||
+        (state.status && state.status.lastPullAt) || 0;
       // One line carries the whole fact: who is syncing and when it last ran.
       if (signedOutNow()) {
         els.status.textContent = 'Not syncing yet.';
       } else {
         var who = connected ? 'Syncing as ' + connected + '. ' : '';
-        els.status.textContent = who + (pull ? 'Last updated ' + pull + '.' : 'Synced.');
+        els.status.textContent = who + (lastUpdated ? 'Last updated ' + timeAgo(lastUpdated) + '.' : 'Synced.');
       }
       if (els.statusSub) {
         els.statusSub.textContent = '';

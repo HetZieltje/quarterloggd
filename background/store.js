@@ -1159,6 +1159,36 @@
         await remove(proofKey(nk));
       });
     }
+    // The newest time this account's ratings changed on this computer: the
+    // latest updatedAt across its per-game meta and pending queue entries.
+    // Falls back to the last pull's wall clock when the account holds no
+    // rated games yet, so the row still shows when this computer last saw
+    // the account. 0 when there is no signal at all.
+    function accountLastUpdated(all, acct) {
+      let latest = 0;
+      const metaPrefix = PREFIX + 'meta_' + acct + '_';
+      Object.keys(all).forEach(function (k) {
+        if (k.indexOf(metaPrefix) !== 0 || k.length === metaPrefix.length) return;
+        const m = all[k];
+        if (m && typeof m === 'object' && Number.isFinite(m.updatedAt) && m.updatedAt > latest) latest = m.updatedAt;
+      });
+      const q = all[queueKey(acct)];
+      if (q && typeof q === 'object' && !Array.isArray(q)) {
+        Object.keys(q).forEach(function (g) {
+          const e = normalizeQueueEntry(g, q[g]);
+          if (e && Number.isFinite(e.updatedAt) && e.updatedAt > latest) latest = e.updatedAt;
+        });
+      }
+      if (latest > 0) return latest;
+      const lp = all[lastPullKey(acct)];
+      if (lp && typeof lp === 'object') {
+        const wallAt = Number(lp.wallAt);
+        if (Number.isFinite(wallAt) && wallAt > 0) return wallAt;
+      } else if (Number.isFinite(lp) && lp > 0) {
+        return lp;
+      }
+      return 0;
+    }
     function listScopes() {
       return withRegistryLock(async function () {
         const all = await get(null);
@@ -1221,6 +1251,7 @@
             queuedLive: queuedLive,
             queuedDead: queuedDead,
             lastPullServerAt: lastPullServerAt,
+            lastUpdated: accountLastUpdated(all, sid),
             migrated: all[migratedKey(sid)] === true ||
               !!(all[migratedKey(sid)] && all[migratedKey(sid)].v === 1),
             orphan: orphan,
@@ -1365,6 +1396,7 @@
             ratings: byAccount[acct].ratings,
             queued: byAccount[acct].queued,
             bound: isUsableDeviceRecord(all[devKey(acct)]),
+            lastUpdated: accountLastUpdated(all, acct),
           };
         });
       });

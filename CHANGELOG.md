@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.45) Each account now shows when its ratings were last updated. The
+  options page adds a "Last updated" time next to the rating count and
+  syncing state on every account row, and the popup shows the same relative
+  age on the syncing account line and beside each remembered account. The
+  time is the newest change to that account's ratings on this computer, from
+  an edit you made or a pull from the server, written as relative age like
+  "2 hours ago".
 - (2.8.44) Sync now only checks the server while a Backloggd tab is open.
   While a tab is open it pulls every minute, and the moment you open the first
   tab it pulls right away so the page shows the newest values without waiting.
