@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.58) The quarter fill now stops on the elbow you can see on the sorted
+  user-rating view. At listing sizes the star glyph is only a few pixels wide
+  and the elbow scan picked a column off the notch the eye sees, so the fill
+  stopped just short of the elbow on the quarter and just past it on the
+  three-quarter. The elbow is now refined to the notch itself, the point
+  where the steep apex edge meets the flat top edge of the side point,
+  measured on the same hinted raster the page shows, and the fill edge is
+  placed there on every surface.
 - (2.8.57) Quarter ratings on the sorted listing views now apply reliably.
   A listing row could be painted before the site laid it out or before the
   webfont glyph existed, so the first paint bailed and the row kept the

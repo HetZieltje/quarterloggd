@@ -191,6 +191,32 @@
     const sum = left + right;
     if (le >= 0 && re < 0) re = sum - le; // symmetry fallback for the right elbow
     if (re >= 0 && le < 0) le = sum - re; // symmetry fallback for the left elbow
+    // v2.8.58: subpixel elbow vertex. At listing sizes the glyph is only a few
+    // columns wide and the nearest-boundary pick lands a column off the notch
+    // the eye sees (user-reported 2026-12-18: on the user-rating sorted view
+    // the quarter fill stopped short of the elbow). The notch is the kink
+    // where the steep apex edge meets the flat top edge of the side point:
+    // walk outward from the top point and take the midpoint between the last
+    // steep column and the first flat column of the side point's top edge.
+    // The result is fractional, which the clip-path antialiases like the rest
+    // of the edge; when the boundary has no flat run the pick stands.
+    const vertex = function (step, pick) {
+      for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
+        if (topY[x] < 0) continue;
+        const towardApex = topY[x - step] - topY[x];
+        const towardSide = topY[x + step] - topY[x];
+        // Only accept the kink when it sits next to the nearest-boundary pick
+        // and the side point's top edge is flat for more than one column: a
+        // smooth star shape has accidental single-column flat runs on its
+        // gentle slope too, and those are not the elbow.
+        if (towardSide === 0 && towardApex !== 0 && Math.abs(x - pick) <= 1 &&
+            topY[x + step] >= 0 && topY[x + 2 * step] >= 0 &&
+            topY[x + step] === topY[x + 2 * step]) return x - step * 0.5;
+      }
+      return pick;
+    };
+    if (le >= 0) le = vertex(-1, le);
+    if (re >= 0) re = vertex(1, re);
     // v2.8.55: geometric last resort. A noisy hinted glyph can defeat the
     // nearest-boundary scan; before this the fill then fell back to the
     // over-wide area curve and the elbow fix appeared to vanish (user-reported
