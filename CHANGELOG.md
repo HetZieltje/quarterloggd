@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.56) The elbow fill now reaches the when-added hover overlay on the
+  profile games page, and the hover steps line up with the fill. The overlay
+  could be measured before the site laid it out, so its first repaint bailed
+  and kept the site's over-reading percentage; it now retries on the next
+  frames until the elbow paint sticks. The hover/click steps also move to the
+  same landmarks the fill uses: the empty left edge reads .0, the step to .25
+  lands at the left elbow, .5 at the centre line, .75 at the right elbow, and
+  full is the next star's empty left edge.
 - (2.8.55) The elbow fix can no longer vanish. A noisy hinted glyph could
   defeat the nearest-boundary elbow scan, and with nothing left the fill fell
   back to the over-wide area curve, so the quarter looked overfilled again.

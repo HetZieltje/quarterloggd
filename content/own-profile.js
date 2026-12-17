@@ -631,6 +631,40 @@
     return widget;
   }
 
+  // v2.8.56: hover step boundaries aligned to the fill landmarks. The quarter
+  // fill stops at the left elbow (.25), the centre line (.5) and the right
+  // elbow (.75), so the hover steps now change at those same x positions
+  // instead of equal quarters: the empty left edge reads .0, the step to .25
+  // lands at the left elbow, .5 at the centre, .75 at the right elbow, and
+  // full is the next star's empty left edge. Bounds are measured from the
+  // glyph's own elbow geometry and cached per star element.
+  const zoneBoundsCache = new WeakMap();
+  function zoneBoundsFor(base, r) {
+    const hit = zoneBoundsCache.get(base);
+    if (hit && hit.width === r.width) return hit;
+    let L = 0.25, R = 0.75; // equal-quarter fallback when the glyph can't be measured
+    try {
+      const geom = window.__bgdQSGeometry;
+      const info = geom && geom.glyphInfoFor ? geom.glyphInfoFor(base) : null;
+      const curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
+      if (curve) {
+        const le = geom.pageEdgeForFrac(curve, 0.25, r.left, r.width, info.size) - r.left;
+        const re = geom.pageEdgeForFrac(curve, 0.75, r.left, r.width, info.size) - r.left;
+        const lf = le / r.width, rf = re / r.width;
+        if (lf > 0 && lf < 0.5) L = lf;
+        if (rf > 0.5 && rf < 1) R = rf;
+      }
+    } catch (_) { /* keep equal quarters */ }
+    const b = { L: L, R: R, width: r.width };
+    zoneBoundsCache.set(base, b);
+    return b;
+  }
+  function quarterValueFor(frac, b) {
+    if (frac < b.L) return 0;
+    if (frac < 0.5) return 0.25;
+    if (frac < b.R) return 0.5;
+    return 0.75;
+  }
   // Which star position + quarter is under clientX? Returns { pos, stars } or null.
   // Fractions are measured against the glyph box (not the padded label box);
   // pointer in a padding gap snaps to the nearest glyph's edge quarter.
@@ -644,11 +678,8 @@
       if (r.width <= 0) continue;
       if (clientX >= r.left && clientX <= r.right) {
         const frac = (clientX - r.left) / r.width;
-        // epsilon keeps a pointer exactly on a quarter boundary (e.g. 50% of a
-        // star) in the upper quarter instead of dropping to the lower one
-        const q = Math.max(0, Math.min(3, Math.floor(frac * 4 + 1e-9)));
         // v1.8.0: the supported range starts at 0.5 - the lowest quarter snaps up.
-        return { pos: i + 1, stars: Math.max(0.5, i + (q + 1) / 4) };
+        return { pos: i + 1, stars: Math.max(0.5, i + quarterValueFor(frac, zoneBoundsFor(base, r))) };
       }
       const dist = Math.abs(clientX - (r.left + r.width / 2));
       if (!nearest || dist < nearest.dist) nearest = { dist, left: r.left, i };
@@ -2085,6 +2116,18 @@
     const rating = parseFloat(ref.getAttribute('data-rating'));
     return Number.isFinite(rating) && rating > 0 ? rating / 2 : null;
   }
+  // v2.8.56: a popper cloned from the hidden template can be measured before
+  // the site lays it out (zero-width spans), so the first fixTipPopper pass
+  // bails and the observer never re-fires, leaving the site's over-reading
+  // percentage on the when-added hover overlay. Retry a few times on the next
+  // frames until the paint sticks, bounded per box so a dead popper can't spin.
+  const tipRetryCount = new WeakMap();
+  function scheduleTipRetry(box) {
+    const n = tipRetryCount.get(box) || 0;
+    if (n >= 6) return;
+    tipRetryCount.set(box, n + 1);
+    requestAnimationFrame(() => { if (box.isConnected) fixTipPopper(box); });
+  }
   function fixTipPopper(box) {
     // Race#18 / Surface#5: tooltips are rating displays like any other - never
     // repaint them outside surfaces we own (defense-in-depth; the gate is cheap
@@ -2112,20 +2155,26 @@
       // the authoritative map value so the popper repaints pixel-exact.
       const mapStars = map && gid != null ? map.get(gid) : null;
       if (Number.isFinite(mapStars) && mapStars >= 0.5 && mapStars <= 5) {
-        return bgdFixStaticRow(row, mapStars);
+        const ok = bgdFixStaticRow(row, mapStars);
+        if (!ok) scheduleTipRetry(box);
+        return ok;
       }
       if (!Number.isFinite(v) || !Number.isFinite(cur) || v !== cur) return false;
       if (!map || map.get(gid) !== v / 2) return false;
       const stars = v / 2;
       if (!(stars >= 0.5 && stars <= 5)) return false; // clampQuarter contract
-      return bgdFixStaticRow(row, stars);
+      const ok = bgdFixStaticRow(row, stars);
+      if (!ok) scheduleTipRetry(box);
+      return ok;
     }
     // Own surface: prefer the stored exact quarter over the card's floored
     // data-rating so the when-added sorted tooltip stays exact too.
     const stored = gid != null ? staticRowStars.get(gid) : null;
     const stars = (Number.isFinite(stored) && stored >= 0.5 && stored <= 5) ? stored : tipStarsOf(ref);
     if (stars == null) return false; // unrated card: keep stock rendering
-    return bgdFixStaticRow(row, stars);
+    const ok = bgdFixStaticRow(row, stars);
+    if (!ok) scheduleTipRetry(box);
+    return ok;
   }
   // One shared observer for every popper (a fresh MutationObserver per box kept
   // hundreds alive on listing pages). A WeakSet marks watched boxes without an
