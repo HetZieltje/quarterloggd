@@ -46,7 +46,8 @@ Non-goals
   exact values.
 - No OAuth exists: identity must be proven through the public profile.
 - MV3 extension, no bundler; the content layer loads as ordered plain scripts
-  (geometry, histogram, client, own-profile, foreign).
+  (bridge-main in the MAIN world, then geometry, histogram, client, own-profile,
+  foreign), with quarter-stars.css for the rebuilt widgets.
 - Extension UI lives in extension pages (options/popup), never on the site.
 - backloggd.com sits behind Cloudflare; a Cloudflare Worker fetching another
   Cloudflare-proxied site is a known rough edge. The profile fetcher must be proven
@@ -292,6 +293,8 @@ are attached to `users.id`; a rename never moves or deletes rows.
                                           { username, pubkeyJwk } -> { token, expiresAt }
     POST   /v1/verify                     signed-proved by challenge keypair
                                           { token, deviceId, signature } -> { userId, username }
+    POST   /v1/verify-pow/begin           relayed Read B: issue the Anubis challenge
+    POST   /v1/verify-pow/complete        relayed Read B: redeem the solution and bind
     GET    /v1/me                         signed, owner-scoped -> { username, shareEnabled, devices }
     PATCH  /v1/me                         signed, owner-scoped { shareEnabled } -> { shareEnabled }
     GET    /v1/ratings?cursor=..&since=.. signed, owner-scoped

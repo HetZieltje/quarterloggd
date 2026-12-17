@@ -21,7 +21,7 @@ See [PRIVACY.md](PRIVACY.md). When ratings are synced, the server stores your qu
 
 ## Repository layout
 
-- `content/` - on-page scripts and styles: the shared client entry point (`client.js`: surface detection + observer/Turbo router), the own-profile capture surface (`own-profile.js`), the foreign surfaces (`foreign.js`), MAIN-world bridge (`bridge-main.js`), shared geometry (`geometry.js`) and histogram (`histogram.js`).
+- `content/` - on-page scripts and styles: the shared client entry point (`client.js`: surface detection + observer/Turbo router), the own-profile capture surface (`own-profile.js`), the foreign surfaces (`foreign.js`), MAIN-world bridge (`bridge-main.js`), shared geometry (`geometry.js`) and histogram (`histogram.js`), plus `quarter-stars.css`.
 - `background/` - MV3 service worker (`sw.js`), storage (`store.js`, `keys.js`), sync (`sync.js`), identity (`identity.js`), setup (`connect.js`), computer management (`devices.js`), and proof-of-work (`pow.js`).
 - `options/` - setup flow (`connect-flow.js`), error messages (`error-copy.js`), styles for the settings page and popup, and the export/import core (`export-core.js`).
 - `icons/` - extension icons.

@@ -218,6 +218,11 @@ function compareBuild(buildDir, checkDir) {
   return true;
 }
 
+// Reusable by the release packager (test/bgd-make-release.js) so the shipping
+// file set lives in exactly one place.
+module.exports = { SRC, ROOT_FILES, EXTRA_FILES, FOLDERS, FORBIDDEN, collectShipped, walkFiles, rel };
+
+if (require.main === module) {
 const manifestPath = path.join(SRC, 'manifest.json');
 let manifest;
 try {
@@ -250,4 +255,5 @@ try {
 } catch (err) {
   console.error(`test mirror: FAILED - ${err.message}`);
   process.exitCode = 1;
+}
 }
