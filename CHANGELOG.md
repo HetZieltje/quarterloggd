@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.53) The .75 quarter now stops at the elbow too. The right-side elbow
+  scan could fail on a noisy boundary and fall back to the over-wide area
+  curve, so the .75 fill ran past the upper-right elbow. The star glyph is
+  symmetric, so a side whose scan fails is now derived from the other side
+  (left + right minus the found elbow) instead of falling back, and both
+  quarter steps reliably end on the elbow notch.
 - (2.8.52) A quarter star now fills exactly to the upper elbow. The fill edge
   used to run past the elbow and up the top point's edge, where the rise gets
   steeper, so the quarter read heavy. The edge is now placed on the star's

@@ -145,13 +145,15 @@
     glyphCurveCache[key] = curve;
     return curve;
   }
-  // v2.8.52: page-x offset (from the glyph origin) of the star's elbow on one
-  // side. Scanning outward from the top point (the column with the smallest
-  // topY), the top boundary descends (canvas y grows) into the elbow notch and
-  // then ascends again toward the outer point; the elbow is where that ascent
-  // begins. Returns null when the boundary is too thin to locate a notch, so
-  // callers fall back to the area curve.
-  function elbowOffsetForSide(curve, side) {
+  // v2.8.52: canvas columns of the star's two upper elbows. Scanning outward
+  // from the top point (the column with the smallest topY), the top boundary
+  // descends (canvas y grows) into an elbow notch and then ascends again toward
+  // the outer point; the elbow is where that ascent begins. The glyph is
+  // symmetric about its vertical centre, so a side whose scan fails (noisy
+  // boundary) is derived from the other side as (left+right) - elbow, instead
+  // of falling back to the over-wide area curve. Returns null only when neither
+  // side can be located.
+  function elbowColumnsForCurve(curve) {
     const topY = curve && curve.topY;
     if (!topY) return null;
     let left = -1, right = -1;
@@ -161,17 +163,34 @@
     if (left < 0 || right - left < 2) return null;
     let xTop = left;
     for (let x = left; x <= right; x++) if (topY[x] >= 0 && topY[x] < topY[xTop]) xTop = x;
-    const step = side === 'left' ? -1 : 1;
-    let prevX = -1, rising = false;
-    for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
-      if (topY[x] < 0) continue;
-      if (prevX >= 0) {
-        if (topY[x] > topY[prevX]) rising = true; // boundary descending into the notch
-        else if (rising && topY[x] < topY[prevX]) return prevX - curve.ox; // ascent began: prevX was the elbow
+    const scan = function (step) {
+      let prevX = -1, rising = false;
+      for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
+        if (topY[x] < 0) continue;
+        if (prevX >= 0) {
+          if (topY[x] > topY[prevX]) rising = true; // boundary descending into the notch
+          else if (rising && topY[x] < topY[prevX]) return prevX; // ascent began: prevX was the elbow
+        }
+        prevX = x;
       }
-      prevX = x;
-    }
-    return null;
+      return -1;
+    };
+    let le = scan(-1), re = scan(1);
+    const sum = left + right;
+    if (le >= 0 && re < 0) re = sum - le; // symmetry fallback for the right elbow
+    if (re >= 0 && le < 0) le = sum - re; // symmetry fallback for the left elbow
+    if (le < 0 && re < 0) return null;
+    return { left: le, right: re, ox: curve.ox };
+  }
+  // v2.8.52: page-x offset (from the glyph origin) of the star's elbow on one
+  // side. Null when the boundary is too thin to locate either notch, so callers
+  // fall back to the area curve.
+  function elbowOffsetForSide(curve, side) {
+    const e = elbowColumnsForCurve(curve);
+    if (!e) return null;
+    const col = side === 'left' ? e.left : e.right;
+    if (col < 0) return null;
+    return col - e.ox;
   }
   // Page-px offset from the glyph's origin (the cell's content edge) to the clip
   // boundary whose visible coverage area equals frac. The curve is piecewise
