@@ -738,12 +738,14 @@
       // the global last pull, shown as relative age like the options page.
       var lastUpdated = lastUpdatedForAccount(state.status, activeSid, connected) ||
         (state.status && state.status.lastPullAt) || 0;
-      // One line carries the whole fact: who is syncing and when it last ran.
+      // One line carries the whole fact: who is syncing and when the ratings
+      // last changed. The label says "ratings last changed" on purpose so it
+      // never reads as a last-sync stamp; the sync time is not shown here.
       if (signedOutNow()) {
         els.status.textContent = 'Not syncing yet.';
       } else {
         var who = connected ? 'Syncing as ' + connected + '. ' : '';
-        els.status.textContent = who + (lastUpdated ? 'Last updated ' + timeAgo(lastUpdated) + '.' : 'Synced.');
+        els.status.textContent = who + (lastUpdated ? 'Ratings last changed ' + timeAgo(lastUpdated) + '.' : 'Synced.');
       }
       if (els.statusSub) {
         els.statusSub.textContent = '';

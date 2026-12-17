@@ -1123,7 +1123,7 @@ test('popup boot in cloud mode names the syncing account and surfaces lastError'
   });
   await flush();
   const els = ctx.els;
-  assert.match(els['pp-status'].textContent, /^Syncing as Alice\. Last updated .*\.?$/);
+  assert.match(els['pp-status'].textContent, /^Syncing as Alice\. Ratings last changed .*\.?$/);
   assert.equal(els['pp-status-sub'].textContent, '');
   assert.equal(els['pp-status-sub'].classList.contains('hidden'), true);
   assert.equal(els['pp-mode-cloud'].classList.contains('on'), true);

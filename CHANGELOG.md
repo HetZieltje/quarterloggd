@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.47) The popup syncing line and the options account rows now read
+  "Ratings last changed <age>" instead of "Last updated <age>". The time is
+  the same one, when that account's ratings last changed on this computer,
+  but the wording now says so outright so it never reads as a last-sync
+  stamp. Both places use the identical phrase.
 - (2.8.46) Choosing Cloud in the popup now sticks even before you finish
   connecting. If you pick Cloud while not signed in, copy your code and close
   the popup before the list is made, reopening it lands you back on Cloud with
