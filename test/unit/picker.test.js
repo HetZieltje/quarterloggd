@@ -1,4 +1,4 @@
-// Export/import picker contract (cases P1-P16).
+// Export/import picker contract (sections 2.5, 3, 4; cases P1-P16).
 'use strict';
 const assert = require('node:assert/strict');
 const { test } = require('./harness.js');

@@ -208,7 +208,8 @@ export async function finalizeBinding(opts) {
   // renamed-away username, so multi-device sync takes the attach (the
   // device upsert below INSERTs the new row onto existingUser). The user
   // accepted that squat window on 2026-12-14; the upgrade path is a
-  // Device-1-signed authorize endpoint once the user_id registry lands. Only an explicit
+  // Device-1-signed authorize endpoint once the user_id registry lands.
+  // Only an explicit
   // claimNewAccount forks a genuinely fresh account: unverify the old row
   // (its devices and corpus stay) and fall through to the new-user insert.
   if (existingUser && !existingDevice && claimNewAccount) {
