@@ -479,7 +479,12 @@
       fill.className = 'qs-fill';
       fill.textContent = m.glyph;
       fill.setAttribute('aria-hidden', 'true');
-      label.append(base, fill);
+      // Second fill layer for the clicked-and-hovered overlap (light pink).
+      const both = document.createElement('span');
+      both.className = 'qs-fill-hi';
+      both.textContent = m.glyph;
+      both.setAttribute('aria-hidden', 'true');
+      label.append(base, fill, both);
       stars.append(label);
     }
 
@@ -686,65 +691,82 @@
     labels.forEach((label, i) => {
       const base = label.querySelector('.qs-base');
       const fill = label.querySelector('.qs-fill');
+      const both = label.querySelector('.qs-fill-hi');
       if (!base || !fill) return;
       measured.push({
         base: base,
         fill: fill,
+        both: both,
         pos: i + 1,
         br: base.getBoundingClientRect(),
         lr: label.getBoundingClientRect(),
       });
     });
+    const committed = s ? s.stars : 0;
     measured.forEach(m => {
       const br = m.br;
       const lr = m.lr;
       const fill = m.fill;
+      const both = m.both;
       const pos = m.pos;
       const label = m.base.closest('.qs-star');
       if (label) label.setAttribute('aria-checked', stars >= pos ? 'true' : 'false');
-      if (br.width <= 0) { fill.style.width = '0px'; fill.style.visibility = 'hidden'; return; }
-      // align the fill layer exactly over the base glyph box
-      fill.style.left = (br.left - lr.left) + 'px';
-      fill.style.top = (br.top - lr.top) + 'px';
-      fill.style.height = br.height + 'px';
-      let pct = 0;
-      if (stars >= pos) pct = 1;
-      else if (stars > pos - 1) pct = stars - (pos - 1);
+      if (br.width <= 0) {
+        fill.style.width = '0px'; fill.style.visibility = 'hidden';
+        if (both) { both.style.width = '0px'; both.style.visibility = 'hidden'; }
+        return;
+      }
+      // Align both fill layers exactly over the base glyph box.
+      const align = el => {
+        el.style.left = (br.left - lr.left) + 'px';
+        el.style.top = (br.top - lr.top) + 'px';
+        el.style.height = br.height + 'px';
+      };
+      align(fill);
+      if (both) align(both);
+      // Per-star committed and preview fractions drive the three-level colour
+      // model (user-reported 2026-12-17): gray = neither clicked nor hovered,
+      // dark pink = clicked or hovered, light pink = clicked and hovered. The
+      // union fill (dark pink) covers every clicked or hovered segment; the
+      // intersection fill (light pink) covers the clicked-and-hovered overlap
+      // and only exists while a preview is active.
+      const c = Math.max(0, Math.min(1, committed - (pos - 1)));
+      const p = Math.max(0, Math.min(1, stars - (pos - 1)));
+      const union = Math.max(c, p);
+      const inter = isPreview ? Math.min(c, p) : 0;
+      const geom = window.__bgdQSGeometry;
+      let curve = null, info = null;
+      try {
+        info = geom && geom.glyphInfoFor ? geom.glyphInfoFor(m.base) : null;
+        curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
+      } catch (e) { curve = null; }
       // Page-exact fractional partial fill (2.6.4): the star ink is a star
-      // shape, so a plain pct*width clip over-reads high fractions and
+      // shape, so a plain frac*width clip over-reads high fractions and
       // under-reads low ones. Same glyph calibration as the static rows
-      // (geometry.js pageEdgeForFrac): clip the fill at the page-exact
-      // fractional boundary via clip-path — which antialiases the edge instead
-      // of snapping it to the column grid the way the old width-clip did — with
-      // the fill's width pinned to the FULL base glyph so the overflow clip
-      // never cuts before the fractional edge (the fill's own left edge is the
-      // clip box origin here). Falls back to the plain fraction when the
-      // geometry module or the glyph curve is unavailable.
-      let w, clip = null;
-      if (pct >= 1) w = br.width;
-      else if (pct > 0) {
-        const geom = window.__bgdQSGeometry;
-        if (geom && geom.pageEdgeForFrac) {
-          let curve = null, info = null;
-          try {
-            info = geom.glyphInfoFor ? geom.glyphInfoFor(m.base) : null;
-            curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
-          } catch (e) { curve = null; }
-          if (curve) {
-            const edge = geom.pageEdgeForFrac(curve, pct, br.left, br.width, info.size);
+      // (geometry.js pageEdgeForFrac): clip at the page-exact fractional
+      // boundary via clip-path, width pinned to the FULL base glyph so the
+      // overflow clip never cuts before the fractional edge.
+      const setFill = (el, frac, color) => {
+        if (!el) return;
+        let w, clip = null;
+        if (frac >= 1) w = br.width;
+        else if (frac > 0) {
+          if (curve && geom && geom.pageEdgeForFrac) {
+            const edge = geom.pageEdgeForFrac(curve, frac, br.left, br.width, info.size);
             w = br.width; // full base width; the clip-path does the fractional cut
             clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
-          } else w = br.width * pct;
-        } else w = br.width * pct;
-      } else w = 0;
-      fill.style.width = w + 'px';
-      const wantClip = clip || 'none';
-      if (fill.style.clipPath !== wantClip) fill.style.clipPath = wantClip;
-      fill.style.visibility = w > 0 ? 'visible' : 'hidden';
-      // native hover-on-checked color (#fc6399) while previewing inside the
-      // current rating; otherwise the theme's checked color
-      fill.style.color = (isPreview && stars > 0 && stars <= (s ? s.stars : 0))
-        ? '#fc6399' : '';
+          } else w = br.width * frac;
+        } else w = 0;
+        el.style.width = w + 'px';
+        const wantClip = clip || 'none';
+        if (el.style.clipPath !== wantClip) el.style.clipPath = wantClip;
+        el.style.visibility = w > 0 ? 'visible' : 'hidden';
+        el.style.color = color;
+      };
+      // Union: dark pink over every clicked or hovered segment.
+      setFill(fill, union, '');
+      // Intersection: light pink over the clicked-and-hovered overlap.
+      setFill(both, inter, isPreview ? '#fc6399' : '');
     });
   }
 

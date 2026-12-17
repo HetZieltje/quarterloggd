@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.50) The star colours now match the site's three-level hover model. Each
+  star segment is gray when neither hovered nor clicked, dark pink when hovered
+  or clicked, and light pink when both. Hovering a new rating over the existing
+  one now recolors the existing rating too: the clicked-and-hovered overlap
+  shows light pink, the clicked-but-not-hovered part stays dark pink, and going
+  lower no longer drops the clicked part to gray. Quarter fills are unchanged.
 - (2.8.49) A half star now ends on the star's centre line. The half-step fill
   used to be cut by the area curve, whose half column sits a touch right of the
   star's top point, so the half read heavy. It now clips at the glyph's vertical

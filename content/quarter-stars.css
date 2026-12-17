@@ -56,9 +56,12 @@
   display: inline-block;
 }
 
-/* Clipped duplicate glyph layer — geometry (left/top/height/width) is set
- * pixel-exactly by JS on every paint. */
-.qs-fill {
+/* Clipped duplicate glyph layers — geometry (left/top/height/width) is set
+ * pixel-exactly by JS on every paint. .qs-fill is the union fill (dark pink),
+ * .qs-fill-hi is the clicked-and-hovered overlap fill (light pink) drawn on
+ * top of it. */
+.qs-fill,
+.qs-fill-hi {
   position: absolute;
   left: 0;
   top: 0;
