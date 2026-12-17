@@ -90,23 +90,29 @@
       weight: b.fontWeight || cs.fontWeight || '400'
     };
   }
-  // Scale 1, the exact page size: the page paints the glyph hinted at this size,
-  // and an 8x raster describes a smoother, narrower star than the page actually
-  // shows (measured 2026-12-14 against the rendered site glyph: the 8x curve
-  // over-read the middle region by ~11 points of area, and its ideal offsets
-  // landed ~0.4px short of the hinted ink). Rasterizing at the page size
-  // captures the hinted distribution the eye compares against; coverage-
-  // weighting each pixel (alpha/255) makes the area sum independent of the
-  // surface colour the glyph is painted over.
+  // The page paints the glyph hinted at font-size x devicePixelRatio device
+  // pixels, and an 8x raster describes a smoother, narrower star than the page
+  // actually shows (measured 2026-12-14 against the rendered site glyph: the
+  // 8x curve over-read the middle region by ~11 points of area, and its ideal
+  // offsets landed ~0.4px short of the hinted ink). Rasterizing at the page's
+  // device scale captures the hinted distribution the eye compares against;
+  // coverage-weighting each pixel (alpha/255) makes the area sum independent of
+  // the surface colour the glyph is painted over.
+  // v2.8.59: zoom-aware raster. Under browser zoom (or on a HiDPI display) the
+  // hinted shape the eye sees is the one rasterized at font-size x zoom, not at
+  // scale 1, so the canvas rasterizes at the page's device scale and every
+  // column offset comes back divided by that scale (user-reported 2026-12-18:
+  // the fill edge moved with the zoom level).
   function glyphAreaCurve(info) {
-    const key = info.family + '|' + info.size + '|' + info.weight + '|' + info.char;
+    const scale = (typeof window !== 'undefined' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
+    const key = info.family + '|' + info.size + '|' + info.weight + '|' + info.char + '|' + scale;
     // Re-measure when the font set settles: a curve rasterized while the page's
     // webfont was still loading describes the fallback glyph, and the next paint
     // after the swap must see the real one (healRecentRows re-runs fixStaticRow).
     const status = (document.fonts && document.fonts.status) || 'n/a';
     const hit = glyphCurveCache[key];
     if (hit && hit.status === status) return hit;
-    const size = info.size;
+    const size = info.size * scale;
     const canvas = document.createElement('canvas');
     canvas.width = Math.ceil(size * 3);
     canvas.height = canvas.width;
@@ -148,7 +154,7 @@
     // v2.8.54: ink centroid, used to locate the elbows as the nearest
     // top-boundary points to the star's centre.
     const curve = {
-      cum: cum, ox: ox, scale: 1, status: status, topY: topY,
+      cum: cum, ox: ox, scale: scale, status: status, topY: topY,
       cx: inkN ? sumX / inkN : canvas.width / 2,
       cy: inkN ? sumY / inkN : canvas.height / 2
     };
@@ -236,7 +242,7 @@
     if (!e) return null;
     const col = side === 'left' ? e.left : e.right;
     if (col < 0) return null;
-    return col - e.ox;
+    return (col - e.ox) / (curve.scale || 1);
   }
   // Page-px offset from the glyph's origin (the cell's content edge) to the clip
   // boundary whose visible coverage area equals frac. The curve is piecewise
@@ -249,7 +255,7 @@
         const prev = x > 0 ? cum[x - 1] : 0;
         const span = cum[x] - prev;
         const f = span > 0 ? (frac - prev) / span : 0;
-        return Math.max(0, Math.min(cellWidth, (x - ox) + f));
+        return Math.max(0, Math.min(cellWidth, ((x - ox) + f) / (curve.scale || 1)));
       }
     }
     return cellWidth;

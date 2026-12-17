@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.59) The quarter fill no longer moves with the zoom level. The fill
+  edge is measured from a raster of the star glyph, and the browser
+  rasterizes that glyph at the font size times the zoom scale, so at other
+  zoom levels the visible elbow sat somewhere else than the edge measured
+  at zoom 1. The raster is now taken at the page's device scale and the
+  edge is placed on the elbow visible at the current zoom, so the fill
+  stays on the elbow at any zoom level.
 - (2.8.58) The quarter fill now stops on the elbow you can see on the sorted
   user-rating view. At listing sizes the star glyph is only a few pixels wide
   and the elbow scan picked a column off the notch the eye sees, so the fill
