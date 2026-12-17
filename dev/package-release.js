@@ -228,6 +228,39 @@ function tryZip(releaseDir, version) {
   console.log(`zip: release/bgd-qs-v${version}.zip  ${fs.statSync(zipPath).size} bytes`);
 }
 
+// Prune every release older than the one just built so the disk only ever
+// holds the current version. Removes the other release/v<version>/ trees,
+// their release/bgd-qs-v<version>.zip files, and the older
+// dist/quarterloggd-<version>.zip store copies. The version just built, and
+// its dist copy when present, are kept. The unpacked dist/quarterloggd/
+// folder is not versioned and is never touched here.
+function pruneOldReleases(version) {
+  const removed = [];
+  if (fs.existsSync(RELEASE_ROOT)) {
+    for (const entry of fs.readdirSync(RELEASE_ROOT, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name) && entry.name !== 'v' + version) {
+        fs.rmSync(path.join(RELEASE_ROOT, entry.name), { recursive: true, force: true });
+        removed.push('release/' + entry.name + '/');
+      } else if (entry.isFile() && /^bgd-qs-v\d+\.\d+\.\d+\.zip$/.test(entry.name) && entry.name !== 'bgd-qs-v' + version + '.zip') {
+        fs.rmSync(path.join(RELEASE_ROOT, entry.name), { force: true });
+        removed.push('release/' + entry.name);
+      }
+    }
+  }
+  const distRoot = path.join(ROOT, 'dist');
+  if (fs.existsSync(distRoot)) {
+    for (const entry of fs.readdirSync(distRoot, { withFileTypes: true })) {
+      if (entry.isFile() && /^quarterloggd-\d+\.\d+\.\d+\.zip$/.test(entry.name) && entry.name !== 'quarterloggd-' + version + '.zip') {
+        fs.rmSync(path.join(distRoot, entry.name), { force: true });
+        removed.push('dist/' + entry.name);
+      }
+    }
+  }
+  if (removed.length) {
+    console.log('pruned ' + removed.length + ' old release artifact' + (removed.length === 1 ? '' : 's') + ': ' + removed.join(', '));
+  }
+}
+
 function main() {
   const manifestPath = path.join(ROOT, 'manifest.json');
   let manifest;
@@ -259,6 +292,7 @@ function main() {
   validate(releaseDir, manifest, shipped);
   printSummary(releaseDir, version);
   tryZip(releaseDir, version);
+  pruneOldReleases(version);
   console.log('package-release: OK');
 }
 
