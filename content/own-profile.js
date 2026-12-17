@@ -2382,7 +2382,26 @@
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
-      if (Object.keys(changes).some(k => k.startsWith('bgd_qs_stars_'))) {
+      let starsTouched = false;
+      for (const k of Object.keys(changes)) {
+        if (!k.startsWith('bgd_qs_stars_')) continue;
+        starsTouched = true;
+        // v2.8.51: a pull from another device lands here. Apply the new value
+        // to the in-memory state and repaint the open widget so the page
+        // follows the other device without a reload. The trailing numeric run
+        // is the game id, for scoped and legacy unscoped keys alike.
+        const m = /_(\d+)$/.exec(k);
+        if (!m) continue;
+        const gid = m[1];
+        const s = state.get(gid);
+        if (!s || s.busy) continue; // no widget here, or a local op owns the value
+        const raw = changes[k].newValue;
+        const next = raw === undefined || raw === null ? 0 : validStoredStars(raw);
+        if (next === null || s.stars === next) continue;
+        s.stars = next;
+        renderAll(gid);
+      }
+      if (starsTouched) {
         exactKey = '';
         personalRatingsDone = false; // re-apply the histogram tooltips too
         filterExactKey = ''; // v1.9.1: the rating-page filter cache is stale too
@@ -2409,6 +2428,16 @@
     });
   }
   } catch (_) { /* dead context: no storage listener this page */ }
+
+  // v2.8.51: page-load sync. Ask the worker for an immediate pull+drain once
+  // per document, so a freshly opened or refreshed page shows the newest
+  // values from the other device instead of waiting for the periodic alarm.
+  // Fire-and-forget; the engine's pull guard collapses concurrent pulls.
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      chrome.runtime.sendMessage({ type: 'bgd_qs2_pullnow' }, () => { void chrome.runtime.lastError; });
+    }
+  } catch (_) { /* extension context gone (reload/update) */ }
 
   function collectionScope() {
     return isOwnProfileSurface() && /^\/u\/[^/]+\/games(\/|$)/.test(location.pathname);

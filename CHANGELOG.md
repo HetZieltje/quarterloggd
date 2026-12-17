@@ -314,6 +314,15 @@
 
 ### Fixed
 
+- (2.8.51) A rating made on one computer now shows up on the other without a
+  reload. Previously the laptop could open the site and still show the old
+  score until you refreshed. Three things were wrong: the worker's first pull
+  only ran on browser start, not on every wake; the first page open after a
+  wake never triggered the immediate pull; and a pull that landed while the
+  page was open did not repaint the star you were looking at. Now every page
+  load asks for an immediate pull, every worker wake runs the first pull, the
+  first open after a wake pulls at once, and a rating arriving from another
+  device repaints the open star immediately.
 - (2.7.11) The histogram bars are now exactly the same width. The user caught
   a 7 px bar next to an 8 px bar under zoom: every bar used to be a percentage
   of its column, and the columns divided the widget width unevenly, so each

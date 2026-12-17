@@ -367,8 +367,14 @@
       const count = await backloggdTabCount();
       if (count === 0) { lastBackloggdCount = 0; clearAlarm(); return; }
       if (count === null) { ensureAlarm(); return; } // tabs unknown: keep old behavior
-      const opened = lastBackloggdCount === 0;
-      lastBackloggdCount = count;
+      // The initial count is -1 (a fresh worker), which is also an open
+      // transition: the first reconcile after a wake must pull immediately
+      // instead of waiting for the periodic alarm. A caller that will not pull
+      // now (immediateOnOpen:false) leaves the transition unconsumed, so the
+      // next immediate reconcile still fires it rather than the bootstrap call
+      // swallowing the first open (user-reported 2026-12-17).
+      const opened = lastBackloggdCount === 0 || lastBackloggdCount === -1;
+      if (!(opened && !immediateOnOpen)) lastBackloggdCount = count;
       ensureAlarm();
       if (opened && immediateOnOpen) {
         await pull().catch(function (err) { return recordError(err, 'pull_failed'); });

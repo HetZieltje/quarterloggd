@@ -1046,6 +1046,7 @@
   const CONTENT_SCRIPT_TYPES = {
     bgd_qs2_session: true,
     qs2_getProfileRatings: true,
+    bgd_qs2_pullnow: true,
   };
 
   // Missing sender is accepted only for internal calls and unit-test rigs;
@@ -1117,6 +1118,13 @@
         case 'qs2_getStatus': return await getStatus();
         case 'qs2_checkSync': return await checkSync();
         case 'bgd_qs2_session': return await sessionReport(msg, sender);
+        // v2.8.51: a Backloggd page just loaded (or refreshed) and wants the
+        // newest values now. Kick a pull+drain without awaiting it: the page
+        // repaints through storage.onChanged when the merge lands.
+        case 'bgd_qs2_pullnow':
+          engine.pull().catch(function () {});
+          engine.scheduleDrain(0);
+          return { ok: true };
         case 'qs2_startChallenge': return await startChallenge(msg);
         case 'qs2_verify': return await verify(msg);
         case 'qs2_setDeviceName': return await setDeviceName(msg);
@@ -1279,6 +1287,13 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
         dbg('sw.start_error', { message: String(err && err.message || err) });
       });
   }
+  // v2.8.51: run the engine's first pull on EVERY worker wake, not only on
+  // browser start / extension install. A wake caused by a message, an alarm or
+  // a tabs event used to skip engine.start(), so the first pull waited for the
+  // periodic alarm and a freshly opened page showed stale values. startEngine
+  // is guarded by engineStartPromise, so the onStartup/onInstalled listeners
+  // below stay harmless duplicates within one worker lifetime.
+  startEngine();
   chrome.runtime.onStartup.addListener(startEngine);
   chrome.runtime.onInstalled.addListener(startEngine);
 }
