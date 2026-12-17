@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.55) The elbow fix can no longer vanish. A noisy hinted glyph could
+  defeat the nearest-boundary elbow scan, and with nothing left the fill fell
+  back to the over-wide area curve, so the quarter looked overfilled again.
+  A five-point star's elbow sits at a near-fixed fraction of the ink width, so
+  a missing elbow is now placed there instead of giving up, and the quarter
+  fill always stops on the elbow.
 - (2.8.54) The quarter fill now really stops at the elbow. The previous elbow
   detector looked for the point where the top boundary reverses direction, but
   on a real star the boundary only kinks at the elbow and never reverses, so

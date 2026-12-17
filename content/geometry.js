@@ -191,7 +191,15 @@
     const sum = left + right;
     if (le >= 0 && re < 0) re = sum - le; // symmetry fallback for the right elbow
     if (re >= 0 && le < 0) le = sum - re; // symmetry fallback for the left elbow
-    if (le < 0 && re < 0) return null;
+    // v2.8.55: geometric last resort. A noisy hinted glyph can defeat the
+    // nearest-boundary scan; before this the fill then fell back to the
+    // over-wide area curve and the elbow fix appeared to vanish (user-reported
+    // 2026-12-18). A five-point star's elbow sits at a near-fixed fraction of
+    // the ink width (~0.34 / ~0.66), so place the missing elbow there instead
+    // of giving up.
+    const width = right - left;
+    if (le < 0) le = left + Math.round(0.344 * width);
+    if (re < 0) re = left + Math.round(0.656 * width);
     return { left: le, right: re, ox: curve.ox };
   }
   // v2.8.52: page-x offset (from the glyph origin) of the star's elbow on one
