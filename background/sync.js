@@ -680,6 +680,13 @@
       // re-queued + re-pushed it on every pull. Clamp only against the future.
       const updatedAt = Math.min(rawAt, now());
       const deviceId = typeof rec.deviceId === 'string' ? rec.deviceId : '';
+      // Dev-only trace: which record the merge saw and when, so a cross-device
+      // conflict that lands on the wrong value can be pinned to a side.
+      try {
+        if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.merge.record', {
+          gameId: gameId, stars: stars, updatedAt: updatedAt, deviceId: deviceId,
+        });
+      } catch (_) { /* debug hook is best-effort */ }
       // Shared per-account lock with handleEdit: the read-decide-write below
       // must not interleave with a user edit's meta write.
       return store.withAccountLock(dev.account, async function () {
@@ -696,6 +703,9 @@
         }
         if (isNewer({ updatedAt: updatedAt, deviceId: deviceId }, meta) || tieDiffers) {
           const appliedMeta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: now() };
+          try {
+            if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.merge.apply', { gameId: gameId, stars: stars, hadMeta: !!meta });
+          } catch (_) { /* best-effort */ }
           await store.apply(dev.account, gameId, stars, appliedMeta);
           if (ctx && ctx.metas) ctx.metas[gameId] = appliedMeta;
           if (ctx && ctx.stars) { if (stars === 0) delete ctx.stars[gameId]; else ctx.stars[gameId] = stars; }
