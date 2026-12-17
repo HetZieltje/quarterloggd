@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.57) Quarter ratings on the sorted listing views now apply reliably.
+  A listing row could be painted before the site laid it out or before the
+  webfont glyph existed, so the first paint bailed and the row kept the
+  site's floored or over-reading width, which is why it sometimes showed no
+  quarter and sometimes the wrong display without the elbow. Rows now retry
+  on the next frames until the paint sticks, and the whole page re-scans when
+  the font set finishes loading so every row re-measures against the real
+  glyph.
 - (2.8.56) The elbow fill now reaches the when-added hover overlay on the
   profile games page, and the hover steps line up with the fill. The overlay
   could be measured before the site laid it out, so its first repaint bailed

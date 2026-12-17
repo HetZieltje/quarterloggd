@@ -2269,6 +2269,27 @@
     catch (err) { console.error(LOG, 'row game id resolution failed:', err); return null; }
   }
 
+  // v2.8.57: a listing row can be painted before the site lays it out or before
+  // the webfont glyph exists, so the first paint bails and the row keeps the
+  // site's floored/over-reading width (the intermittent "doesn't apply" / "no
+  // elbow" the user saw). Retry a bounded few frames per row until it sticks,
+  // and re-scan when the font set finishes loading so every row re-measures
+  // against the real glyph.
+  const rowRetryCount = new WeakMap();
+  function scheduleRowRetry(row, gameId) {
+    const n = rowRetryCount.get(row) || 0;
+    if (n >= 6) return;
+    rowRetryCount.set(row, n + 1);
+    requestAnimationFrame(() => {
+      if (!row.isConnected) return;
+      const v = staticRowStars.get(gameId);
+      if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.set(row, Date.now());
+    });
+  }
+  if (document.fonts && typeof document.fonts.addEventListener === 'function') {
+    document.fonts.addEventListener('loadingdone', () => { scan(); });
+  }
+
   function fixStaticRows() {
     if (!isOwnProfileSurface()) return; // never repaint other users' / community rows
     const rows = [...document.querySelectorAll('.star-ratings-static')];
@@ -2282,9 +2303,12 @@
         // null = no stored value: leave the site's own render untouched (server
         // truth). Clearing a rating zeroes rows explicitly in clearRating().
         if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.set(row, Date.now());
-        else if (v != null && !row.dataset.qsWarned) {
-          row.dataset.qsWarned = '1';
-          console.warn(LOG, 'static row for game', gameId, 'has a stored value but could not be fixed (markup?)');
+        else if (v != null) {
+          scheduleRowRetry(row, gameId);
+          if (!row.dataset.qsWarned) {
+            row.dataset.qsWarned = '1';
+            console.warn(LOG, 'static row for game', gameId, 'has a stored value but could not be fixed (markup?)');
+          }
         }
         return;
       }
@@ -2315,6 +2339,7 @@
           const stars = validStoredStars(raw);
           staticRowStars.set(gameId, stars);
           if (stars != null && bgdFixStaticRow(row, stars)) recentlyFixedRows.set(row, Date.now());
+          else if (stars != null) scheduleRowRetry(row, gameId);
         });
       });
     } catch (_) { /* storage unavailable: leave server truth */ }
