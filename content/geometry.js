@@ -412,6 +412,19 @@
     // layout grid as pinnedW below, so the width-clip and clip-path paths
     // land on one grid instead of differing by a 2dp rounding residue.
     let widthPx, clipPx;
+    // v2.8.60: the quarter steps need the glyph's area curve, which needs the
+    // webfont. A paint that lands before the font set settles is wrong in one of
+    // two ways: the curve is null (the private-use star renders blank, so the
+    // painter falls back to a plain width fraction) or the curve was measured
+    // off the fallback glyph and describes the wrong shape. Both are "painted
+    // before the glyph was real", and both survived on the sorted views because
+    // the paint counted as success and was never re-queued. Mark the row whenever
+    // the paint landed before the font set settled so the caller re-invokes the
+    // painter once the glyph is real; the mark clears on the next paint that
+    // lands the real clip. Whole-star and zero rows never need the curve, so
+    // they clear it too.
+    const fontsSettled = !(document.fonts && document.fonts.status && document.fonts.status !== 'loaded');
+    let stopgap = false;
     if (v <= 0) {
       widthPx = '0px';
       clipPx = '';
@@ -434,9 +447,13 @@
         const pinnedW = Math.max(0, Math.ceil(fullW * 64) / 64);
         widthPx = pinnedW + 'px';
         clipPx = 'inset(0px ' + Math.max(0, tr.left + pinnedW - edge).toFixed(4) + 'px 0px 0px)';
+        // A curve measured while the font set was still loading describes the
+        // fallback glyph, not the star the page is about to paint.
+        if (!fontsSettled) stopgap = true;
       } else {
         widthPx = (Math.ceil(Math.max(0, rects[k].left + frac * rects[k].width - tr.left + borderR) * 64) / 64) + 'px';
         clipPx = '';
+        stopgap = true;
       }
     } else {
       // frac === 0 (whole stars): boundary at the partial star's left edge;
@@ -451,6 +468,7 @@
     // original width and clip-path so restoreStaticRow can put the site back.
     if (top.style.width !== widthPx) setStyle(top, 'width', widthPx);
     if ((top.style.clipPath || '') !== clipPx) setStyle(top, 'clipPath', clipPx);
+    rowEl.__qsGeomStopgap = stopgap;
     return true;
   }
 
@@ -461,6 +479,7 @@
   // writes.
   function restoreStaticRow(rowEl) {
     if (!rowEl) return;
+    rowEl.__qsGeomStopgap = false;
     const top = rowEl.querySelector('.stars-top');
     const els = top ? [top, ...top.querySelectorAll('.star')] : [];
     els.forEach(el => {

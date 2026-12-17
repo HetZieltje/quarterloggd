@@ -2286,8 +2286,43 @@
       if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.set(row, Date.now());
     });
   }
+  // v2.8.60: a row painted before the webfont settled shows the stopgap (plain
+  // width fraction, no elbow clip) and the painter marks it. That paint counts
+  // as success, so the row was never queued for a retry and the stopgap simply
+  // survived the font load (the user-rated sorted view filling to the wrong
+  // edge on some rows and not others). Re-invoke the painter on a backoff that
+  // spans the font-load window until the mark clears, i.e. until the real clip
+  // lands. Timer-driven, not scan-driven, so it fires even on a page that goes
+  // quiet after load. Bounded per row.
+  const stopgapRetryCount = new WeakMap();
+  function scheduleStopgapRetry(row, gameId) {
+    const n = stopgapRetryCount.get(row) || 0;
+    if (n >= 24) return;
+    stopgapRetryCount.set(row, n + 1);
+    const delay = n < 6 ? 60 * (n + 1) : (n < 12 ? 400 : 900);
+    setTimeout(() => {
+      if (!row.isConnected) return;
+      if (!row.__qsGeomStopgap) return; // real clip already landed
+      const v = staticRowStars.get(gameId);
+      if (v == null) return;
+      bgdFixStaticRow(row, v);
+      if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
+    }, delay);
+  }
+  // Repaint every marked row at once (font-load path), so the stopgap is
+  // replaced the instant the glyph is measurable instead of waiting for the
+  // next backoff tick.
+  function repaintStopgapRows() {
+    document.querySelectorAll('.star-ratings-static').forEach(row => {
+      if (!row.__qsGeomStopgap) return;
+      const gameId = rowGameId(row);
+      if (gameId == null) return;
+      const v = staticRowStars.get(gameId);
+      if (v != null) bgdFixStaticRow(row, v);
+    });
+  }
   if (document.fonts && typeof document.fonts.addEventListener === 'function') {
-    document.fonts.addEventListener('loadingdone', () => { scan(); });
+    document.fonts.addEventListener('loadingdone', () => { scan(); repaintStopgapRows(); });
   }
 
   function fixStaticRows() {
@@ -2302,8 +2337,10 @@
         const v = staticRowStars.get(gameId);
         // null = no stored value: leave the site's own render untouched (server
         // truth). Clearing a rating zeroes rows explicitly in clearRating().
-        if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.set(row, Date.now());
-        else if (v != null) {
+        if (v != null && bgdFixStaticRow(row, v)) {
+          recentlyFixedRows.set(row, Date.now());
+          if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
+        } else if (v != null) {
           scheduleRowRetry(row, gameId);
           if (!row.dataset.qsWarned) {
             row.dataset.qsWarned = '1';
@@ -2338,8 +2375,10 @@
           const raw = items ? items[starsKey(gameId)] : null;
           const stars = validStoredStars(raw);
           staticRowStars.set(gameId, stars);
-          if (stars != null && bgdFixStaticRow(row, stars)) recentlyFixedRows.set(row, Date.now());
-          else if (stars != null) scheduleRowRetry(row, gameId);
+          if (stars != null && bgdFixStaticRow(row, stars)) {
+            recentlyFixedRows.set(row, Date.now());
+            if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
+          } else if (stars != null) scheduleRowRetry(row, gameId);
         });
       });
     } catch (_) { /* storage unavailable: leave server truth */ }

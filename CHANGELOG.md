@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.60) The quarter fill no longer sticks on the wrong edge on some rows
+  and not others. A row painted before the star webfont finished loading was
+  given a plain width fill instead of the elbow clip, and that paint counted
+  as finished, so nothing ever redid it on the real elbow. Rows now carry a
+  mark while they show that early fill and are repainted the moment the glyph
+  is real, so every quarter and three-quarter stops on the elbow.
 - (2.8.59) The quarter fill no longer moves with the zoom level. The fill
   edge is measured from a raster of the star glyph, and the browser
   rasterizes that glyph at the font size times the zoom scale, so at other
