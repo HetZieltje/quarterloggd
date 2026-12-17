@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.44) Sync now only checks the server while a Backloggd tab is open.
+  While a tab is open it pulls every minute, and the moment you open the first
+  tab it pulls right away so the page shows the newest values without waiting.
+  When the last Backloggd tab closes, the checking stops; opening a tab again
+  or restarting the browser starts it again. Ratings you make with no tab open
+  still upload, because those uploads follow your edits rather than the timer.
 - (2.8.43) The post-connect cleanup block is a clean single column: the message
   on its own line and the Delete list button beneath it as a real button. The
   redundant "Open the list" deep link is gone for the list flow (the delete

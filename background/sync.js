@@ -40,7 +40,14 @@
   // records; the merge is idempotent (clamped LWW).
   const CLOCK_SKEW_MS = 5 * 60 * 1000;
   const PULL_ALARM = 'qs2-pull';
-  const PULL_PERIOD_MINUTES = 5;
+  const PULL_PERIOD_MINUTES = 1;
+  // Tab-scoped polling (v2.8.44): the periodic pull alarm is armed only while at
+  // least one Backloggd tab is open, disarmed when the last one closes, and a
+  // pull fires immediately on the first open. These are the URL patterns that
+  // count as a Backloggd tab (the same matches the content scripts use).
+  const BACKLOGGD_TAB_URLS = ['https://backloggd.com/*', 'https://www.backloggd.com/*'];
+  // Coalesce the burst of tabs events a single open/close fires into one reconcile.
+  const TAB_RECONCILE_DEBOUNCE_MS = 400;
   // One-shot alarm shadowing the in-memory retry timers: MV3 terminates the
   // service worker and loses setTimeout, leaving durable queue retryAt
   // entries with nothing to honor them until the next pull alarm.
@@ -193,6 +200,11 @@
     let debounceTimer = null;
     let retryTimerPull = null;
     let retryTimerPush = null;
+    // Tab-scoped polling state. lastBackloggdCount is the previous open-Backloggd
+    // tab count; -1 means "unknown yet" so the first reconcile after a service
+    // worker start is never mistaken for a fresh open and double-pulls.
+    let lastBackloggdCount = -1;
+    let tabsReconcileTimer = null;
     // Pull and push keep independent backoff counters: a successful push must
     // not reset a failing pull's backoff (or the reverse).
     const attempts = { pull: 0, push: 0 };
@@ -327,6 +339,54 @@
       chromeApi.alarms.clear(PULL_ALARM);
     }
 
+    // ---- tab-scoped polling ---------------------------------------------
+    // Count the open Backloggd tabs. Returns null when the tabs API is missing
+    // or the query fails, so the caller can fall back to the old always-arm
+    // behavior instead of silently stopping all polling.
+    async function backloggdTabCount() {
+      if (!chromeApi || !chromeApi.tabs || typeof chromeApi.tabs.query !== 'function') return null;
+      try {
+        const tabs = await chromeApi.tabs.query({ url: BACKLOGGD_TAB_URLS });
+        return Array.isArray(tabs) ? tabs.length : null;
+      } catch (_) { return null; }
+    }
+
+    // Reconcile the periodic pull alarm with the tab scope. Arm it only while
+    // sync is on AND a Backloggd tab is open; disarm when the last one closes.
+    // On the 0 -> many transition (the alarm was not armed and a tab just
+    // opened) also pull immediately, so the page that just opened shows the
+    // newest values instead of waiting up to a minute. immediateOnOpen:false is
+    // used by the enable/refresh/start paths, which already pull and must not
+    // double it.
+    async function syncPullAlarm(opts) {
+      const immediateOnOpen = !opts || opts.immediateOnOpen !== false;
+      let settings = null;
+      try { settings = await store.getSettings(); } catch (_) { settings = null; }
+      const syncOn = !!(settings && settings.storageMode === 'sync');
+      if (!syncOn) { clearAlarm(); return; }
+      const count = await backloggdTabCount();
+      if (count === 0) { lastBackloggdCount = 0; clearAlarm(); return; }
+      if (count === null) { ensureAlarm(); return; } // tabs unknown: keep old behavior
+      const opened = lastBackloggdCount === 0;
+      lastBackloggdCount = count;
+      ensureAlarm();
+      if (opened && immediateOnOpen) {
+        await pull().catch(function (err) { return recordError(err, 'pull_failed'); });
+        scheduleDrain(0);
+      }
+    }
+
+    // Debounced entry point for tabs events. A single open/close fires several
+    // tabs events; coalescing them into one reconcile avoids redundant queries
+    // and keeps the immediate pull from firing more than once per transition.
+    function handleTabsChanged() {
+      if (tabsReconcileTimer) clearTimer(tabsReconcileTimer);
+      tabsReconcileTimer = setTimer(function () {
+        tabsReconcileTimer = null;
+        syncPullAlarm({ immediateOnOpen: true }).catch(function () {});
+      }, TAB_RECONCILE_DEBOUNCE_MS);
+    }
+
     /* --------------- durable retry wake-up (RETRY_ALARM) ---------------- */
 
     // alarms.get with both Chrome shapes (promise and callback); null when
@@ -441,7 +501,7 @@
     async function refreshMode() {
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') { disableSync(); return; }
-      ensureAlarm();
+      await syncPullAlarm({ immediateOnOpen: false });
       setState(await deriveState());
     }
 
@@ -458,7 +518,7 @@
     async function enableSync() {
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') { disableSync(); return; }
-      ensureAlarm();
+      await syncPullAlarm({ immediateOnOpen: false });
       const elig = await eligibleDevices();
       const session = elig.session;
       if (session && !session.signedIn) { setState('signed_out'); return; }
@@ -492,7 +552,7 @@
     async function start() {
       const settings = await store.getSettings();
       if (settings.storageMode !== 'sync') { setState('disabled'); return; }
-      ensureAlarm();
+      await syncPullAlarm({ immediateOnOpen: false });
       const elig = await eligibleDevices();
       const devices = elig.devices;
       const session = elig.session;
@@ -1476,6 +1536,8 @@
       refreshState: refreshState,
       handleStorageChanged: handleStorageChanged,
       handleAlarm: handleAlarm,
+      syncPullAlarm: syncPullAlarm,
+      handleTabsChanged: handleTabsChanged,
       onSessionChanged: onSessionChanged,
       pull: pull,
       drain: drain,

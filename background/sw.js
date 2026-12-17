@@ -1238,6 +1238,30 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   }
   refreshSessionFromOpenTabs();
 
+  // Tab-scoped polling (2.8.44): the periodic pull alarm lives only while a
+  // Backloggd tab is open. Every tabs event funnels into the engine's
+  // debounced reconcile, and the wake re-check below re-establishes the tab
+  // count so the first open after a worker wake still pulls immediately.
+  if (chrome.tabs) {
+    if (chrome.tabs.onCreated) {
+      chrome.tabs.onCreated.addListener(function () { engine.handleTabsChanged(); });
+    }
+    if (chrome.tabs.onRemoved) {
+      chrome.tabs.onRemoved.addListener(function () { engine.handleTabsChanged(); });
+    }
+    if (chrome.tabs.onReplaced) {
+      chrome.tabs.onReplaced.addListener(function () { engine.handleTabsChanged(); });
+    }
+    if (chrome.tabs.onUpdated) {
+      chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
+        // Only a navigation can move a tab into or out of the Backloggd
+        // scope; progress and status churn must not wake the reconcile.
+        if (changeInfo && changeInfo.url) engine.handleTabsChanged();
+      });
+    }
+  }
+  engine.syncPullAlarm({ immediateOnOpen: false }).catch(function () {});
+
   // The 2.1-2.2 bio verify marker has no reader since autobind was deleted
   // (2.5.13): delete any lingering copy at startup so it is never carried
   // forward. remove() is a no-op when the key is absent.
