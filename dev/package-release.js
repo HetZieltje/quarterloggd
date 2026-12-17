@@ -205,7 +205,7 @@ function printSummary(releaseDir, version) {
 // Optional zip: only when PowerShell's Compress-Archive is reachable, and a
 // failure never fails the release (the folder is the deliverable).
 function tryZip(releaseDir, version) {
-  const zipPath = path.join(RELEASE_ROOT, `bgd-qs-v${version}.zip`);
+  const zipPath = path.join(RELEASE_ROOT, `quarterloggd-${version}.zip`);
   const quote = (value) => `'${value.replace(/'/g, "''")}'`;
   const powershell = (command) => spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8' });
 
@@ -225,15 +225,13 @@ function tryZip(releaseDir, version) {
     if (fs.existsSync(zipPath)) fs.rmSync(zipPath, { force: true });
     return;
   }
-  console.log(`zip: release/bgd-qs-v${version}.zip  ${fs.statSync(zipPath).size} bytes`);
+  console.log(`zip: release/quarterloggd-${version}.zip  ${fs.statSync(zipPath).size} bytes`);
 }
 
 // Prune every release older than the one just built so the disk only ever
-// holds the current version. Removes the other release/v<version>/ trees,
-// their release/bgd-qs-v<version>.zip files, and the older
-// dist/quarterloggd-<version>.zip store copies. The version just built, and
-// its dist copy when present, are kept. The unpacked dist/quarterloggd/
-// folder is not versioned and is never touched here.
+// holds the current version. Removes the other release/v<version>/ trees and
+// their release/quarterloggd-<version>.zip store zips. The version just
+// built and its zip are kept.
 function pruneOldReleases(version) {
   const removed = [];
   if (fs.existsSync(RELEASE_ROOT)) {
@@ -241,18 +239,9 @@ function pruneOldReleases(version) {
       if (entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name) && entry.name !== 'v' + version) {
         fs.rmSync(path.join(RELEASE_ROOT, entry.name), { recursive: true, force: true });
         removed.push('release/' + entry.name + '/');
-      } else if (entry.isFile() && /^bgd-qs-v\d+\.\d+\.\d+\.zip$/.test(entry.name) && entry.name !== 'bgd-qs-v' + version + '.zip') {
+      } else if (entry.isFile() && /^quarterloggd-\d+\.\d+\.\d+\.zip$/.test(entry.name) && entry.name !== 'quarterloggd-' + version + '.zip') {
         fs.rmSync(path.join(RELEASE_ROOT, entry.name), { force: true });
         removed.push('release/' + entry.name);
-      }
-    }
-  }
-  const distRoot = path.join(ROOT, 'dist');
-  if (fs.existsSync(distRoot)) {
-    for (const entry of fs.readdirSync(distRoot, { withFileTypes: true })) {
-      if (entry.isFile() && /^quarterloggd-\d+\.\d+\.\d+\.zip$/.test(entry.name) && entry.name !== 'quarterloggd-' + version + '.zip') {
-        fs.rmSync(path.join(distRoot, entry.name), { force: true });
-        removed.push('dist/' + entry.name);
       }
     }
   }

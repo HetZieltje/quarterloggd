@@ -1,5 +1,4 @@
 node_modules/
-dist/
 test/.fixtures/
 # Built test mirror (node test/bgd-make-test-ext.js) - never commit it.
 test/extension-test/
