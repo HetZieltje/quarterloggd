@@ -174,10 +174,10 @@
   // script can persist the exact quarter the site accepted. Two channels: the
   // fetch/XHR wrappers below and a submit capture in the content script. The
   // stamp is a one-shot DOM attribute that the content script removes.
-  // TIMING LIMIT: this runs at document_idle in MAIN. A site bundle that
-  // captured fetch at parse time bypasses the wrap below - nothing a
-  // document_idle script can undo. Fallback is the own-profile.js submit
-  // listener. Full coverage needs run_at document_start (manifest, not owned here).
+  // TIMING: the manifest runs this file at document_start in MAIN, so the
+  // wraps below are installed before any page script captures fetch/XHR.
+  // The own-profile.js submit listener remains as a fallback for saves that
+  // bypass both channels.
   (function () {
     if (window.__bgdQSLogObserver) return;
     window.__bgdQSLogObserver = true;

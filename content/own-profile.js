@@ -196,10 +196,11 @@
   }
 
   function accountKey() {
-    // v1.7.6: encodeURIComponent is injective over distinct usernames
-    // ('ExampleName' -> 'J%C3%BCrgen' vs 'ExampleName'), unlike character replacement,
-    // which mapped distinct accounts onto one storage scope. Plain names are
-    // unchanged ('TestUser'), so existing scopes need no migration.
+    // v1.7.6: encodeURIComponent is injective over distinct usernames (two
+    // names differing only by accents encode to distinct keys), unlike
+    // character replacement, which mapped distinct accounts onto one storage
+    // scope. Plain ASCII names are unchanged, so existing scopes need no
+    // migration.
     // v1.8.1: retry until the nav provides the username (never cache a miss).
     // v2.6 spike: a resolved alias sid wins over a stale cached accountScope
     // (a Turbo-restored cache must not outlive a newer alias).
@@ -2156,6 +2157,8 @@
       if (!siteLook && fixTipPopper(box)) return; // gate passed: exact quarter
       const cur = parseFloat(ref.getAttribute('data-rating'));
       const top = row.querySelector('.stars-top');
+      const geom = window.__bgdQSGeometry;
+      if (geom && typeof geom.restoreStaticRow === 'function') geom.restoreStaticRow(row);
       if (top && Number.isFinite(cur) && cur > 0) top.style.width = (cur * 10) + '%';
       // Undo the 2.6.4 fractional clip-path so the restored site width is the
       // only clip again (the exact-quarter paint had pinned the width to the
@@ -4022,23 +4025,44 @@
   // reqId in case both channels deliver.
   const handledBridgeReq = new Set();
   const bridgeReqNonces = new Map();
+  // Ops the handler actually answers. Anything else is never recorded, so a
+  // page spamming unknown ops cannot grow the dedup state.
+  const BRIDGE_OPS = new Set([
+    'submit', 'clear', 'storageGet', 'storageSet', 'storageRemove',
+    'all', 'scope', 'scan', 'initGame',
+  ]);
+  // Bounded FIFO for the dedup state. The dedup only has to cover the
+  // two-channel delivery race for one request (milliseconds) plus any late
+  // cancel; the cap is far beyond any burst, and an evicted id can no longer
+  // receive a duplicate or a cancel that still matters.
+  const BRIDGE_DEDUP_CAP = 1024;
+  function rememberBridgeReq(rid, nonce) {
+    handledBridgeReq.add(rid);
+    bridgeReqNonces.set(rid, nonce);
+    while (handledBridgeReq.size > BRIDGE_DEDUP_CAP) {
+      const oldest = handledBridgeReq.values().next().value;
+      handledBridgeReq.delete(oldest);
+      bridgeReqNonces.delete(oldest);
+    }
+  }
   function handleBridgeRequest(d) {
     if (!d || d.__bgdQSReq !== true) return;
+    // Validate before recording: protocol, bounded numeric id, known op.
+    if (d.proto !== BRIDGE_PROTOCOL) return;
     const rid = String(d.reqId);
-    if (!/^\d+$/.test(rid)) return;
+    if (!/^\d{1,18}$/.test(rid)) return;
     // v1.11.7: a cancel is a LATE notice for a reqId we already handled - route
     // it before dedupe only when its protocol and nonce match that request.
     if (d.op === 'cancel') {
-      if (d.proto !== BRIDGE_PROTOCOL || typeof d.nonce !== 'string' || !d.nonce ||
+      if (typeof d.nonce !== 'string' || !d.nonce ||
           bridgeReqNonces.get(rid) !== d.nonce) return;
       cancelledReqIds.set(rid, Date.now()); // never prune: forgetting reopens the late-restamp window
       try { document.documentElement.removeAttribute('data-qs-resp-' + rid); } catch (_) {}
       return;
     }
+    if (!BRIDGE_OPS.has(d.op)) return;
     if (handledBridgeReq.has(rid)) return;
-    handledBridgeReq.add(rid);
-    bridgeReqNonces.set(rid, typeof d.nonce === 'string' ? d.nonce : null);
-    // Never prune: a pruned id would let a very late duplicate replay a harness-only mutating op.
+    rememberBridgeReq(rid, typeof d.nonce === 'string' ? d.nonce : null);
     const { op, gameId } = d;
     // Both request channels are page-writable, so mutating/storage ops exist
     // only in the local harness (non-Backloggd host); the real site gets none.

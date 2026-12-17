@@ -148,11 +148,12 @@
     } catch (_) { /* extension context gone (reload/update) */ }
   }
 
-  // Own-profile-surface gate (audit scope note, CONFIRMED live on /u/TestUser/
-  // 2026-12-07: his profile renders 8 .star-ratings-static rows that resolve via
-  // the single-card scope walk to game ids — had the logged-in user also rated
-  // any of those games, fixStaticRows would repaint HIS rating display with OUR
-  // stored value). Product rule: community/other-user displays stay untouched.
+  // Own-profile-surface gate (audit scope note, CONFIRMED live on a foreign
+  // profile 2026-12-07: that profile renders 8 .star-ratings-static rows that
+  // resolve via the single-card scope walk to game ids — had the logged-in user
+  // also rated any of those games, fixStaticRows would repaint their rating
+  // display with OUR stored value). Product rule: community/other-user displays
+  // stay untouched.
   // Only /u/<self>/... pages are guaranteed own-rating surfaces; everything else
   // (other profiles, game pages, feeds) keeps server truth for static rows.
   // The non-backloggd escape hatch exists solely for the local test harness —

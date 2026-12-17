@@ -97,6 +97,11 @@
   // never piles dead roots up behind the live one.
   function removeNativeTip(root) {
     if (root.__qsTimer) { clearTimeout(root.__qsTimer); root.__qsTimer = 0; }
+    const ref = root.__qsRef;
+    if (ref && ref.getAttribute && ref.getAttribute('aria-describedby') === root.id) {
+      ref.removeAttribute('aria-describedby');
+    }
+    root.__qsRef = null;
     if (root.parentNode) root.parentNode.removeChild(root);
   }
 
@@ -434,8 +439,8 @@
     if (hostEl) {
       hideNativeTip(false);
       const orig = hostEl.__qsOriginalCols;
-      orig.forEach(c => { if (c.parentElement !== hostEl) hostEl.insertBefore(c, hostEl.firstChild); });
       [...hostEl.children].forEach(c => { if (orig.indexOf(c) === -1) c.remove(); });
+      orig.forEach(c => hostEl.appendChild(c));
       delete hostEl.__qsOriginalCols;
     }
     restoreAxis(axisRow);

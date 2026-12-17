@@ -221,6 +221,10 @@
     // Measure everything first, then write (the paintWidget pattern): every
     // pin width is read here so the pin loop below performs no
     // read-after-write layout flushes per span.
+    const topRect = top.getBoundingClientRect();
+    if (topRect.width <= 0) return false;
+    const topRects = topSpans.map(s => s.getBoundingClientRect());
+    if (topRects.some(r => r.width <= 0)) return false;
     const baseWidths = baseSpans.map(s => s.getBoundingClientRect().width);
     if (baseWidths.some(w => w <= 0)) return false;
     // Force border-box so the width we compute below maps 1:1 onto the clip box
@@ -242,7 +246,10 @@
     // re-zero a span — this only fires when the clip layer itself is
     // unpaintable (e.g. display:none), and the next pass retries it then.
     const rects = topSpans.map(s => s.getBoundingClientRect());
-    if (!rects.length || rects.some(r => r.width <= 0)) return false;
+    if (!rects.length || rects.some(r => r.width <= 0)) {
+      restoreStaticRow(rowEl);
+      return false;
+    }
     const frac = Math.max(0, Math.min(1, v - k));
     // CLIP ORIGIN: .stars-top clips at its padding box (overflow), and with the
     // border-box width set above the visible right edge sits at topRect.left + W

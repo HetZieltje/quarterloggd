@@ -41,6 +41,7 @@
     'invalid_username',
     'no_pending_challenge',
     'challenge_expired',
+    'challenge_superseded',
     'rate_limited',
     'username_changed',
     'unknown_type',
@@ -74,6 +75,7 @@
     if (code === 'user_cap') return 'This account has reached the sync server limit. Wait a moment, then try again.';
     if (code === 'invalid_stars') return 'One of the ratings could not be sent. Reload the extension and try again.';
     if (code === 'challenge_expired' || code === 'no_pending_challenge') return 'This code has expired or was already used. Get a new code and try again.';
+    if (code === 'challenge_superseded') return 'This code was replaced by a newer one. Get a new code and try again.';
     if (code === 'invalid_token') return 'That code is not valid. Get a new code and try again.';
     if (code === 'invalid_username') return 'Enter a valid Backloggd username (letters, numbers, underscore or hyphen, up to 32 characters).';
     if (code === 'username_changed') return 'The username changed during the check. Enter your current username and get a new code.';
@@ -100,7 +102,6 @@
    * never render as "undefined".
    */
   function statusText(stage, info) {
-    var i = info || {};
     switch (stage) {
       case 'checking': return 'Checking Backloggd...';
       case 'polling': return 'Looking for your list on Backloggd...';

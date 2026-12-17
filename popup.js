@@ -872,8 +872,8 @@
       showMsg(true, 'Code copied. Paste it as the title of a new public list.');
     };
     var fail = function () {
-      // Fallback for clipboard API restrictions: select the text (and try the
-      // deprecated exec path once) instead of failing silently.
+      // Fallback for clipboard API restrictions: select the text and try the
+      // legacy copy command once.
       try {
         var range = document.createRange();
         range.selectNodeContents(els.token);
@@ -1034,9 +1034,6 @@
         els.share.checked ? 'Other players can see your ratings.' : 'Other players cannot see your ratings.',
         { keptLocally: true });
     });
-    els.showOthers.addEventListener('change', function () {
-      els.showOthers.setAttribute('aria-checked', els.showOthers.checked ? 'true' : 'false');
-    });
     [els.share, els.showOthers].forEach(function (control) {
       control.addEventListener('keydown', function (event) {
         if (event.key === 'Enter') {
@@ -1086,6 +1083,7 @@
       }));
     });
     els.showOthers.addEventListener('change', function () {
+      els.showOthers.setAttribute('aria-checked', els.showOthers.checked ? 'true' : 'false');
       saveSetting({ showOthers: els.showOthers.checked },
         els.showOthers.checked ? 'Showing other players ratings.' : 'Not showing other players ratings.');
     });

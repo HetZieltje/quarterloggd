@@ -415,6 +415,12 @@
       return { ok: false, error: 'invalid_pow_challenge' };
     }
     const difficulty = Number(challenge.difficulty) || 0;
+    if (challenge.randomData.length > (powApi && powApi.MAX_RANDOM_DATA_LENGTH
+      ? powApi.MAX_RANDOM_DATA_LENGTH : 512) ||
+        difficulty < 1 || difficulty > (powApi && powApi.MAX_DIFFICULTY
+          ? powApi.MAX_DIFFICULTY : 6)) {
+      return { ok: false, error: 'invalid_pow_challenge' };
+    }
     const nextPow = {
       id: challenge.id,
       randomData: challenge.randomData,
@@ -451,8 +457,10 @@
     if (powSolving) return { ok: false, error: 'pow_busy' };
     const randomData = msg && typeof msg.randomData === 'string' ? msg.randomData : '';
     const difficulty = msg && Number(msg.difficulty);
-    if (!randomData || randomData.length > 4096) return { ok: false, error: 'invalid_pow_challenge' };
-    if (!Number.isFinite(difficulty) || difficulty < 1 || difficulty > 32) {
+    const maxRandomDataLength = powApi.MAX_RANDOM_DATA_LENGTH || 512;
+    const maxDifficulty = powApi.MAX_DIFFICULTY || 6;
+    if (!randomData || randomData.length > maxRandomDataLength) return { ok: false, error: 'invalid_pow_challenge' };
+    if (!Number.isFinite(difficulty) || difficulty < 1 || difficulty > maxDifficulty) {
       return { ok: false, error: 'invalid_pow_challenge' };
     }
     // Only solve a challenge persisted by verifyPowBegin; a missing or stale

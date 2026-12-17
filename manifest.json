@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Quarterloggd",
-  "version": "2.8.39",
+  "version": "2.8.40",
   "minimum_chrome_version": "111",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": [
@@ -31,7 +31,7 @@
       "js": [
         "content/bridge-main.js"
       ],
-      "run_at": "document_idle",
+      "run_at": "document_start",
       "world": "MAIN"
     },
     {
@@ -62,10 +62,6 @@
   },
   "host_permissions": [
     "https://*.workers.dev/*",
-    "http://localhost/*",
-    "https://localhost/*",
-    "http://127.0.0.1/*",
-    "https://127.0.0.1/*",
     "https://backloggd.com/*",
     "https://www.backloggd.com/*"
   ]

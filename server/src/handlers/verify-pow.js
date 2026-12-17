@@ -53,7 +53,7 @@ import {
 
 const POW_RESPONSE_RE = /^[0-9a-f]{64}$/;
 const POW_NONCE_RE = /^\d{1,20}$/;
-const MAX_POW_DIFFICULTY = 32;
+const MAX_POW_DIFFICULTY = 6;
 
 /** The pinned target page for a carrier (always worker-chosen). */
 function targetUrlFor(env, carrier, usernameKey, token) {
@@ -280,7 +280,7 @@ export async function handleVerifyPowComplete(request, env, now) {
   // means it was already redeemed (double submit). Spent only AFTER the
   // binding pre-check and budget so those rejections never burn the solve.
   const spent = await db
-    .prepare('UPDATE verify_challenges SET pow_spent = 1 WHERE token = ? AND pow_spent IS NULL')
+    .prepare('UPDATE verify_challenges SET pow_spent = 1 WHERE token = ? AND used_at IS NULL AND pow_spent IS NULL')
     .bind(token)
     .run();
   if (!spent.meta || spent.meta.changes === 0) {

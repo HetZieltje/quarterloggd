@@ -559,7 +559,12 @@
             const dead = ids.filter(function (id) { return isDeadEntry(q[id]); });
             dead.forEach(function (id) { delete q[id]; });
             if (dead.length) await set({ [queueKey(account)]: q });
-            return { ok: false, reason: 'queue_full', size: live };
+            const liveAfterEviction = Object.keys(q).filter(function (id) {
+              return !isDeadEntry(q[id]);
+            }).length;
+            if (liveAfterEviction >= cap) {
+              return { ok: false, reason: 'queue_full', size: liveAfterEviction };
+            }
           }
           let need = ids.length - cap + 1;
           for (const id of ids) {

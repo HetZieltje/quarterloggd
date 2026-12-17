@@ -101,7 +101,7 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
     return jsonError('invalid_cursor', request, env, 400);
   }
 
-  const where = ['user_id = ?'];
+  const where = ['user_id = ?', 'stars != 0'];
   const queryParams = [target.id];
   if (cursor) {
     where.push('game_id > ?');

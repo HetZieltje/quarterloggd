@@ -2,6 +2,23 @@
 
 ### Changed
 
+- (2.8.40) Release hardening pass. The MAIN-world bridge now loads at
+  document_start, so its fetch/XHR log-save observers are installed before any
+  site script runs instead of at document_idle. Security audit fixes: the
+  bridge request dedup state is bounded and only records validated protocol,
+  bounded ids and known ops, so page spam can no longer grow it without bound;
+  the release build no longer grants loopback host permissions (the test
+  mirror adds them back for development); the connect wizard treats a
+  superseded code as terminal and shows plain wording for it. Bug fixes: the
+  static-row geometry pin restores pinned styles when post-write measurement
+  fails; tooltip removal clears aria-describedby and the tooltip references;
+  undo restores the native histogram columns in their original order; the
+  saved static-row geometry is restored before undoing an open tooltip; the
+  sync queue no longer reports queue_full after evicting dead entries; the
+  service worker validates PoW challenges against the solver's real limits;
+  the server caps PoW difficulty and requires the challenge to remain unused
+  before spending it; public ratings reads exclude tombstones. Personal
+  information (sandbox account name, real name) removed from shipping files.
 - (2.8.39) Toggling show-others off no longer flattens a foreign histogram that
   was never painted. The undo now only puts the site's saved native columns back
   when the treatment actually saved them; when nothing was ever painted the
