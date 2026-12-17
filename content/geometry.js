@@ -187,6 +187,15 @@
   // correction would be meaningless. starLeft is the partial star's glyph
   // origin; its subpixel phase (frac of starLeft) drives the phase term.
   function pageEdgeForFrac(curve, frac, starLeft, cellWidth, size) {
+    // The half step is the symmetric case and needs no area-curve clip: the
+    // fill must end on the glyph's vertical centre line (the star's top
+    // point), exactly what the site's native half star shows. The area curve's
+    // 50% column sits a touch right of that line on the rendered glyph and
+    // read as an overfilled half (user-reported 2026-12-17), so the half step
+    // clips at the geometric centre and skips the curve and the correction.
+    // Whole and quarter steps are unaffected: whole stars already use the
+    // integer width-clip and .25/.75 keep the area-curve clip.
+    if (frac === 0.5) return starLeft + cellWidth / 2;
     const ideal = clipOffsetForFrac(curve, frac, cellWidth);
     if (!(frac > 0 && frac < 1)) return starLeft + ideal;
     const phase = starLeft - Math.floor(starLeft);

@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.49) A half star now ends on the star's centre line. The half-step fill
+  used to be cut by the area curve, whose half column sits a touch right of the
+  star's top point, so the half read heavy. It now clips at the glyph's vertical
+  centre, the same clean half the site shows natively, and only the quarter
+  steps (.25 and .75) still use the area curve. Whole stars are unchanged.
 - (2.8.48) A half star now fills to exactly half. The pink fill on a half-rated
   star used to run a touch past the middle, reading about 52% of the star
   instead of 50%. The fill edge is now placed at the star's true centre for the
