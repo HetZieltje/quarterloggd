@@ -1121,6 +1121,9 @@
               return { gameId: gameId, stars: e.stars, updatedAt: e.updatedAt, deviceId: e.deviceId };
             });
             setState('pushing');
+            try {
+              if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.drain.batch', batch);
+            } catch (_) { /* best-effort */ }
             const res = await signedRequest(dev, 'POST', '/v1/ratings', { ratings: batch });
             if (!res.ok) {
               if (isRevokedAuth(res)) {
