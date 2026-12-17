@@ -66,6 +66,7 @@
     cleanup: $('pp-cleanup'),
     cleanupText: $('pp-cleanup-text'),
     cleanupLink: $('pp-cleanup-link'),
+    cleanupDelete: $('pp-cleanup-delete'),
     shareRow: $('pp-share-row'),
     share: $('pp-share'),
     showOthers: $('pp-show-others'),
@@ -551,14 +552,18 @@
   function onRunSuccess(res, kind) {
     run.phase = 'success';
     var username = (res && res.username) || state.pendingUsername || '';
+    // The challenge code doubles as the list slug; keep it for the cleanup link
+    // before the pending state is cleared.
+    var code = run.token || state.pendingToken || (res && res.token) || '';
     state.pendingToken = null;
     state.pendingUsername = null;
     state.pendingExpiresAt = 0;
     state.wizardOpen = false;
     setLiveStatus('', false);
-    showMsg(true, 'Sync is on for ' + username + '. You can delete the list now.');
-    showCleanup(kind, username);
-    els.msg.focus();
+    // One post-connect message, not two: the cleanup block carries the account
+    // name, the deep link to the list and the delete action.
+    showCleanup(kind, username, code);
+    if (els.cleanupLink) els.cleanupLink.focus();
     send({ type: 'qs2_setSettings', patch: { storageMode: 'sync' } }).then(function (setRes) {
       if (!setRes.ok) {
         var text = friendly(setRes.error) || 'Sync could not be turned on. Try again.';
@@ -579,17 +584,59 @@
   // Post-success hint: the carrier has served its purpose and can be removed
   // (deep link included). Session-scoped: it reappears only after a connect
   // in this popup lifetime.
-  function showCleanup(kind, username) {
+  function showCleanup(kind, username, code) {
+    var slug = (code || '').toLowerCase();
     if (kind === 'bio') {
-      els.cleanupText.textContent = 'Sync is set up. You can remove the code from your profile now.';
+      els.cleanupText.textContent = 'Sync is on for ' + username + '. You can remove the code from your profile now.';
       els.cleanupLink.textContent = 'Open profile settings';
       els.cleanupLink.href = SETTINGS_URL;
+      els.cleanupDelete.classList.add('hidden');
     } else {
-      els.cleanupText.textContent = 'Sync is set up. You can delete the list now.';
-      els.cleanupLink.textContent = 'Open my lists';
-      els.cleanupLink.href = 'https://backloggd.com/u/' + encodeURIComponent(username || '') + '/lists';
+      els.cleanupText.textContent = 'Sync is on for ' + username + '. You can delete the list now.';
+      els.cleanupLink.textContent = 'Open the list';
+      // The list slug is the lowercased challenge code, so deep-link straight to
+      // its edit page instead of the generic lists index.
+      els.cleanupLink.href = slug
+        ? 'https://backloggd.com/u/' + encodeURIComponent(username || '') + '/list/' + encodeURIComponent(slug) + '/edit/'
+        : 'https://backloggd.com/u/' + encodeURIComponent(username || '') + '/lists';
+      els.cleanupDelete.classList.toggle('hidden', !slug);
+      els.cleanupDelete.dataset.slug = slug;
+      els.cleanupDelete.dataset.username = username || '';
     }
     els.cleanup.classList.remove('hidden');
+  }
+
+  // Delete the code list from the signed-in Backloggd account. The content
+  // script on the active Backloggd tab reads the edit page's delete form (action
+  // plus CSRF token) and posts the delete, so the popup never needs cookies.
+  function deleteCodeList(slug, username) {
+    if (!slug) return;
+    els.cleanupDelete.disabled = true;
+    els.cleanupDelete.textContent = 'Deleting...';
+    chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+      var tab = tabs && tabs[0];
+      var finish = function (ok, text) {
+        els.cleanupDelete.disabled = false;
+        if (ok) {
+          els.cleanupText.textContent = 'List deleted.';
+          els.cleanupLink.classList.add('hidden');
+          els.cleanupDelete.classList.add('hidden');
+        } else {
+          els.cleanupDelete.textContent = 'Delete list';
+          els.cleanupText.textContent = text || 'The list could not be deleted. Delete it on the edit page.';
+        }
+      };
+      if (!tab || typeof tab.id !== 'number') { finish(false); return; }
+      try {
+        chrome.tabs.sendMessage(tab.id, { type: 'bgd_qs_delete_list', slug: slug, username: username }, function (res) {
+          if (chrome.runtime.lastError) { finish(false); return; }
+          finish(res && res.ok, res && res.error);
+        });
+      } catch (_) { finish(false); }
+    });
+    setTimeout(function () {
+      if (els.cleanupDelete.disabled) { els.cleanupDelete.disabled = false; els.cleanupDelete.textContent = 'Delete list'; }
+    }, 8000);
   }
 
   // Ask the active tab's content script for the signed-in username so the
@@ -1028,6 +1075,9 @@
     });
     els.restart.addEventListener('click', restartWizard);
     els.disconnect.addEventListener('click', disconnect);
+    els.cleanupDelete.addEventListener('click', function () {
+      deleteCodeList(els.cleanupDelete.dataset.slug || '', els.cleanupDelete.dataset.username || '');
+    });
     els.share.addEventListener('change', function () {
       els.share.setAttribute('aria-checked', els.share.checked ? 'true' : 'false');
       saveSetting({ shareEnabled: els.share.checked },

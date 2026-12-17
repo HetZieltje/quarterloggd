@@ -49,10 +49,53 @@
       chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
         if (msg && msg.type === 'bgd_qs_get_username') {
           try { sendResponse({ username: selfUsername() || null }); } catch (_) { /* noop */ }
+          return false;
         }
+        if (msg && msg.type === 'bgd_qs_delete_list') {
+          deleteCodeList(msg).then(function (res) {
+            try { sendResponse(res); } catch (_) { /* noop */ }
+          });
+          return true; // keep the channel open for the async delete reply
+        }
+        return false;
       });
     }
   } catch (_) { /* dead context: no username listener this page */ }
+
+  // v2.8.42: delete the challenge code list from the signed-in account. The
+  // popup hands over the lowercased code slug; this reads the list's edit page,
+  // lifts its delete form (action plus CSRF token) and posts the delete
+  // same-origin, so the popup never touches cookies.
+  function deleteCodeList(msg) {
+    const slug = String((msg && msg.slug) || '').toLowerCase();
+    const username = String((msg && msg.username) || selfUsername() || '');
+    if (!slug || !username) return Promise.resolve({ ok: false, error: 'missing_slug' });
+    const editUrl = '/u/' + encodeURIComponent(username) + '/list/' + encodeURIComponent(slug) + '/edit/';
+    return fetch(editUrl, { credentials: 'same-origin' })
+      .then(function (r) { return r.text(); })
+      .then(function (html) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const form = [...doc.querySelectorAll('form.button_to')].find(function (f) {
+          const m = /^\/api\/list\/\d+$/.test(f.getAttribute('action') || '');
+          return m && f.querySelector('input[name="_method"][value="delete"]');
+        });
+        if (!form) return { ok: false, error: 'form_not_found' };
+        const action = form.getAttribute('action');
+        const tokenEl = form.querySelector('input[name="authenticity_token"]');
+        const body = new URLSearchParams();
+        body.set('_method', 'delete');
+        if (tokenEl && tokenEl.value) body.set('authenticity_token', tokenEl.value);
+        return fetch(action, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString()
+        }).then(function (r) {
+          return r.ok ? { ok: true } : { ok: false, error: 'delete_failed' };
+        });
+      })
+      .catch(function () { return { ok: false, error: 'delete_error' }; });
+  }
 
   function myProfileLink() {
     return [...document.querySelectorAll('a')]

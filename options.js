@@ -149,6 +149,25 @@
  function confirmImport(){if(!pendingImport||els.importConfirm.disabled||isBusy(els.importConfirm))return;var idx=checkedIndexes(els.importAccountsRows);if(!idx.length)return;sendImport(pendingImport.gen,pendingImport.text,pendingImport.parsed,pendingImport.fileName,idx,checkedNames(els.importAccountsRows));}
  function importRatings(){var f=els.importInput.files&&els.importInput.files[0];if(!f)return;var gen=++importGen;hideImportPicker();hide(els.backupResult);els.exportAccounts.classList.add('hidden');setPickerExpanded(false);f.text().then(function(text){if(gen!==importGen)return;var parsed=ExportCore.parse(text);if(!parsed.ok){showResult(els.backupResult,false,'That file could not be read.');els.importInput.value='';return;}var groups=Array.isArray(parsed.value.accounts)?parsed.value.accounts:[];if(!groups.length){els.importInput.value='';showResult(els.backupResult,false,'That file has no accounts to restore.');if(els.backupResult)els.backupResult.focus();return;}if(groups.length>=2){pendingImport={gen:gen,text:text,parsed:parsed,fileName:f.name};els.importAccountsRows.textContent='';groups.forEach(function(gr,i){var name=gr.account||'(no account)';var inp=pickerRow(els.importAccountsRows,'imp-acct-',i,name+', '+gr.ratings.length+' ratings in the file');inp.dataset.name=name;inp.dataset.account=name;});if(els.importPickHint)els.importPickHint.textContent='This file has '+groups.length+' accounts. Choose which to restore to this computer.';els.importAccounts.classList.remove('hidden');syncPickerConfirm(els.importAccountsRows);focusFirstPickerOption(els.importAccountsRows);return;}var names=groups.length?[groups[0].account||'']:[];return sendImport(gen,text,parsed,f.name,[0],names);}).catch(function(e){if(gen!==importGen)return;els.importInput.value='';showResult(els.backupResult,false,'Could not read the file.');});}
  function saveComputerName(name){return send({type:'qs2_setDeviceName',name:name}).then(function(r){if(!r.ok){showResult(els.computerNameResult,false,codeText(r.error,'That name could not be saved.'));return;}showResult(els.computerNameResult,true,name?('This computer is now named '+name+'.'):'Computer name cleared.');return loadStatus();});}
+  // v2.8.42: when signed in to Backloggd, fill the connect username from the
+  // active tab so the cloud page never asks for a name that is already known.
+  function prefillUsernameFromTab(){
+   if(!els.username||els.username.value)return;
+   if(state.connected||boundUsername())return;
+   try{
+    chrome.tabs.query({active:true,currentWindow:true},function(tabs){
+     var tab=tabs&&tabs[0];
+     if(!tab||typeof tab.id!=='number')return;
+     try{
+      chrome.tabs.sendMessage(tab.id,{type:'bgd_qs_get_username'},function(res){
+       if(chrome.runtime.lastError)return;
+       var u=res&&res.username?String(res.username):null;
+       if(u&&!els.username.value&&!state.connected&&!boundUsername())els.username.value=u;
+      });
+     }catch(_){}
+    });
+   }catch(_){}
+  }
   function init(){
    if(els.version)els.version.textContent=manifestVersion();
    if(els.choiceLocal)els.choiceLocal.addEventListener('click',function(){state.settings.storageMode='local';syncControls();saveSettings({storageMode:'local'});});
@@ -172,7 +191,7 @@
    if(els.username)els.username.addEventListener('keydown',function(e){if(e.key==='Enter')startChallenge();});
    if(els.challengeToken)els.challengeToken.addEventListener('keydown',function(e){if(e.key==='Enter')verifyChallenge();});
    if(!ExportCore){if(els.exportButton)els.exportButton.disabled=true;if(els.importInput)els.importInput.disabled=true;showResult(els.backupResult,false,'Backup download and restore are unavailable. Reload the extension and try again.');}
-   syncControls();loadSettings();loadStatus();
+   syncControls();loadSettings();loadStatus();prefillUsernameFromTab();
    var pendingRefresh=null;if(chrome.storage&&chrome.storage.onChanged){chrome.storage.onChanged.addListener(function(changes,area){if(area!=='local'||!changes||!Object.keys(changes).length)return;if(pendingRefresh)clearTimeout(pendingRefresh);pendingRefresh=setTimeout(function(){loadSettings();loadStatus();},150);});}
  }
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();

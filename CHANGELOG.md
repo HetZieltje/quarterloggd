@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.42) The post-connect popup shows one success message instead of two
+  duplicated boxes. The cleanup link deep-links to the code list's edit page
+  (the lowercased challenge code is the list slug) instead of the generic lists
+  index, and a Delete list button removes the code list from the signed-in
+  Backloggd account by posting the edit page's own delete form. The cloud
+  connect page now prefills the username from the signed-in Backloggd session,
+  matching the popup, so it never asks for a name that is already known.
 - (2.8.41) Own histograms now stay native on a fresh install until there is
   quarter data to show, instead of splitting into empty columns. A logged-in
   user's own server ratings are seeded into local storage on first visit (only
