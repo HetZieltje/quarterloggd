@@ -795,6 +795,7 @@
       });
     });
     const committed = s ? s.stars : 0;
+    let deferred = false;
     measured.forEach(m => {
       const br = m.br;
       const lr = m.lr;
@@ -844,13 +845,18 @@
         if (frac >= 1) w = br.width;
         else if (frac > 0) {
           if (geom && geom.pageEdgeForFrac) {
-            // Route through pageEdgeForFrac even when the curve is null: for a
-            // quarter step it now falls back to the geometric elbow scaled by
-            // the font size instead of the plain width fraction, so the edge
-            // still stops on the elbow when the raster never ran.
             const edge = geom.pageEdgeForFrac(curve, frac, br.left, br.width, info ? info.size : 0);
             w = br.width; // full base width; the clip-path does the fractional cut
-            clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
+            if (edge == null) {
+              // Quarter deferred: the raster is not available yet, so there is
+              // no measured elbow to clip at. Show the stock glyph (full width,
+              // no clip) and mark the widget for a re-paint once the glyph is
+              // real, rather than painting a wrong constant edge now.
+              clip = null;
+              deferred = true;
+            } else {
+              clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
+            }
           } else w = br.width * frac;
         } else w = 0;
         setFillStyle(el, 'width', w + 'px');
@@ -863,6 +869,19 @@
       // Intersection: light pink over the clicked-and-hovered overlap.
       setFill(both, inter, isPreview ? '#fc6399' : '');
     });
+    // A quarter painted before the webfont settled has no measured elbow yet and
+    // shows the stock glyph; re-paint the whole widget once the font set loads so
+    // the measured elbow takes over. Guarded per widget so repeated paints do not
+    // stack listeners.
+    if (deferred && document.fonts && document.fonts.status && document.fonts.status !== 'loaded') {
+      if (!widget.__qsFontRepaint) {
+        widget.__qsFontRepaint = true;
+        document.fonts.ready.then(() => {
+          widget.__qsFontRepaint = false;
+          paintWidget(widget, stars, s, isPreview);
+        });
+      }
+    }
   }
 
   // Replicates the site's post-rate DOM updates (bundle @251319 T() and

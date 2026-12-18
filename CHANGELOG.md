@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.65) The quarter fill has one rule instead of a pile of fallbacks. For a
+  .25 or .75 step the edge is the elbow measured from the glyph raster at the
+  current device scale, the only anchor that tracks the page's hinted ink,
+  which widens with device scale. The geometric constant added in 2.8.64 is
+  gone: it ignored the device-scale ink growth and underfilled at 400% zoom.
+  The plain-width and area-curve fallbacks for quarters are gone too. When the
+  raster is not available yet the quarter now defers, shows the stock glyph
+  and re-paints once the webfont loads, instead of painting a wrong constant
+  edge. The half step and the whole-star steps are untouched.
 - (2.8.64) The quarter fill now stops on the star's elbow even when the glyph
   raster never ran. The elbow is measured from a raster of the star glyph, and
   when that raster comes back empty (the webfont not settled when the row was

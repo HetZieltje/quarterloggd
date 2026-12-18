@@ -299,30 +299,25 @@
     // overfilled quarter. .25 clips at the left elbow, .75 at the mirrored
     // right elbow, so the highest pink point sits exactly on the notch. Falls
     // back to the area curve when the boundary is too thin to locate it.
+    // v2.8.65: the quarter steps have ONE rule. The edge is the elbow measured
+    // from the glyph raster at the current device scale, the only anchor that
+    // tracks the page's hinted ink, which widens with device scale. Returns
+    // null when the raster is not available yet (webfont not settled) so the
+    // caller defers the quarter and re-paints once the glyph is real, instead
+    // of painting a wrong constant edge. The geometric constant and the
+    // plain-width / area-curve fallbacks for quarters are gone: the constant
+    // ignored the device-scale ink growth and underfilled at 400% zoom, and the
+    // plain-width fraction landed past the elbow.
     if (frac === 0.25 || frac === 0.75) {
       const elbow = curve ? elbowOffsetForSide(curve, frac === 0.25 ? 'left' : 'right') : null;
-      const off = elbow != null ? elbow : geometricElbowOffset(frac, size);
-      if (off != null) return starLeft + Math.max(0, Math.min(cellWidth, off));
+      if (elbow == null) return null;
+      return starLeft + Math.max(0, Math.min(cellWidth, elbow));
     }
     if (!curve) return starLeft + frac * cellWidth;
     const ideal = clipOffsetForFrac(curve, frac, cellWidth);
     if (!(frac > 0 && frac < 1)) return starLeft + ideal;
     const phase = starLeft - Math.floor(starLeft);
     return starLeft + ideal + edgeCorrectionForFrac(frac, phase, size);
-  }
-  // v2.8.64: geometric elbow fallback for when the glyph raster is unavailable
-  // (webfont not settled, canvas rejected, curve null). The star glyph's ink
-  // width and left bearing are fixed fractions of the font size (measured off
-  // the real raster: ink 0.833x size, bearing 0.025x size), so the elbows sit
-  // at 0.303x size (left) and 0.58x size (right) from the glyph origin at any
-  // size, scaling linearly with the font. Used only when the measured curve is
-  // null, so a quarter fill still stops on the elbow instead of dropping to the
-  // plain width fraction, which lands ~0.75 of the glyph box, past the elbow
-  // (the user-reported 2026-12-18 400% overfill that survived 2.8.63 because
-  // the elbow branch never ran when the curve was null).
-  function geometricElbowOffset(frac, size) {
-    const s = Number.isFinite(size) && size > 0 ? size : 12.8;
-    return frac === 0.25 ? 0.3033 * s : 0.58 * s;
   }
   // Public entry for both paint paths (static rows and the interactive widget):
   // area-corrected clip offset for the star glyph of `el`, falling back to the
@@ -480,11 +475,21 @@
       // width, so the rendered right edge and the inset agree exactly.
       const pinnedW = Math.max(0, Math.ceil(fullW * 64) / 64);
       widthPx = pinnedW + 'px';
-      clipPx = 'inset(0px ' + Math.max(0, tr.left + pinnedW - edge).toFixed(4) + 'px 0px 0px)';
-      // A curve measured while the font set was still loading describes the
-      // fallback glyph, and a null curve means the raster never ran; both must
-      // re-paint once the glyph is real instead of keeping this paint.
-      if (!fontsSettled || !curve) stopgap = true;
+      if (edge == null) {
+        // Quarter deferred: the raster is not available yet, so there is no
+        // measured elbow to clip at. Leave the row at its full pinned width
+        // with no clip (the stock glyph shows) and mark a stopgap so the caller
+        // re-invokes the painter once the glyph is real, rather than painting a
+        // wrong constant edge now.
+        clipPx = '';
+        stopgap = true;
+      } else {
+        clipPx = 'inset(0px ' + Math.max(0, tr.left + pinnedW - edge).toFixed(4) + 'px 0px 0px)';
+        // A curve measured while the font set was still loading describes the
+        // fallback glyph, and a null curve means the raster never ran; both must
+        // re-paint once the glyph is real instead of keeping this paint.
+        if (!fontsSettled || !curve) stopgap = true;
+      }
     } else {
       // frac === 0 (whole stars): boundary at the partial star's left edge;
       // frac >= 1 (all five): boundary at its right edge.
