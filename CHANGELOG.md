@@ -2,6 +2,16 @@
 
 ### Changed
 
+- (2.8.70) The hover rating now steps up at the quarter marks of each star
+  instead of lagging behind them. The steps used to sit on the fill's elbow
+  landmarks, so the leading third of every star still read the previous value
+  and the cursor had to travel a third of the way across the star before the
+  rating stepped up. Each star is now split into four equal quarters and the
+  quarter under the cursor gives that many quarters of the star filled: the
+  left quarter reads a quarter star as soon as the cursor enters the star and
+  the right quarter reads the whole star. The padding gap between two stars
+  belongs to the previous star's full step, and the painted fill shape (the
+  elbow and the centre line) is unchanged.
 - (2.8.69) The quarter fill's edge is now one clean rule that holds at every
   zoom and device scale. The .25 and .75 edges used to be measured from a
   raster of the star glyph at the current device scale, with fallbacks and

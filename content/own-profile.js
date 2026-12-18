@@ -660,45 +660,21 @@
     return widget;
   }
 
-  // v2.8.56: hover step boundaries aligned to the fill landmarks. The quarter
-  // fill stops at the left elbow (.25), the centre line (.5) and the right
-  // elbow (.75), so the hover steps now change at those same x positions
-  // instead of equal quarters: the empty left edge reads .0, the step to .25
-  // lands at the left elbow, .5 at the centre, .75 at the right elbow, and
-  // full is the next star's empty left edge. Bounds come from the same
-  // layout-box rule as the painted edge, so they depend only on the star width.
-  const zoneBoundsCache = new WeakMap();
-  function zoneBoundsFor(base, r) {
-    const hit = zoneBoundsCache.get(base);
-    if (hit && hit.width === r.width) return hit;
-    let L = 0.25, R = 0.75; // equal-quarter fallback when geometry is unavailable
-    try {
-      const geom = window.__bgdQSGeometry;
-      if (geom && geom.pageEdgeForFrac) {
-        const le = geom.pageEdgeForFrac(null, 0.25, r.left, r.width, 0) - r.left;
-        const re = geom.pageEdgeForFrac(null, 0.75, r.left, r.width, 0) - r.left;
-        const lf = le / r.width, rf = re / r.width;
-        if (lf > 0 && lf < 0.5) L = lf;
-        if (rf > 0.5 && rf < 1) R = rf;
-      }
-    } catch (_) { /* keep equal quarters */ }
-    const b = { L: L, R: R, width: r.width };
-    zoneBoundsCache.set(base, b);
-    return b;
-  }
-  function quarterValueFor(frac, b) {
-    if (frac < b.L) return 0;
-    if (frac < 0.5) return 0.25;
-    if (frac < b.R) return 0.5;
-    return 0.75;
-  }
+  // v2.8.70: hover steps are equal quarters again. v2.8.56 pinned the steps to
+  // the fill landmarks (the elbows at .335 and .665), which left the leading
+  // third of every star reading i+.0, so the rating never stepped up until the
+  // cursor had travelled a third of the way across the star. The star is now
+  // split into four equal quarters and the quarter under the pointer gives that
+  // many quarters of the star filled: the left quarter reads i+.25 the moment
+  // the pointer enters the star and the right quarter reads the whole star. The
+  // painted fill shape (elbow, centre line) is unchanged; it is the visual form
+  // of the value, not the step position.
   // Which star position + quarter is under clientX? Returns { pos, stars } or null.
   // Fractions are measured against the glyph box (not the padded label box).
-  // The padding gaps belong to the previous star's .75 step: inside star i the
-  // value runs i+.0 until L, i+.25 until the centre, i+.5 until R, i+.75 from R
-  // through the gap up to the next star's left edge, and i+1.0 starts exactly
-  // at that empty left edge. Full is reached in the trailing padding after the
-  // last star (the only mouse path to 5.0).
+  // The padding gaps belong to the previous star's full step: the trailing
+  // quarter and the gap read prev+1, and the next star's left quarter steps up
+  // to (prev+1)+.25 at that glyph's left edge. Full is also reached in the
+  // trailing padding after the last star.
   function zoneAt(starsEl, clientX) {
     const labels = starsEl.children;
     let prev = -1; // index of the last star box lying left of clientX
@@ -711,16 +687,18 @@
       last = i;
       if (clientX >= r.left && clientX <= r.right) {
         const frac = (clientX - r.left) / r.width;
+        // epsilon keeps a pointer exactly on a quarter boundary (e.g. 50% of a
+        // star) in the upper quarter instead of dropping to the lower one
+        const q = Math.max(0, Math.min(3, Math.floor(frac * 4 + 1e-9)));
         // v1.8.0: the supported range starts at 0.5 - the lowest quarter snaps up.
-        return { pos: i + 1, stars: Math.max(0.5, i + quarterValueFor(frac, zoneBoundsFor(base, r))) };
+        return { pos: i + 1, stars: Math.max(0.5, i + (q + 1) / 4) };
       }
       if (clientX > r.right) { prev = i; continue; }
       break; // left of this star: leading padding or the gap before it
     }
     if (last < 0) return null;
     if (prev < 0) return { pos: 1, stars: 0.5 }; // left of the first star: lowest step
-    if (prev === last) return { pos: prev + 1, stars: prev + 1 }; // trailing padding: full
-    return { pos: prev + 1, stars: prev + 0.75 }; // gap: previous star's .75 step
+    return { pos: prev + 1, stars: prev + 1 }; // gap or trailing padding: previous star full
   }
 
   // Compare-before-write for the fill layers: repainting an unchanged value must
@@ -4304,7 +4282,7 @@
     // Race#9 remainder: the render entry points exposed so a probe can force a
     // paint throw and assert the caller still sees a consistent state/busy.
     renderAll, setStateStars, applySitePostRateUI,
-    zoneAt, zoneBoundsFor,
+    zoneAt,
     // v1.3.13: surface helpers exposed for live probing (the test drivers
     // drive these directly — e.g. F2 seedState preservation, F3 modal recovery).
     fixStaticRows, upgradeProfileCards,
