@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.63) The quarter fill's elbow now lands on the same spot of the star at
+  every browser zoom. The fill edge stops at the star's upper elbow, found by
+  measuring a raster of the star glyph. The old measurement took the elbow as
+  a whole canvas column, and that column's rounding did not grow with the
+  zoom, so the elbow sat at a slightly different fraction of the star at zoom
+  200% and 400% than at zoom 100% and the fill edge missed the notch. The
+  elbow is now set at a fixed fraction of the star's ink width, measured from
+  the site's own star shape, so it grows with the zoom and the fill edge stops
+  on the notch at every zoom level.
 - (2.8.62) The profile histogram no longer re-bins its counts when it is
   rebuilt a second time. After a Turbo restore dropped the saved native
   columns, the rebuild read the live quarter columns as the site's half-star

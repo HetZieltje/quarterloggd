@@ -179,37 +179,37 @@
     // feature of the top boundary, not of the area curve, so the boundary has to
     // be measured too. Alpha >= 128 keeps antialiased fringe from shifting it.
     const topY = new Array(canvas.width).fill(-1);
-    let sumX = 0, sumY = 0, inkN = 0;
     for (let x = 0; x < canvas.width; x++) {
       for (let y = 0; y < canvas.height; y++) {
         if (data[(y * canvas.width + x) * 4 + 3] >= 128) {
           if (topY[x] < 0) topY[x] = y;
-          sumX += x; sumY += y; inkN++;
         }
       }
     }
-    // v2.8.54: ink centroid, used to locate the elbows as the nearest
-    // top-boundary points to the star's centre.
     const curve = {
-      cum: cum, ox: ox, scale: scale, status: status, topY: topY,
-      cx: inkN ? sumX / inkN : canvas.width / 2,
-      cy: inkN ? sumY / inkN : canvas.height / 2
+      cum: cum, ox: ox, scale: scale, status: status, topY: topY
     };
     glyphCurveCache[key] = curve;
     return curve;
   }
-  // v2.8.54: canvas columns of the star's two upper elbows. The elbow is the
-  // inner vertex between the top point and a side point, i.e. the top-boundary
-  // point closest to the star's centre (the outer tips and the side tips are all
-  // much farther out). The earlier direction-reversal scan was wrong: on a real
-  // star the top boundary descends monotonically from the top point to the side
-  // point with only a slope kink at the elbow, so it never reversed and the
-  // scan always returned null, falling back to the over-wide area curve (the
-  // user-reported 2026-12-17 "nothing has changed"). Measure the centroid of the
-  // ink and take, per side, the top-boundary column nearest it. The glyph is
-  // symmetric about its vertical centre, so a side that fails is derived from
-  // the other as (left+right) - elbow. Returns null only when neither side can
-  // be located.
+  // v2.8.63: canvas columns of the star's two upper elbows, as a fixed fraction
+  // of the ink width. The elbow is the inner vertex between the top point and a
+  // side point. The star glyph is a fixed shape, so that vertex sits at a constant
+  // fraction of the ink width: 0.334 from the left edge and 0.666 from it, for the
+  // site's FontAwesome U+F005 raster (measured from dev/star-mask.b64, the glyph's
+  // own 128x128 alpha shape; the notch implies an inner-radius ratio of ~0.536 and
+  // lands at 0.3344/0.6656 of the ink, and the constants here are that pair rounded
+  // to three decimals). Expressing the elbow as a fraction of the ink width makes
+  // it scale linearly with the raster, so the fill edge lands on the same page
+  // position at every device scale. The integer nearest-boundary pick this replaces
+  // rounded the elbow to a canvas column, and that rounding does not scale with the
+  // raster, so the elbow's fraction of the ink width wandered with device scale and
+  // the fill edge drifted by up to three-quarters of a page pixel between zoom 100%
+  // and zoom 400% (the user-reported 2026-12-18 elbow misalignment at 200% and 400%
+  // zoom); a fixed fraction is scale-invariant by construction. Both elbows come
+  // from the same two constants, so they stay symmetric about the ink centre; the
+  // width guard keeps a boundary too thin to place an elbow from returning one. The
+  // result is fractional, which the clip-path antialiases like the rest of the edge.
   function elbowColumnsForCurve(curve) {
     const topY = curve && curve.topY;
     if (!topY) return null;
@@ -218,72 +218,8 @@
       if (topY[x] >= 0) { if (left < 0) left = x; right = x; }
     }
     if (left < 0 || right - left < 2) return null;
-    let xTop = left;
-    for (let x = left; x <= right; x++) if (topY[x] >= 0 && topY[x] < topY[xTop]) xTop = x;
-    const cx = curve.cx, cy = curve.cy;
-    const near = function (step) {
-      let best = -1, bd = Infinity;
-      for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
-        if (topY[x] < 0) continue;
-        const d = (x - cx) * (x - cx) + (topY[x] - cy) * (topY[x] - cy);
-        if (d < bd) { bd = d; best = x; }
-      }
-      return best;
-    };
-    let le = near(-1), re = near(1);
-    const sum = left + right;
-    if (le >= 0 && re < 0) re = sum - le; // symmetry fallback for the right elbow
-    if (re >= 0 && le < 0) le = sum - re; // symmetry fallback for the left elbow
-    // v2.8.58: subpixel elbow vertex. At listing sizes the glyph is only a few
-    // columns wide and the nearest-boundary pick lands a column off the notch
-    // the eye sees (user-reported 2026-12-18: on the user-rating sorted view
-    // the quarter fill stopped short of the elbow). The notch is the kink
-    // where the steep apex edge meets the flat top edge of the side point:
-    // walk outward from the top point and take the midpoint between the last
-    // steep column and the first flat column of the side point's top edge.
-    // The result is fractional, which the clip-path antialiases like the rest
-    // of the edge; when the boundary has no flat run the pick stands.
-    const vertex = function (step, pick) {
-      for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
-        if (topY[x] < 0) continue;
-        const towardSide = topY[x + step] - topY[x];
-        // v2.8.61: the kink test demands a CLEAN steep entry, not merely a
-        // nonzero approach. The apex edge drops about two rows per column;
-        // the column entering the side point's flat top must drop at least
-        // two rows itself, and the three columns before the run must drop at
-        // least three rows in aggregate. A quantized gentle slope produces
-        // plateaus whose approach is zero or one row — those are not the
-        // elbow, and the old test accepted them whenever they sat within a
-        // column of the nearest-boundary pick. The pick window widens to two
-        // columns: a genuine coarse/hinted kink can sit two columns from the
-        // pick, and the entry test — not the window — is what rejects the
-        // smeared bends of an unhinted raster (the flat run of a 12.8px star
-        // starts two columns early with a one-row entry at both device
-        // scales, while the pick lands on the geometric elbow).
-        if (towardSide !== 0) continue;
-        if (topY[x + step] < 0 || topY[x + 2 * step] < 0) continue;
-        if (topY[x + step] !== topY[x + 2 * step]) continue;
-        const xb = x - step, xf = x - 4 * step;
-        if (xb < 0 || xb >= topY.length || xf < 0 || xf >= topY.length) continue;
-        if (topY[xb] < 0 || topY[xf] < 0) continue;
-        const entry = topY[x] - topY[xb];
-        const approach = topY[xb] - topY[xf];
-        if (entry >= 2 && approach >= 3 && Math.abs(x - pick) <= 2) return x - step * 0.5;
-      }
-      return pick;
-    };
-    if (le >= 0) le = vertex(-1, le);
-    if (re >= 0) re = vertex(1, re);
-    // v2.8.55: geometric last resort. A noisy hinted glyph can defeat the
-    // nearest-boundary scan; before this the fill then fell back to the
-    // over-wide area curve and the elbow fix appeared to vanish (user-reported
-    // 2026-12-18). A five-point star's elbow sits at a near-fixed fraction of
-    // the ink width (~0.34 / ~0.66), so place the missing elbow there instead
-    // of giving up.
     const width = right - left;
-    if (le < 0) le = left + Math.round(0.344 * width);
-    if (re < 0) re = left + Math.round(0.656 * width);
-    return { left: le, right: re, ox: curve.ox };
+    return { left: left + 0.334 * width, right: left + 0.666 * width, ox: curve.ox };
   }
   // v2.8.52: page-x offset (from the glyph origin) of the star's elbow on one
   // side. Null when the boundary is too thin to locate either notch, so callers
