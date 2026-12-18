@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.67) A quarter fill can no longer show as a full star. When the glyph
+  raster did not run, the quarter used to be left unclipped at full width, so
+  every fractional star read as filled. The quarter is now clipped in every
+  case: the edge is the measured elbow when the raster ran, else the same elbow
+  expressed geometrically from the font size, and the row re-paints once the
+  raster is available so the measured value takes over. The half step and the
+  whole-star steps are untouched.
 - (2.8.66) The quarter fill's elbow measurement now actually resolves. The
   glyph raster was built with an unquoted font family, so a family name the
   canvas could not parse as one token made the whole font string reject and the

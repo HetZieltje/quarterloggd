@@ -847,16 +847,11 @@
           if (geom && geom.pageEdgeForFrac) {
             const edge = geom.pageEdgeForFrac(curve, frac, br.left, br.width, info ? info.size : 0);
             w = br.width; // full base width; the clip-path does the fractional cut
-            if (edge == null) {
-              // Quarter deferred: the raster is not available yet, so there is
-              // no measured elbow to clip at. Show the stock glyph (full width,
-              // no clip) and mark the widget for a re-paint once the glyph is
-              // real, rather than painting a wrong constant edge now.
-              clip = null;
-              deferred = true;
-            } else {
-              clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
-            }
+            clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
+            // When the raster did not run the edge is the geometric elbow; mark
+            // the widget for a re-paint once the glyph is real so the measured
+            // elbow takes over. The quarter is clipped either way, never full.
+            if (curve == null && (frac === 0.25 || frac === 0.75)) deferred = true;
           } else w = br.width * frac;
         } else w = 0;
         setFillStyle(el, 'width', w + 'px');
