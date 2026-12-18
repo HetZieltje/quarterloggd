@@ -843,8 +843,12 @@
         let w, clip = null;
         if (frac >= 1) w = br.width;
         else if (frac > 0) {
-          if (curve && geom && geom.pageEdgeForFrac) {
-            const edge = geom.pageEdgeForFrac(curve, frac, br.left, br.width, info.size);
+          if (geom && geom.pageEdgeForFrac) {
+            // Route through pageEdgeForFrac even when the curve is null: for a
+            // quarter step it now falls back to the geometric elbow scaled by
+            // the font size instead of the plain width fraction, so the edge
+            // still stops on the elbow when the raster never ran.
+            const edge = geom.pageEdgeForFrac(curve, frac, br.left, br.width, info ? info.size : 0);
             w = br.width; // full base width; the clip-path does the fractional cut
             clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
           } else w = br.width * frac;

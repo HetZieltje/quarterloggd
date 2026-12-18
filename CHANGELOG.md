@@ -2,6 +2,18 @@
 
 ### Changed
 
+- (2.8.64) The quarter fill now stops on the star's elbow even when the glyph
+  raster never ran. The elbow is measured from a raster of the star glyph, and
+  when that raster comes back empty (the webfont not settled when the row was
+  painted, or the canvas rejecting the font) the quarter step used to drop to a
+  plain width fraction, which lands about three-quarters of the way across the
+  glyph, past the elbow, so the fill edge overfilled the quarter and missed the
+  notch. The quarter step now falls back to a geometric elbow scaled by the font
+  size (the star's ink width and left bearing are fixed fractions of the font
+  size), so the edge still stops on the elbow, and the row re-paints once the
+  glyph is real so the measured elbow takes over. This is the overfill seen at
+  400% zoom on a 3.75 rating that survived 2.8.63, because the elbow branch
+  never ran when the curve was null.
 - (2.8.63) The quarter fill's elbow now lands on the same spot of the star at
   every browser zoom. The fill edge stops at the star's upper elbow, found by
   measuring a raster of the star glyph. The old measurement took the elbow as

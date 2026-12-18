@@ -300,13 +300,29 @@
     // right elbow, so the highest pink point sits exactly on the notch. Falls
     // back to the area curve when the boundary is too thin to locate it.
     if (frac === 0.25 || frac === 0.75) {
-      const elbow = elbowOffsetForSide(curve, frac === 0.25 ? 'left' : 'right');
-      if (elbow != null) return starLeft + Math.max(0, Math.min(cellWidth, elbow));
+      const elbow = curve ? elbowOffsetForSide(curve, frac === 0.25 ? 'left' : 'right') : null;
+      const off = elbow != null ? elbow : geometricElbowOffset(frac, size);
+      if (off != null) return starLeft + Math.max(0, Math.min(cellWidth, off));
     }
+    if (!curve) return starLeft + frac * cellWidth;
     const ideal = clipOffsetForFrac(curve, frac, cellWidth);
     if (!(frac > 0 && frac < 1)) return starLeft + ideal;
     const phase = starLeft - Math.floor(starLeft);
     return starLeft + ideal + edgeCorrectionForFrac(frac, phase, size);
+  }
+  // v2.8.64: geometric elbow fallback for when the glyph raster is unavailable
+  // (webfont not settled, canvas rejected, curve null). The star glyph's ink
+  // width and left bearing are fixed fractions of the font size (measured off
+  // the real raster: ink 0.833x size, bearing 0.025x size), so the elbows sit
+  // at 0.303x size (left) and 0.58x size (right) from the glyph origin at any
+  // size, scaling linearly with the font. Used only when the measured curve is
+  // null, so a quarter fill still stops on the elbow instead of dropping to the
+  // plain width fraction, which lands ~0.75 of the glyph box, past the elbow
+  // (the user-reported 2026-12-18 400% overfill that survived 2.8.63 because
+  // the elbow branch never ran when the curve was null).
+  function geometricElbowOffset(frac, size) {
+    const s = Number.isFinite(size) && size > 0 ? size : 12.8;
+    return frac === 0.25 ? 0.3033 * s : 0.58 * s;
   }
   // Public entry for both paint paths (static rows and the interactive widget):
   // area-corrected clip offset for the star glyph of `el`, falling back to the
@@ -454,26 +470,21 @@
         curve = info && glyphAreaCurve(info);
         size = info ? info.size : 0;
       } catch (e) { curve = null; }
-      if (curve) {
-        const edge = pageEdgeForFrac(curve, frac, rects[k].left, rects[k].width, size);
-        const fullW = rects[rects.length - 1].right - tr.left + borderR;
-        // Layout snaps widths to the 1/64px grid: a width rounded to 2dp here
-        // can render up to ~1/64px under fullW, and the inset below is measured
-        // from the box's right edge, so the painted clip edge would shift left
-        // by the shortfall. Snap the pinned width UP to the layout grid (never
-        // under the full glyph extent) and derive the inset from that snapped
-        // width, so the rendered right edge and the inset agree exactly.
-        const pinnedW = Math.max(0, Math.ceil(fullW * 64) / 64);
-        widthPx = pinnedW + 'px';
-        clipPx = 'inset(0px ' + Math.max(0, tr.left + pinnedW - edge).toFixed(4) + 'px 0px 0px)';
-        // A curve measured while the font set was still loading describes the
-        // fallback glyph, not the star the page is about to paint.
-        if (!fontsSettled) stopgap = true;
-      } else {
-        widthPx = (Math.ceil(Math.max(0, rects[k].left + frac * rects[k].width - tr.left + borderR) * 64) / 64) + 'px';
-        clipPx = '';
-        stopgap = true;
-      }
+      const edge = pageEdgeForFrac(curve, frac, rects[k].left, rects[k].width, size);
+      const fullW = rects[rects.length - 1].right - tr.left + borderR;
+      // Layout snaps widths to the 1/64px grid: a width rounded to 2dp here
+      // can render up to ~1/64px under fullW, and the inset below is measured
+      // from the box's right edge, so the painted clip edge would shift left
+      // by the shortfall. Snap the pinned width UP to the layout grid (never
+      // under the full glyph extent) and derive the inset from that snapped
+      // width, so the rendered right edge and the inset agree exactly.
+      const pinnedW = Math.max(0, Math.ceil(fullW * 64) / 64);
+      widthPx = pinnedW + 'px';
+      clipPx = 'inset(0px ' + Math.max(0, tr.left + pinnedW - edge).toFixed(4) + 'px 0px 0px)';
+      // A curve measured while the font set was still loading describes the
+      // fallback glyph, and a null curve means the raster never ran; both must
+      // re-paint once the glyph is real instead of keeping this paint.
+      if (!fontsSettled || !curve) stopgap = true;
     } else {
       // frac === 0 (whole stars): boundary at the partial star's left edge;
       // frac >= 1 (all five): boundary at its right edge.
