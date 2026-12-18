@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.74) Review cards now repaint on every render pass while they are
+  present, not only when a scope bit names them. The game page's review
+  section can render lazily after the load pass, and a missed scope left the
+  row at the site's floored half-star width. The review pass and its rater
+  top-up now run on every pass whenever a review card is on the page, so the
+  exact quarter fill shows even for late-rendered cards.
 - (2.8.73) The signed-in user's own review card now falls back to the shared
   ratings when local storage holds nothing for the game. Previously the own
   review painted only from local storage, so a missing or invalid local value

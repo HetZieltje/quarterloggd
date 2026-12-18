@@ -340,15 +340,20 @@
   }
   function doRenderRows(scopes) {
     const s = scopes || RENDER_ALL;
+    // Review cards repaint and top up on every pass while present, not only
+    // when a scope bit names them: the review section can render lazily after
+    // the load pass, and a missed scope would leave the row at the site's
+    // floored width.
+    const hasReviews = !!document.querySelector('.review-card');
     if (s & RENDER_PROFILE) renderProfileRows();
     if (s & RENDER_FEED) { renderFeed(); renderFriendPlays(); }
-    if (s & RENDER_REVIEWS) renderReviews();
+    if ((s & RENDER_REVIEWS) || hasReviews) renderReviews();
     if (s & RENDER_GRAPH) renderGraph(); // v2.5.6: the histogram pass shares the load path
     // Entries added after the first read (infinite scroll) name raters we have
     // not requested yet: top them up, debounced so a scroll burst is one pass.
     // Only a record that ADDED feed/friend nodes (or the full load pass) can
     // have discovered new raters — a text/style rewrite or resize cannot.
-    if (s & RENDER_TOPUP) scheduleRaterTopUp();
+    if ((s & RENDER_TOPUP) || hasReviews) scheduleRaterTopUp();
   }
   function renderRows() {
     cancelScheduledRender();
