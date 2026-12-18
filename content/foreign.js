@@ -679,11 +679,17 @@
     return selfReviewStars;
   }
 
-  // The exact stars for one review entry: the signed-in user's own
-  // review comes from local storage (never the server); any other
+  // The exact stars for one review entry: the signed-in user's own review
+  // comes from local storage first; when local storage holds nothing for
+  // the game the server map still carries the exact value, so fall back to
+  // it rather than leaving the row at the site's floored width. Any other
   // rater's value comes from the rater-keyed server map.
   function reviewEntryStars(en) {
-    if (isSelfRater(en.rater)) return selfReviewValueOf(en.gameId);
+    if (isSelfRater(en.rater)) {
+      const local = selfReviewValueOf(en.gameId);
+      if (local != null) return local;
+      return feedStars(en.rater, en.gameId);
+    }
     return feedStars(en.rater, en.gameId);
   }
 
@@ -976,9 +982,6 @@
     if (!entries.length) return;
     const missing = [];
     entries.forEach(en => {
-      // The signed-in user's own review paints from local storage, never
-      // the server.
-      if (isSelfRater(en.rater)) return;
       if (!requestedRaters.has(en.rater) && missing.indexOf(en.rater) === -1) missing.push(en.rater);
     });
     if (missing.length) {
@@ -1012,9 +1015,10 @@
     const plays = friendPlaysEntries();
     const reviews = reviewEntries();
     if (!feed.length && !plays.length && !reviews.length) return; // not a multi-rater surface: nothing happens
-    // The signed-in user's own review paints from local storage, never
-    // the server, so it is excluded from the rater fetch.
-    const fetchEntries = feed.concat(plays).concat(reviews.filter(en => !isSelfRater(en.rater)));
+    // The signed-in user's own review paints from local storage, but it is
+    // also fetched so the server map can back the row when local storage
+    // holds nothing for the game.
+    const fetchEntries = feed.concat(plays).concat(reviews);
     const map = await loadRaterMaps(fetchEntries, req);
     if (!map) return; // a newer navigation or toggle owns the page now
     // Resolve the self review value (local storage) before the review pass.

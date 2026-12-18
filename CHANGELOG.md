@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.73) The signed-in user's own review card now falls back to the shared
+  ratings when local storage holds nothing for the game. Previously the own
+  review painted only from local storage, so a missing or invalid local value
+  left the card at the site's floored half-star width. The own review now reads
+  local storage first and the server value second, and the signed-in user is
+  fetched alongside the other reviewers, so the exact quarter fill shows either
+  way.
 - (2.8.72) The hover rating now steps at the star's fill landmarks instead of
   equal quarters. The rating leaves a quarter star at the star's left elbow,
   the half star at its centre line and the three-quarter star at its mirrored
