@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.66) The quarter fill's elbow measurement now actually resolves. The
+  glyph raster was built with an unquoted font family, so a family name the
+  canvas could not parse as one token made the whole font string reject and the
+  raster come back empty, starving the elbow of its measurement and leaving the
+  quarter on a fallback edge. The family is now quoted so the raster resolves at
+  every device scale. A quarter whose raster came back empty also re-paints on
+  the next frame when the font is already loaded, instead of keeping the wrong
+  edge, so the measured elbow takes over as soon as the glyph is real.
 - (2.8.65) The quarter fill has one rule instead of a pile of fallbacks. For a
   .25 or .75 step the edge is the elbow measured from the glyph raster at the
   current device scale, the only anchor that tracks the page's hinted ink,

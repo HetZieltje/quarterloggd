@@ -155,7 +155,11 @@
     canvas.height = canvas.width;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    ctx.font = info.weight + ' ' + size + 'px ' + info.family;
+    // The family is quoted so a name with spaces or a reserved word still
+    // parses as one family token; an unquoted multi-token family makes the
+    // canvas reject the whole font string and the raster come back empty,
+    // which starved the quarter elbow of its measurement.
+    ctx.font = info.weight + ' ' + size + 'px "' + info.family + '"';
     if (ctx.font.indexOf(size + 'px') === -1) return null; // font string rejected: plain fraction
     ctx.textBaseline = 'alphabetic';
     const ox = size * 0.6, oy = size * 1.6;

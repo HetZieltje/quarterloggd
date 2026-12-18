@@ -869,17 +869,19 @@
       // Intersection: light pink over the clicked-and-hovered overlap.
       setFill(both, inter, isPreview ? '#fc6399' : '');
     });
-    // A quarter painted before the webfont settled has no measured elbow yet and
-    // shows the stock glyph; re-paint the whole widget once the font set loads so
-    // the measured elbow takes over. Guarded per widget so repeated paints do not
-    // stack listeners.
-    if (deferred && document.fonts && document.fonts.status && document.fonts.status !== 'loaded') {
-      if (!widget.__qsFontRepaint) {
-        widget.__qsFontRepaint = true;
-        document.fonts.ready.then(() => {
-          widget.__qsFontRepaint = false;
-          paintWidget(widget, stars, s, isPreview);
-        });
+    // A quarter painted before the glyph raster was available has no measured
+    // elbow yet and shows the stock glyph. Re-paint the whole widget once the
+    // raster can be taken: on fonts.ready when the webfont is still loading, or
+    // on the next frame when the font is loaded but the raster came back empty
+    // (a transient empty canvas). Guarded per widget so repeated paints do not
+    // stack retries.
+    if (deferred && !widget.__qsFontRepaint) {
+      widget.__qsFontRepaint = true;
+      const again = () => { widget.__qsFontRepaint = false; paintWidget(widget, stars, s, isPreview); };
+      if (document.fonts && document.fonts.status && document.fonts.status !== 'loaded') {
+        document.fonts.ready.then(again);
+      } else {
+        requestAnimationFrame(again);
       }
     }
   }
