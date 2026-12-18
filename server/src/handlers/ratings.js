@@ -195,7 +195,20 @@ export async function handlePostRatings(request, env, now, auth) {
     }
     const { gameId, stars, updatedAt } = record;
     if (!isValidGameId(gameId)) {
-      rejected.push({ gameId: gameId ?? null, reason: 'invalid_game_id' });
+      // Echo only what the client's String() round-trip can match: a raw
+      // object would arrive as "[object Object]", never equal a queued key,
+      // and the rejection would be silently treated as accepted. Strings
+      // pass through; other primitives stringify (a numeric id still matches
+      // its queued key); anything else echoes null.
+      rejected.push({
+        gameId:
+          typeof gameId === 'string'
+            ? gameId
+            : gameId != null && typeof gameId !== 'object'
+              ? String(gameId)
+              : null,
+        reason: 'invalid_game_id',
+      });
       continue;
     }
     if (!isValidStars(stars)) {
@@ -247,6 +260,17 @@ export async function handleDeleteRating(request, env, now, auth, params) {
 
   if (!isValidGameId(gameId)) {
     return jsonError('invalid_game_id', request, env, 400);
+  }
+
+  // Same guard as push: a renamed/unverified account must not mutate shared
+  // state. A tombstone here is stamped updated_at = now, so it would win LWW
+  // against every honest row and propagate to peers on their next pull.
+  const user = await env.DB
+    .prepare('SELECT username_key FROM users WHERE id = ?')
+    .bind(userId)
+    .first();
+  if (!user || user.username_key == null) {
+    return jsonError('unverified_account', request, env, 403);
   }
 
   // A tombstone for a game this user never had still costs a row: enforce the

@@ -15,6 +15,8 @@ import anubisPowSql from '../../migrations/0003-anubis-pow.sql?raw';
 import ratingsFloorSql from '../../migrations/0004-ratings-floor-half.sql?raw';
 import publicIdSql from '../../migrations/0005-public-id-and-squat-guard.sql?raw';
 import ratingsReceivedSql from '../../migrations/0006-ratings-received-at-index.sql?raw';
+import ratingsTombstoneSql from '../../migrations/0007-ratings-tombstone-received-index.sql?raw';
+import ratelimitPurgeSql from '../../migrations/0008-ratelimit-purge-index.sql?raw';
 
 function splitStatements(sql) {
   return sql
@@ -25,7 +27,7 @@ function splitStatements(sql) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql, ratingsFloorSql, publicIdSql, ratingsReceivedSql]) {
+  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql, ratingsFloorSql, publicIdSql, ratingsReceivedSql, ratingsTombstoneSql, ratelimitPurgeSql]) {
     for (const stmt of splitStatements(sql)) {
       await env.DB.prepare(stmt).run();
     }

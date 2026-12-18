@@ -706,20 +706,43 @@
     // surface reads local storage for the same moves).
     const qc = new Array(21).fill(0);
     let parsed = 0; // columns whose count we could actually read
-    cols.forEach(col => {
+    // Re-treat idempotence: once treated, the live columns are the generated
+    // quarter ones - their rating:N hrefs carry the floored half-star bin and
+    // their tip texts the per-quarter count, so parsing them as native columns
+    // would re-bin every count into the wrong bucket. The saved native
+    // originals are the count source (the same set histogram.js rebuilds
+    // from). A Turbo restore that lost them leaves only generated columns,
+    // which still carry exact per-quarter counts: read those directly and
+    // skip the moves, which are already baked into them.
+    let countCols = cols, quarterDirect = false;
+    const firstTreated = cols[0].querySelector && cols[0].querySelector('a[data-qs-native]');
+    if (firstTreated) {
+      const host = cols[0].parentElement;
+      if (host && host.__qsOriginalCols && host.__qsOriginalCols.length) {
+        countCols = host.__qsOriginalCols;
+      } else if (cols.every(c => c.querySelector && c.querySelector('a[data-qs-native]'))) {
+        quarterDirect = true;
+      }
+    }
+    countCols.forEach(col => {
       const a = col.querySelector('a[href]');
-      const m = /rating:(\d+)/.exec((a && a.getAttribute('href')) || '');
-      const n = m ? parseInt(m[1], 10) : 0;
       const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
       const c = cm ? parseInt(cm[1], 10) : 0;
       if (cm) parsed++;
-      if (n >= 1 && n <= 10) qc[2 * n] += c;
+      if (quarterDirect) {
+        const qi = a && a.hasAttribute('data-qs-qi') ? parseInt(a.getAttribute('data-qs-qi'), 10) : 0;
+        if (qi >= 1 && qi <= 20) qc[qi] += c;
+      } else {
+        const m = /rating:(\d+)/.exec((a && a.getAttribute('href')) || '');
+        const n = m ? parseInt(m[1], 10) : 0;
+        if (n >= 1 && n <= 10) qc[2 * n] += c;
+      }
     });
     // A localized/restructured tooltip yields no counts at all: painting then
     // would flatten the site's own chart to 1% bars under an "empty" class.
     // Leave the native widget untouched instead of destroying it silently.
     if (!parsed) return 0;
-    fetched.forEach(stars => {
+    if (!quarterDirect) fetched.forEach(stars => {
       const sq = 2 * Math.floor(stars * 2); // where the server counted it
       const tq = Math.round(stars * 4); // nearest quarter
       if (sq < 1 || sq > 20 || tq < 1 || tq > 20) return;

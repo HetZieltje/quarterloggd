@@ -160,8 +160,15 @@ export async function redeemAndFetch(opts) {
     // No challenge was served: the site is not fronting this URL with Anubis
     // right now (or answered something unexpected). The caller falls back to
     // the plain read path instead of passing a challenge that was never
-    // issued here.
-    return { ok: false, reason: 'no_challenge', status: first.status };
+    // issued here. Keep the fetched page and final URL: on a 200 the caller
+    // can run the normal verdict without spending another fetch.
+    return {
+      ok: false,
+      reason: 'no_challenge',
+      status: first.status,
+      html: firstBody,
+      finalUrl: first.url || targetUrl,
+    };
   }
   const testCookies = cookiePairsWithPrefix(first, TEST_COOKIE_PREFIX);
   if (testCookies.length === 0) {

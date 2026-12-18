@@ -110,7 +110,11 @@ export async function checkDistinctUsername(db, key, usernameKey, now, limit) {
   return { allowed: true, distinct: count + 1, retryAfter: retryAfterSeconds(now) };
 }
 
-/** Purge stale windows and membership rows (cron + defensive). */
+/**
+ * Purge stale windows and membership rows (cron + defensive).
+ * The window_start/hour_start indexes (migration 0008) keep both DELETEs
+ * off a full table scan.
+ */
 export async function purgeRateLimits(db, now) {
   await db
     .prepare('DELETE FROM rate_counters WHERE window_start < ?')

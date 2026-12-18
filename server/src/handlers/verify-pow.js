@@ -26,9 +26,12 @@
 //            handlers/verify.js).
 //
 // Any Anubis failure is retryable 503 anubis_blocked (retry-after: 5): the
-// extension still holds a solvable position and re-begins. The clearance
-// cookie never leaves the invocation; nothing Anubis-related is persisted
-// beyond the public challenge parameters.
+// extension still holds a solvable position and re-begins. If Anubis is
+// dropped between begin and complete (the redemption sees real content
+// instead of a challenge), complete runs the normal verdict on that page
+// instead of looping on anubis_blocked. The clearance cookie never leaves
+// the invocation; nothing Anubis-related is persisted beyond the public
+// challenge parameters.
 
 import { json, jsonError, MAX_UNAUTH_BODY_BYTES, readTextCapped } from '../http.js';
 import { readJsonBody } from '../auth.js';
@@ -288,7 +291,7 @@ export async function handleVerifyPowComplete(request, env, now) {
   }
 
   const targetUrl = targetUrlFor(env, carrier, usernameKey, token);
-  const result = await redeemAndFetch({
+  let result = await redeemAndFetch({
     env,
     targetUrl,
     pow: {
@@ -316,7 +319,34 @@ export async function handleVerifyPowComplete(request, env, now) {
       logRun({ phase: 'complete', carrier, outcome: 'not_found', anubisVersion: result.anubisVersion });
       return jsonError('token_not_found', request, env, 404);
     }
-    return failAnubis();
+    if (result.reason === 'no_challenge' && result.status === 200) {
+      // Anubis was dropped between begin and complete: the redemption's
+      // first GET already saw the real page instead of a challenge, so
+      // there is nothing left to redeem. Run the normal verdict on that
+      // page instead of 503-looping until the client happens to re-begin
+      // into anubis_not_required.
+      if (ANUBIS_PAGE_RE.test(result.html || '')) {
+        // A garbled Anubis page parses as no_challenge too: still retryable,
+        // and never parsed as content.
+        return failAnubis();
+      }
+      // Same pinned-target guard as the cleared fetch: a redirect must
+      // never steer the verdict.
+      const landed = new URL(result.finalUrl || targetUrl);
+      const pinned = new URL(targetUrl);
+      if (landed.host !== pinned.host || landed.pathname !== pinned.pathname) {
+        return failAnubis();
+      }
+      result = {
+        ok: true,
+        html: result.html,
+        status: result.status,
+        finalUrl: result.finalUrl,
+        anubisVersion: result.anubisVersion,
+      };
+    } else {
+      return failAnubis();
+    }
   }
 
   if (result.status !== 200) {

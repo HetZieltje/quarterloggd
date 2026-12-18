@@ -156,14 +156,55 @@ function newPublicId() {
 }
 
 /**
+ * Per-user device cap. device_id is client-chosen and challenge issuance is
+ * only loosely rate-limited, so without a bound one account could accumulate
+ * unlimited devices rows - each with its own signed-request rate bucket and
+ * unbounded nonces/rate_reads growth. 32 comfortably covers laptop + desktop
+ * + phone + tablet plus reinstalls and spares. The count includes revoked
+ * rows: revoke must not recycle a slot, or the bound could be evaded by
+ * revoking and re-verifying forever.
+ */
+export const MAX_DEVICES_PER_USER = 32;
+
+/**
+ * Rename recovery write (section 5.1): re-attach an unverified user
+ * (username_key NULL) to the challenge's free name. The conditional update
+ * loses to a concurrent squat: zero rows changed -> 409 (token already
+ * consumed). Shared by the main tail and the batch-conflict path, where a
+ * concurrent same-deviceId verify can surface the same recovery state late.
+ */
+async function recoverDeviceUser(db, request, env, usernameKey, canonicalUsername, existingDevice, deviceUser) {
+  // A revoked device stays revoked: re-attachment requires a live device
+  // (the owner can always bind a fresh one instead).
+  if (existingDevice.revoked_at != null) {
+    return { ok: false, response: jsonError('device_revoked', request, env, 403) };
+  }
+  const recovered = await db
+    .prepare(
+      `UPDATE users SET username_key = ?, username = ?
+       WHERE id = ? AND username_key IS NULL
+         AND NOT EXISTS (SELECT 1 FROM users WHERE username_key = ? AND id != ?)`,
+    )
+    .bind(usernameKey, canonicalUsername, deviceUser.id, usernameKey, deviceUser.id)
+    .run();
+  if (!recovered.meta || recovered.meta.changes === 0) {
+    return { ok: false, response: jsonError('username_taken', request, env, 409) };
+  }
+  return { ok: true, userId: deviceUser.id };
+}
+
+/**
  * Verdict tail (shared with verify-pow): takes a POSITIVE verdict
  * (canonicalUsername from the fetched page) and performs the username_changed
  * check, atomic single-use consumption, rename recovery, user upsert and
  * device upsert - exactly the semantics of the original inline verify tail.
  */
 export async function finalizeBinding(opts) {
-  const { request, env, now, db, token, usernameKey, challenge, deviceId, existingDevice, deviceUser } = opts;
-  let { existingUser } = opts;
+  const { request, env, now, db, token, usernameKey, challenge, deviceId, pubkeyJwk } = opts;
+  // existingUser/existingDevice/deviceUser are re-read after a UNIQUE
+  // conflict: a concurrent verify can change all three between precheck and
+  // the binding writes.
+  let { existingUser, existingDevice, deviceUser } = opts;
   let { canonicalUsername } = opts;
   const claimNewAccount = opts.claimNewAccount === true;
 
@@ -227,23 +268,9 @@ export async function finalizeBinding(opts) {
   // another active user took the name first -> 409 (token already consumed).
   let recoveredUserId = null;
   if (!existingUser && existingDevice && deviceUser && deviceUser.username_key == null) {
-    // A revoked device stays revoked: re-attachment requires a live device
-    // (the owner can always bind a fresh one instead).
-    if (existingDevice.revoked_at != null) {
-      return jsonError('device_revoked', request, env, 403);
-    }
-    const recovered = await db
-      .prepare(
-        `UPDATE users SET username_key = ?, username = ?
-         WHERE id = ? AND username_key IS NULL
-           AND NOT EXISTS (SELECT 1 FROM users WHERE username_key = ? AND id != ?)`,
-      )
-      .bind(usernameKey, canonicalUsername, deviceUser.id, usernameKey, deviceUser.id)
-      .run();
-    if (!recovered.meta || recovered.meta.changes === 0) {
-      return jsonError('username_taken', request, env, 409);
-    }
-    recoveredUserId = deviceUser.id;
+    const rec = await recoverDeviceUser(db, request, env, usernameKey, canonicalUsername, existingDevice, deviceUser);
+    if (!rec.ok) return rec.response;
+    recoveredUserId = rec.userId;
   }
 
   // Upsert user (canonical case from the profile). A recovered user was
@@ -301,45 +328,140 @@ export async function finalizeBinding(opts) {
         userId = inserted.meta.last_row_id;
       }
     } catch (err) {
-      // Two concurrent verifies for the same free username: the loser hits
-      // the UNIQUE constraint after its token was consumed. Re-read instead
-      // of 500ing: the loser attaches to the winner unconditionally (token
-      // proof alone, the same policy as a fresh device on an active user),
-      // so the device upsert below adds its row onto winner.id.
+      // UNIQUE here is either the username_key race (the loser attaches to
+      // the winner unconditionally - token proof alone, the same policy as a
+      // fresh device on an active user) or a concurrent verify that committed
+      // the same device_id first: device_id is globally unique but not
+      // secret, so two verifies can present the same fresh id. Re-read the
+      // binding state instead of guessing which constraint fired; the batch
+      // rolled back, so no user row was stranded.
       if (!/UNIQUE/i.test(String(err && err.message))) throw err;
-      const winner = await db
-        .prepare('SELECT id, public_id FROM users WHERE username_key = ?')
-        .bind(usernameKey)
-        .first();
-      if (!winner) return jsonError('verify_failed', request, env, 500);
-      userId = winner.id;
-      publicId = winner.public_id || null;
-      deviceInserted = false;
+      const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+      if (!fresh.ok) {
+        return jsonError(fresh.response.code, request, env, fresh.response.status);
+      }
+      if (fresh.existingDevice && fresh.existingUser) {
+        // Same account re-verified concurrently presenting the same
+        // device_id: precheckBinding only returns ok here when the device
+        // already belongs to that user, so refresh the binding like the
+        // UPDATE branch below.
+        userId = fresh.existingUser.id;
+        publicId = fresh.existingUser.public_id || null;
+        existingDevice = fresh.existingDevice;
+        deviceUser = fresh.deviceUser;
+        deviceInserted = false;
+      } else if (fresh.existingDevice) {
+        // The device row won the race and its owner is unverified with the
+        // name free - the rename-recovery state, surfaced late.
+        const rec = await recoverDeviceUser(db, request, env, usernameKey, canonicalUsername, fresh.existingDevice, fresh.deviceUser);
+        if (!rec.ok) return rec.response;
+        userId = rec.userId;
+        publicId = (fresh.deviceUser && fresh.deviceUser.public_id) || null;
+        existingDevice = fresh.existingDevice;
+        deviceUser = fresh.deviceUser;
+        deviceInserted = false;
+      } else {
+        const winner =
+          fresh.existingUser ||
+          (await db
+            .prepare('SELECT id, public_id FROM users WHERE username_key = ?')
+            .bind(usernameKey)
+            .first());
+        if (!winner) return jsonError('verify_failed', request, env, 500);
+        userId = winner.id;
+        publicId = winner.public_id || null;
+        existingDevice = null;
+        deviceUser = null;
+        deviceInserted = false;
+      }
     }
   }
 
   // Upsert device (skipped when the batch above already inserted it).
-  // Re-binding the same device for the same user refreshes the key and
-  // clears a previous revocation (intentional re-verification).
+  // Re-binding the same device for the same user refreshes the owner, the
+  // key and clears a previous revocation (intentional re-verification).
+  // user_id is rewritten too so the latent new-user path can never leave the
+  // row pointing at a previous owner.
   if (!deviceInserted) {
     if (existingDevice) {
       await db
         .prepare(
-          'UPDATE devices SET pubkey_jwk = ?, last_seen_at = ?, revoked_at = NULL WHERE device_id = ?',
+          'UPDATE devices SET user_id = ?, pubkey_jwk = ?, last_seen_at = ?, revoked_at = NULL WHERE device_id = ?',
         )
-        .bind(challenge.pubkey_jwk, now, deviceId)
+        .bind(userId, challenge.pubkey_jwk, now, deviceId)
         .run();
     } else {
-      await db
+      // Single-statement cap + conflict guard: the WHERE subquery makes the
+      // per-user device count atomic with the insert (no check-then-insert
+      // race), and ON CONFLICT DO NOTHING turns a concurrent same-deviceId
+      // verify into a 0-row insert instead of an unhandled UNIQUE 500.
+      const inserted = await db
         .prepare(
-          'INSERT INTO devices (user_id, device_id, pubkey_jwk, name, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, NULL, ?, ?, NULL)',
+          `INSERT INTO devices (user_id, device_id, pubkey_jwk, name, created_at, last_seen_at, revoked_at)
+           SELECT ?, ?, ?, NULL, ?, ?, NULL
+           WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ?) < ?
+           ON CONFLICT(device_id) DO NOTHING`,
         )
-        .bind(userId, deviceId, challenge.pubkey_jwk, now, now)
+        .bind(userId, deviceId, challenge.pubkey_jwk, now, now, userId, MAX_DEVICES_PER_USER)
         .run();
+      if (!inserted.meta || inserted.meta.changes === 0) {
+        return resolveDeviceInsertMiss({
+          request,
+          env,
+          now,
+          db,
+          usernameKey,
+          deviceId,
+          challenge,
+          pubkeyJwk,
+          userId,
+          publicId,
+          canonicalUsername,
+        });
+      }
     }
   }
 
   return json({ userId, publicId, username: canonicalUsername }, request, env, 200);
+}
+
+/**
+ * The guarded device INSERT wrote 0 rows: either the user is at
+ * MAX_DEVICES_PER_USER or a concurrent verify committed the same device_id
+ * first (device ids are not secret, so this race is real). Resolve it the
+ * same way precheckBinding would have instead of returning an unhandled
+ * error after the token was consumed.
+ */
+async function resolveDeviceInsertMiss(opts) {
+  const { request, env, now, db, usernameKey, deviceId, challenge, pubkeyJwk, userId, publicId, canonicalUsername } = opts;
+  const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  if (!fresh.ok) {
+    return jsonError(fresh.response.code, request, env, fresh.response.status);
+  }
+  if (fresh.existingDevice) {
+    if (fresh.existingDevice.user_id !== userId) {
+      // The device now belongs to another account: same verdict precheck
+      // would have returned had it seen the row.
+      return jsonError('device_conflict', request, env, 409);
+    }
+    // Same user re-bound concurrently: refresh like the UPDATE branch.
+    await db
+      .prepare(
+        'UPDATE devices SET user_id = ?, pubkey_jwk = ?, last_seen_at = ?, revoked_at = NULL WHERE device_id = ?',
+      )
+      .bind(userId, challenge.pubkey_jwk, now, deviceId)
+      .run();
+    return json({ userId, publicId, username: canonicalUsername }, request, env, 200);
+  }
+  const count = await db
+    .prepare('SELECT COUNT(*) AS n FROM devices WHERE user_id = ?')
+    .bind(userId)
+    .first();
+  if (count && count.n >= MAX_DEVICES_PER_USER) {
+    return jsonError('device_limit_reached', request, env, 409);
+  }
+  // No device row and under the cap: the 0-row insert is unexplained.
+  return jsonError('verify_failed', request, env, 500);
 }
 
 /** Shared plumbing for both verify carriers: signature + device checks.

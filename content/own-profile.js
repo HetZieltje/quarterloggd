@@ -3628,16 +3628,39 @@
         // count to their nearest quarter.
         const qc = new Array(21).fill(0);
         let parsedCols = 0;
-        cols.forEach(col => {
+        // Re-treat idempotence (same rule as the foreign renderGraph): once
+        // treated, the live columns are the generated quarter ones whose
+        // rating:N hrefs carry the floored half-star bin - parsing them as
+        // native columns would re-bin every count into the wrong quarter. The
+        // saved native originals are the count source; a Turbo restore that
+        // lost them leaves generated columns carrying exact per-quarter
+        // counts, which are read directly with the moves skipped (they are
+        // already baked in).
+        let countCols = cols, quarterDirect = false;
+        const firstTreated = cols[0] && cols[0].querySelector && cols[0].querySelector('a[data-qs-native]');
+        if (firstTreated) {
+          const colHost = cols[0].parentElement;
+          if (colHost && colHost.__qsOriginalCols && colHost.__qsOriginalCols.length) {
+            countCols = colHost.__qsOriginalCols;
+          } else if (cols.every(c => c.querySelector && c.querySelector('a[data-qs-native]'))) {
+            quarterDirect = true;
+          }
+        }
+        countCols.forEach(col => {
           const a = col.querySelector('a[href]');
-          const m = /rating:(\d+)/.exec(a.getAttribute('href') || '');
-          const n = m ? parseInt(m[1], 10) : 0;
           const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
           const c = cm ? parseInt(cm[1], 10) : 0;
           if (cm) parsedCols++;
-          if (n >= 1 && n <= 10) qc[2 * n] += c;
+          if (quarterDirect) {
+            const qi = a && a.hasAttribute('data-qs-qi') ? parseInt(a.getAttribute('data-qs-qi'), 10) : 0;
+            if (qi >= 1 && qi <= 20) qc[qi] += c;
+          } else {
+            const m = /rating:(\d+)/.exec((a && a.getAttribute('href')) || '');
+            const n = m ? parseInt(m[1], 10) : 0;
+            if (n >= 1 && n <= 10) qc[2 * n] += c;
+          }
         });
-        exact.forEach(v => {
+        if (!quarterDirect) exact.forEach(v => {
           const sq = 2 * Math.floor(v * 2); // where the server counted it
           const tq = Math.round(v * 4); // nearest quarter
           if (sq < 1 || sq > 20 || tq < 1 || tq > 20) return;

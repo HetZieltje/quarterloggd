@@ -72,12 +72,20 @@ export async function handleChallenge(request, env, now) {
   // consume one unit per IP instead of a victim's whole budget. The marker
   // lives in rate_reads_seen under a "ch:" ip prefix (purged with the other
   // rate rows) so it never collides with read-tier membership rows.
+  //
+  // The marker is claimed BEFORE the charge: INSERT OR IGNORE lands for
+  // exactly one of any concurrent first-asks (the (ip, username_key,
+  // hour_start) primary key decides), so racing requests cannot
+  // double-charge the shared budget. Only the request that lands the marker
+  // pays; a rejected charge deletes the marker again so "marker exists"
+  // keeps meaning "this IP already paid". A missing meta is treated as
+  // claimed - over-charging is the safe direction.
   const seenKey = `ch:${ip}`;
-  const seen = await env.DB
-    .prepare('SELECT 1 FROM rate_reads_seen WHERE ip = ? AND username_key = ? AND hour_start = ?')
+  const marker = await env.DB
+    .prepare('INSERT OR IGNORE INTO rate_reads_seen (ip, username_key, hour_start) VALUES (?, ?, ?)')
     .bind(seenKey, usernameKey, hourStart)
-    .first();
-  if (!seen) {
+    .run();
+  if (!marker.meta || marker.meta.changes !== 0) {
     const perUser = await checkAndIncrement(
       env.DB,
       `ch-user:${usernameKey}:${hourStart}`,
@@ -85,14 +93,14 @@ export async function handleChallenge(request, env, now) {
       CHALLENGE_PER_USERNAME_PER_HOUR,
     );
     if (!perUser.allowed) {
+      await env.DB
+        .prepare('DELETE FROM rate_reads_seen WHERE ip = ? AND username_key = ? AND hour_start = ?')
+        .bind(seenKey, usernameKey, hourStart)
+        .run();
       return jsonError('rate_limited', request, env, 429, { retryAfterSeconds: perUser.retryAfter }, {
         'retry-after': String(perUser.retryAfter),
       });
     }
-    await env.DB
-      .prepare('INSERT OR IGNORE INTO rate_reads_seen (ip, username_key, hour_start) VALUES (?, ?, ?)')
-      .bind(seenKey, usernameKey, hourStart)
-      .run();
   }
 
   // Cap outstanding unused challenges per (username, key) by evicting the

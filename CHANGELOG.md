@@ -2,6 +2,26 @@
 
 ### Changed
 
+- (2.8.62) The profile histogram no longer re-bins its counts when it is
+  rebuilt a second time. After a Turbo restore dropped the saved native
+  columns, the rebuild read the live quarter columns as the site's half-star
+  ones and pushed every count into the wrong quarter. It now counts from the
+  saved native columns when they are there, and from the quarter columns' own
+  exact counts when they are not, skipping the moves that are already baked
+  in. The sync server was hardened in the same pass: deleting a rating now
+  checks the account is verified before it leaves a delete marker, the same
+  check pushing already makes, so an unverified account cannot override real
+  ratings; each account is capped at 32 bound devices and a full cap returns a
+  clear error instead of quietly dropping a device; the scheduled cleanup of
+  the worker's expired rate-limit rows now uses indexes instead of scanning
+  every row; when the bot wall is dropped between the start and the end of a
+  rating check, the worker reads the page it already fetched instead of
+  retrying forever; two first-asks for the same name at the same moment now
+  spend the shared hourly budget once instead of twice; a rejected rating
+  echoes the game id back in a form the client can match, instead of a raw
+  object the client read as accepted; two devices verifying at the same moment
+  no longer collide into an error; and a device row can no longer be left
+  pointing at no account.
 - (2.8.61) The quarter fill is pinned to the site's own markup and repaints
   itself on every event that can move it. The fill edge now rides a marker
   class and a row custom property that outrank the site's own rules, so the
