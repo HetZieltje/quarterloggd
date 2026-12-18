@@ -2,3 +2,27 @@ node_modules/
 test/.fixtures/
 # Built test mirror (node test/bgd-make-test-ext.js) - never commit it.
 test/extension-test/
+# Local-only docs and harnesses, scrubbed from the public history on 2026-12-17
+# but kept on disk. Never commit or push them.
+/AGENTS.md
+/docs/preview-injection.md
+/test/bgd-companion-stub.js
+/test/bgd-https-fixture.js
+/test/bgd-mock-server.js
+/test/bgd-proc-check.js
+/test/bgd-run-against.ps1
+/test/cdp-content-test.js
+/test/cdp-foreign-test.js
+/test/cdp-sync-test.js
+/test/e2e.md
+/test/harness.html
+/test/preview-cdp-inject.js
+/test/preview-inject.js
+/test/preview-register-ext.js
+/test/preview-static-server.js
+/test/qs-create-harness-tab.js
+# Local-only build and audit artifacts.
+/release/
+/store-assets/
+/test/audit-reports/
+/tmp-diag.js
