@@ -527,6 +527,7 @@
     fixStaticRow: fixStaticRow, restoreStaticRow: restoreStaticRow, rowGameId: rowGameId,
     clipOffsetForEl: clipOffsetForEl, clipOffsetForFrac: clipOffsetForFrac,
     pageEdgeForFrac: pageEdgeForFrac, edgeCorrectionForFrac: edgeCorrectionForFrac,
+    elbowOffsetForFrac: elbowOffsetForFrac,
     glyphInfoFor: glyphInfoFor, glyphAreaCurve: glyphAreaCurve
   };
 })();

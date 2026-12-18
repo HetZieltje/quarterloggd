@@ -660,15 +660,14 @@
     return widget;
   }
 
-  // v2.8.70: hover steps are equal quarters again. v2.8.56 pinned the steps to
-  // the fill landmarks (the elbows at .335 and .665), which left the leading
-  // third of every star reading i+.0, so the rating never stepped up until the
-  // cursor had travelled a third of the way across the star. The star is now
-  // split into four equal quarters and the quarter under the pointer gives that
-  // many quarters of the star filled: the left quarter reads i+.25 the moment
-  // the pointer enters the star and the right quarter reads the whole star. The
-  // painted fill shape (elbow, centre line) is unchanged; it is the visual form
-  // of the value, not the step position.
+  // v2.8.72: the hover steps sit on the fill landmarks, the same points the
+  // painted fill edges stop on. v2.8.70 split the star into four equal
+  // quarters, which stepped the rating up before the cursor had reached the
+  // elbow the .25 fill ends on and left the middle band wider than the fill
+  // between the landmarks. Now the rating leaves i+.25 at the star's left
+  // elbow, i+.5 at its centre line and i+.75 at its mirrored right elbow, so
+  // every step happens exactly where the fill edge of the previous value
+  // sits and the middle band is as wide as the painted fill between them.
   // Which star position + quarter is under clientX? Returns { pos, stars } or null.
   // Fractions are measured against the glyph box (not the padded label box).
   // The padding gaps belong to the previous star's full step: the trailing
@@ -677,6 +676,7 @@
   // trailing padding after the last star.
   function zoneAt(starsEl, clientX) {
     const labels = starsEl.children;
+    const geom = window.__bgdQSGeometry;
     let prev = -1; // index of the last star box lying left of clientX
     let last = -1; // index of the last star box with a measurable glyph
     for (let i = 0; i < labels.length; i++) {
@@ -686,10 +686,21 @@
       if (r.width <= 0) continue;
       last = i;
       if (clientX >= r.left && clientX <= r.right) {
-        const frac = (clientX - r.left) / r.width;
-        // epsilon keeps a pointer exactly on a quarter boundary (e.g. 50% of a
-        // star) in the upper quarter instead of dropping to the lower one
-        const q = Math.max(0, Math.min(3, Math.floor(frac * 4 + 1e-9)));
+        const x = clientX - r.left;
+        // The step boundaries are the fill landmarks themselves, read through
+        // the same helper the paint path uses so the step and the fill can
+        // never drift apart; the fixed fractions are the dead-context fallback.
+        const eL = geom && geom.elbowOffsetForFrac
+          ? geom.elbowOffsetForFrac(0.25, r.width) : r.width * (558 / 1664);
+        const eR = geom && geom.elbowOffsetForFrac
+          ? geom.elbowOffsetForFrac(0.75, r.width) : r.width * (1106 / 1664);
+        // epsilon keeps a pointer exactly on a landmark in the upper band
+        // instead of dropping to the lower one
+        let q;
+        if (x + 1e-9 < eL) q = 0;
+        else if (x + 1e-9 < r.width / 2) q = 1;
+        else if (x + 1e-9 < eR) q = 2;
+        else q = 3;
         // v1.8.0: the supported range starts at 0.5 - the lowest quarter snaps up.
         return { pos: i + 1, stars: Math.max(0.5, i + (q + 1) / 4) };
       }

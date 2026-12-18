@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.72) The hover rating now steps at the star's fill landmarks instead of
+  equal quarters. The rating leaves a quarter star at the star's left elbow,
+  the half star at its centre line and the three-quarter star at its mirrored
+  right elbow, the same points the painted fill edges stop on. The middle band
+  between the elbow and the centre is now as wide as the fill between them, so
+  the step up to the half star waits until the cursor reaches the elbow the
+  quarter fill ends on instead of firing early at the quarter mark.
 - (2.8.71) Review cards now show quarter-star ratings. The game page's Reviews
   section and the reviews page render each reviewer's rating at the site's
   floored half-star width, so a 2.75 review shows as two and a half stars. The
