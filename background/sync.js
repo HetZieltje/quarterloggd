@@ -53,6 +53,9 @@
   // entries with nothing to honor them until the next pull alarm.
   const RETRY_ALARM = 'qs2-retry';
   const HTTP_TIMEOUT_MS = 15000;
+  // Date is response-time and second-resolution; writing this far behind it
+  // keeps the reconciled meta at or before the worker's receive-time clamp.
+  const PUSH_DATE_BACKOFF_MS = 15000;
   const PROOF_READ_TTL_MS = 15 * 60 * 1000;
   const PROOF_DEVICE_TTL_MS = 60 * 1000;
 
@@ -121,6 +124,35 @@
     if (!b || !Number.isFinite(b.updatedAt)) return true;
     if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt;
     return String(a.deviceId || '') > String(b.deviceId || '');
+  }
+
+  // Push responses do not echo per-record stamps, but they do carry a server
+  // clock: an explicit serverNow when the worker provides one, otherwise the
+  // HTTP Date header. Date has one-second resolution and is stamped at
+  // response time (after the worker already clamped updatedAt), so it is used
+  // only to prove a pushed stamp was future; the meta is written behind that
+  // estimate and the next pull adopts the server's exact stored stamp.
+  function pushServerClock(res) {
+    const jsonNow = res && res.json ? Number(res.json.serverNow) : NaN;
+    if (Number.isFinite(jsonNow) && jsonNow > 0) {
+      return { at: jsonNow, futureSlackMs: 0, writeBackoffMs: 0 };
+    }
+    const headers = res && res.headers;
+    let raw = null;
+    if (headers && typeof headers.get === 'function') {
+      raw = headers.get('date') || headers.get('Date');
+    } else if (headers) {
+      raw = headers.date !== undefined ? headers.date : headers.Date;
+    }
+    const parsed = raw === null || raw === undefined ? NaN : Date.parse(String(raw));
+    if (!Number.isFinite(parsed) || parsed <= 0) return null;
+    return { at: parsed, futureSlackMs: 1000, writeBackoffMs: PUSH_DATE_BACKOFF_MS };
+  }
+
+  function reconciledPushUpdatedAt(updatedAt, clock) {
+    if (!clock || !Number.isFinite(updatedAt) || updatedAt <= 0) return updatedAt;
+    if (updatedAt <= clock.at + clock.futureSlackMs) return updatedAt;
+    return Math.max(1, clock.at - clock.writeBackoffMs);
   }
 
   // Session identity chain (proof gate): the session name is
@@ -212,6 +244,10 @@
     let pulling = false;
     let drainRequested = false;
     let chain = Promise.resolve();
+    // Public lastError remains a string for backward-compatible options
+    // consumers. Track which subsystem owns it so one subsystem's success
+    // cannot erase a retry-pending failure from another subsystem.
+    const lastErrorRecords = {};
     // Bumped by disableSync(): in-flight pull/drain loops capture the epoch
     // when they start and abort at their next checkpoint when it moved, so
     // switching to local mode stops not only future but also pending work
@@ -219,11 +255,62 @@
     let syncEpoch = 0;
 
     function setState(next) { state = next; }
+    function protectedLastError(code) {
+      return code === 'queue_full' || code === 'device_revoked' ||
+        code === 'ratings_guard' || String(code || '').indexOf('device_revoked;') === 0;
+    }
+    function inferErrorSource(code) {
+      const text = String(code || '');
+      if (text === 'queue_full') return 'push';
+      if (text === 'ratings_guard' || text.indexOf('pull') === 0) return 'pull';
+      if (text.indexOf('push') === 0) return 'push';
+      if (text === 'fetch_unavailable') return 'pull';
+      if (text === 'storage_quota_exceeded') return 'storage';
+      if (text.indexOf('alarm') === 0 || text.indexOf('ensureAlarm') === 0) return 'alarm';
+      return 'unknown';
+    }
+    async function recordSubsystemError(code, source) {
+      const text = String(code || 'sync_failed');
+      const owner = source || inferErrorSource(text);
+      lastErrorRecords[owner] = { code: text, at: now() };
+      try { await store.setLastError(text); }
+      catch (e) {
+        try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e && e.message) || e) }); } catch (_) {}
+      }
+    }
+    async function clearSubsystemError(source) {
+      // Compare the VISIBLE error against the record this subsystem last
+      // wrote - not inferErrorSource(current), which cannot recognize codes
+      // like http_503 (no pull/push prefix) and would leave them stuck.
+      const prev = lastErrorRecords[source];
+      delete lastErrorRecords[source];
+      let settings = null;
+      try { settings = await store.getSettings(); } catch (_) { settings = null; }
+      const current = settings && settings.lastError;
+      // Protected codes (queue_full, device_revoked, ratings_guard) survive a
+      // success in ANOTHER subsystem, but a same-subsystem success still
+      // resolves them - e.g. a drained queue must clear its own queue_full.
+      if (protectedLastError(current) &&
+          !(prev && current === prev.code && inferErrorSource(current) === source)) return;
+      if (current && prev && current === prev.code) {
+        await store.setLastError(null).catch(function (e) {
+          try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e && e.message) || e) }); } catch (_) {}
+        });
+        return;
+      }
+      const remaining = Object.keys(lastErrorRecords).map(function (key) { return lastErrorRecords[key]; })
+        .sort(function (a, b) { return b.at - a.at; });
+      if (remaining.length) {
+        await store.setLastError(remaining[0].code).catch(function (e) {
+          try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e && e.message) || e) }); } catch (_) {}
+        });
+      }
+    }
     // Errors land in lastError (options tiles), never swallowed. Best
     // effort recording: a failed record is itself logged to debug.
-    function recordError(err, label) {
+    function recordError(err, label, source) {
       const msg = String((err && err.message) || err || label || 'sync_failed');
-      return store.setLastError(msg).catch(function (e2) {
+      return recordSubsystemError(msg, source || inferErrorSource(msg)).catch(function (e2) {
         try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e2 && e2.message) || e2) }); } catch (_) {}
       });
     }
@@ -310,6 +397,17 @@
 
     /* ---------------- alarms ---------------- */
 
+    function createPullAlarm() {
+      try {
+        const maybe = chromeApi.alarms.create(PULL_ALARM, { periodInMinutes: PULL_PERIOD_MINUTES });
+        if (maybe && typeof maybe.catch === 'function') {
+          maybe.catch(function (err) { return recordError(err || new Error('alarm_create_failed'), 'alarm_create_failed', 'alarm'); });
+        }
+      } catch (err) {
+        return recordError(err || new Error('alarm_create_failed'), 'alarm_create_failed', 'alarm');
+      }
+    }
+
     function ensureAlarm() {
       if (!chromeApi || !chromeApi.alarms || typeof chromeApi.alarms.create !== 'function') return;
       // chrome.alarms.create replaces a same-named alarm and restarts its
@@ -320,19 +418,23 @@
           const maybe = chromeApi.alarms.get(PULL_ALARM);
           if (maybe && typeof maybe.then === 'function') {
             maybe.then(function (existing) {
-              if (!existing) chromeApi.alarms.create(PULL_ALARM, { periodInMinutes: PULL_PERIOD_MINUTES });
-            }, function () {});
+              if (!existing) createPullAlarm();
+            }, function (err) {
+              return recordError(err || new Error('alarm_get_failed'), 'alarm_get_failed', 'alarm');
+            });
             return;
           }
           if (typeof chromeApi.alarms.create === 'function') {
             chromeApi.alarms.get(PULL_ALARM, function (existing) {
-              if (!existing) chromeApi.alarms.create(PULL_ALARM, { periodInMinutes: PULL_PERIOD_MINUTES });
+              if (!existing) createPullAlarm();
             });
             return;
           }
         } catch (_) { /* fall through to unconditional create */ }
       }
-      chromeApi.alarms.create(PULL_ALARM, { periodInMinutes: PULL_PERIOD_MINUTES });
+      // Same rejection guard as createPullAlarm: an unrecorded create failure
+      // would leave the periodic pull silently unarmed.
+      createPullAlarm();
     }
     function clearAlarm() {
       if (!chromeApi || !chromeApi.alarms || typeof chromeApi.alarms.clear !== 'function') return;
@@ -473,7 +575,7 @@
         if ((await store.getActiveAccount()) === dev.account) await store.setActiveAccount(null);
         if (typeof store.clearPending === 'function') await store.clearPending();
       });
-      await store.setLastError('device_revoked');
+      await recordSubsystemError('device_revoked', 'auth');
       await refreshState();
     }
 
@@ -609,7 +711,7 @@
         if (!res.ok) {
           // Block-never-drop: the queue keeps its live entries; new edits are
           // refused until a drain succeeds.
-          await store.setLastError('queue_full');
+          await recordSubsystemError('queue_full', 'push');
           return false;
         }
         await store.setMeta(account, gameId, meta);
@@ -645,7 +747,7 @@
       chain = chain.then(function () {
         return processChanges(changes);
       }).catch(async function (err) {
-        await store.setLastError(String(err && err.message || err));
+        await recordSubsystemError(String(err && err.message || err), 'storage');
         setState('error');
       });
       return chain;
@@ -702,12 +804,15 @@
         const res = await signedRequest(dev, 'GET', path);
         if (!res.ok) return { ok: false, res: res };
         const page = res.json;
+        // The page MUST carry a ratings array: a 200 without one (missing key,
+        // wrong type, or a non-object body) is a malformed/version-skewed
+        // response, not an empty page - accepting it would advance the
+        // watermark past records the server never delivered.
         if (!page || typeof page !== 'object' || Array.isArray(page) ||
-            (page.ratings !== undefined && !Array.isArray(page.ratings)) ||
-            (page.more && !Array.isArray(page.ratings))) {
+            !Array.isArray(page.ratings)) {
           return { ok: false, reason: 'ratings_guard' };
         }
-        if (Array.isArray(page.ratings)) records.push.apply(records, page.ratings);
+        records.push.apply(records, page.ratings);
         // serverNow anchors the next since= on the SERVER clock; the client
         // clock must never mix in. Anchor on the FIRST page: pages are ordered
         // by game_id, so a record updated mid-pull can sit below the cursor yet
@@ -787,6 +892,28 @@
             // a tombstone that deletes the server copy. Tombstone edits were
             // queued when they happened.
             const localStars = raw === undefined || raw === null ? null : validStars(raw);
+            // A synced identical value needs no re-push, but a meta stamp left
+            // in the future by a pre-clamp push would keep outranking newer
+            // honest server values. Adopt the server stamp for that synced
+            // copy; an absent local rating counts as the tombstone 0.
+            const sameSyncedValue = Number.isFinite(meta.syncedAt) && meta.syncedAt > 0 &&
+              ((localStars !== null && localStars === stars) ||
+                (localStars === null && stars === 0));
+            if (sameSyncedValue) {
+              const reconciledMeta = {
+                updatedAt: updatedAt,
+                deviceId: deviceId,
+                syncedAt: meta.syncedAt,
+              };
+              if (stars === 0) await store.apply(dev.account, gameId, 0, reconciledMeta);
+              else await store.setMeta(dev.account, gameId, reconciledMeta);
+              if (ctx && ctx.metas) ctx.metas[gameId] = reconciledMeta;
+              if (ctx && ctx.stars) {
+                if (stars === 0) delete ctx.stars[gameId];
+                else ctx.stars[gameId] = stars;
+              }
+              return { applied: true };
+            }
             // Only re-queue when the VALUES differ: a timestamp-frame
             // mismatch alone would push an identical rating every pull.
             if (localStars !== null && localStars !== stars) {
@@ -796,7 +923,7 @@
                 deviceId: meta.deviceId || null,
               }, QUEUE_CAP);
               if (!queued.ok) {
-                await store.setLastError('queue_full');
+                await recordSubsystemError('queue_full', 'pull');
                 return { applied: false, queueFull: true };
               }
               else if (ctx && ctx.queue) ctx.queue[gameId] = { stars: localStars, updatedAt: meta.updatedAt, deviceId: meta.deviceId || null };
@@ -847,7 +974,7 @@
             if (page.reason === 'ratings_guard') {
               // Truncated pull: keep the old watermark so the next pull retries
               // from a safe point, and surface the condition.
-              await store.setLastError('ratings_guard');
+              await recordSubsystemError('ratings_guard', 'pull');
               pullErrorRaised = true;
               pullFailed = true;
               setState('error');
@@ -892,19 +1019,20 @@
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           // Never advance the server watermark on the client clock: a client
           // timestamp stored as serverAt re-opens the S1 bug (since= in the
-          // server frame skips records, tombstones included). Without a real
-          // serverNow keep the previous server anchor (or 0, forcing the next
-          // pull to be full) and only refresh the wall clock used for
-          // retention/display.
+          // server frame skips records, tombstones included). serverAt is
+          // monotonic, so a worker-clock rollback keeps the higher anchor.
+          // Without a real serverNow keep the previous server anchor (or 0,
+          // forcing the next pull to be full) and only refresh the wall clock
+          // used for retention/display.
           const watermark = Number.isFinite(serverNow) && serverNow > 0
-            ? serverNow
+            ? Math.max(lastPull.serverAt, serverNow)
             : lastPull.serverAt;
           await store.setLastPullMeta(dev.account, watermark, now());
           if (mergeQueueFull) await requeueUnpushed(dev.account);
           const currentError = (await store.getSettings()).lastError;
           if (!pullErrorRaised && !revokedAny && !pullFailed &&
               currentError !== 'queue_full' && currentError !== 'device_revoked') {
-            await store.setLastError(null);
+            await clearSubsystemError('pull');
           }
           attempts.pull = 0;
         }
@@ -1003,7 +1131,7 @@
       });
       if (result === null) return { ok: false, skipped: 'disabled' };
       if (!result) {
-        await store.setLastError('queue_full');
+        await recordSubsystemError('queue_full', 'pull');
         return { ok: false, reason: 'queue_full' };
       }
       if (requeued) scheduleDrain(0);
@@ -1079,7 +1207,7 @@
       });
       if (completed === null) return { ok: false, skipped: 'disabled' };
       if (!completed) {
-        await store.setLastError('queue_full');
+        await recordSubsystemError('queue_full', 'pull');
         return { ok: false, reason: 'queue_full' };
       }
       scheduleDrain(0);
@@ -1092,7 +1220,7 @@
       const msg = res && res.json && typeof res.json.error === 'string'
         ? res.json.error
         : (res ? 'http_' + res.status : fallback);
-      await store.setLastError(msg);
+      await recordSubsystemError(msg, kind === 'push' ? 'push' : 'pull');
       setState('error');
       let delay = nextBackoff(kind);
       if (res && res.status === 429 && res.retryAfterMs > 0) {
@@ -1106,7 +1234,7 @@
     }
 
     async function failError(err, kind) {
-      await store.setLastError(String(err && err.message || err || 'sync_failed'));
+      await recordSubsystemError(String(err && err.message || err || 'sync_failed'), kind === 'push' ? 'push' : 'pull');
       setState('error');
       const retryKind = kind === 'push' ? 'push' : 'pull';
       const delay = nextBackoff(retryKind);
@@ -1203,10 +1331,22 @@
               await fail(res, 'push_failed', 'push');
               return { ok: false };
             }
+            // A 200 whose body is not the push contract ({accepted:number,
+            // rejected:[...]}) must not mark entries done: treating a missing
+            // rejected as [] would stamp syncedAt and drop queue entries the
+            // worker never accepted. Bail like an HTTP failure - entries stay
+            // queued and the whole batch retries on the push backoff.
+            const pushBody = res.json;
+            if (!pushBody || typeof pushBody !== 'object' || Array.isArray(pushBody) ||
+                typeof pushBody.accepted !== 'number' || !Array.isArray(pushBody.rejected)) {
+              await failError(new Error('push_bad_response'), 'push');
+              return { ok: false };
+            }
+            const pushClock = pushServerClock(res);
             // The server rejects with [{gameId, reason}]; key retries by the
             // actual game id, not String(object) -> "[object Object]".
             const rejectedByGame = new Map();
-            const rejectedRaw = res.json && Array.isArray(res.json.rejected) ? res.json.rejected : [];
+            const rejectedRaw = pushBody.rejected;
             rejectedRaw.forEach(function (entry) {
               if (entry && typeof entry === 'object') {
                 const gameId = entry.gameId === undefined || entry.gameId === null ? '' : String(entry.gameId);
@@ -1223,7 +1363,11 @@
               const snapshot = { stars: e.stars, updatedAt: e.updatedAt, deviceId: e.deviceId };
               const reason = rejectedByGame.get(gameId);
               if (reason === undefined) {
-                done.push({ gameId: gameId, entry: snapshot });
+                done.push({
+                  gameId: gameId,
+                  entry: snapshot,
+                  metaUpdatedAt: reconciledPushUpdatedAt(snapshot.updatedAt, pushClock),
+                });
                 return;
               }
               reasons.add(reason);
@@ -1267,8 +1411,11 @@
                     const qNow = await store.getQueue(dev.account);
                     const cur = qNow[gameId];
                     if (cur && cur.updatedAt === entry.updatedAt && cur.stars === entry.stars) return;
+                    const stampedAt = Number.isFinite(item.metaUpdatedAt) && item.metaUpdatedAt > 0
+                      ? item.metaUpdatedAt
+                      : metaNow.updatedAt;
                     await store.setMeta(dev.account, gameId, {
-                      updatedAt: metaNow.updatedAt, deviceId: metaNow.deviceId || null, syncedAt: now(),
+                      updatedAt: stampedAt, deviceId: metaNow.deviceId || null, syncedAt: now(),
                     });
                   });
                 }
@@ -1316,11 +1463,11 @@
           }
         }
         if (revokedAccounts.size) {
-          await store.setLastError(rejectionError ? 'device_revoked; ' + rejectionError : 'device_revoked');
+          await recordSubsystemError(rejectionError ? 'device_revoked; ' + rejectionError : 'device_revoked', 'auth');
         } else if (rejectionError) {
-          await store.setLastError(rejectionError);
+          await recordSubsystemError(rejectionError, 'push');
         } else if (existingError !== 'ratings_guard' && existingError !== 'device_revoked' && !queueFullRemains) {
-          await store.setLastError(null);
+          await clearSubsystemError('push');
         }
         if (revokedAccounts.size) {
           // handleRevokedDevice + refreshState left the engine unbound; do
@@ -1375,7 +1522,7 @@
           } else {
             const error = res.json && typeof res.json.error === 'string'
               ? res.json.error : (res.status ? 'http_' + res.status : 'share_reconcile_failed');
-            await store.setLastError(error);
+            await recordSubsystemError(error, 'share');
             return { error: error };
           }
         }
@@ -1390,7 +1537,7 @@
         } else if (!res.ok) {
           const error = res.json && typeof res.json.error === 'string'
             ? res.json.error : (res.status ? 'http_' + res.status : 'share_reconcile_failed');
-          await store.setLastError(error);
+          await recordSubsystemError(error, 'share');
           return { error: error };
         }
         return { ok: true };
@@ -1429,7 +1576,7 @@
         const currentError = (await store.getSettings()).lastError;
         const combined = currentError && currentError !== shareResult.error
           ? shareResult.error + '; ' + currentError : shareResult.error;
-        await store.setLastError(combined);
+        await recordSubsystemError(combined, 'share');
       }
     }
 

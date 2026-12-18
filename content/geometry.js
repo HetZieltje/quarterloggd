@@ -47,6 +47,43 @@
     remember(el, prop);
     if (el.style[prop] !== value) el.style[prop] = value;
   }
+  function restoreSavedStyles(el, props) {
+    const saved = el.__qsGeomSaved;
+    if (!saved) return;
+    props.forEach(prop => {
+      if (!(prop in saved)) return;
+      if (el.style[prop] !== saved[prop]) el.style[prop] = saved[prop];
+      delete saved[prop];
+    });
+    if (!Object.keys(saved).length) delete el.__qsGeomSaved;
+  }
+  // The stylesheet-driven glyph pin (v2.8.61): a pinned row carries one marker
+  // class and ONE uniform star width as a row custom property, and
+  // content/quarter-stars.css sizes .stars-top and its .star spans from them —
+  // the native markup keeps no inline styles of its own. Per-span inline
+  // properties belong to the non-uniform fallback only.
+  const GLYPH_PIN_CLASS = 'qs-glyph-pinned';
+  const PIN_PROPS = ['boxSizing', 'width', 'flexShrink'];
+  function clearGlyphPin(rowEl) {
+    if (rowEl.classList.contains(GLYPH_PIN_CLASS)) rowEl.classList.remove(GLYPH_PIN_CLASS);
+    if (rowEl.style.getPropertyValue('--qs-star-w')) rowEl.style.removeProperty('--qs-star-w');
+    // The custom property was the row's only inline style: drop the emptied
+    // attribute too so the row ends with the native markup (no style attr).
+    if (rowEl.style.length === 0 && rowEl.hasAttribute('style')) rowEl.removeAttribute('style');
+    delete rowEl.__qsGlyphPinW;
+  }
+  // Blink serializes CSS numbers to six significant digits and compacts
+  // inset(), so a wanted value must be normalized through a detached probe
+  // before it is compared against an inline-style readback: 126.046875px
+  // reads back as 126.047px, and comparing the raw wanted string against
+  // that readback never matches, so every repaint rewrites the property.
+  let cssProbe;
+  const cssom = (prop, val) => {
+    if (!cssProbe) cssProbe = document.createElement('div');
+    cssProbe.style[prop] = '';
+    cssProbe.style[prop] = val;
+    return cssProbe.style[prop];
+  };
 
   // Star-glyph area calibration (2.6.3): the visible star is a font glyph whose
   // ink is a star shape, not a rectangle. Clipping the pink row at a plain width
@@ -209,15 +246,29 @@
     const vertex = function (step, pick) {
       for (let x = xTop + step; x >= 0 && x < topY.length; x += step) {
         if (topY[x] < 0) continue;
-        const towardApex = topY[x - step] - topY[x];
         const towardSide = topY[x + step] - topY[x];
-        // Only accept the kink when it sits next to the nearest-boundary pick
-        // and the side point's top edge is flat for more than one column: a
-        // smooth star shape has accidental single-column flat runs on its
-        // gentle slope too, and those are not the elbow.
-        if (towardSide === 0 && towardApex !== 0 && Math.abs(x - pick) <= 1 &&
-            topY[x + step] >= 0 && topY[x + 2 * step] >= 0 &&
-            topY[x + step] === topY[x + 2 * step]) return x - step * 0.5;
+        // v2.8.61: the kink test demands a CLEAN steep entry, not merely a
+        // nonzero approach. The apex edge drops about two rows per column;
+        // the column entering the side point's flat top must drop at least
+        // two rows itself, and the three columns before the run must drop at
+        // least three rows in aggregate. A quantized gentle slope produces
+        // plateaus whose approach is zero or one row — those are not the
+        // elbow, and the old test accepted them whenever they sat within a
+        // column of the nearest-boundary pick. The pick window widens to two
+        // columns: a genuine coarse/hinted kink can sit two columns from the
+        // pick, and the entry test — not the window — is what rejects the
+        // smeared bends of an unhinted raster (the flat run of a 12.8px star
+        // starts two columns early with a one-row entry at both device
+        // scales, while the pick lands on the geometric elbow).
+        if (towardSide !== 0) continue;
+        if (topY[x + step] < 0 || topY[x + 2 * step] < 0) continue;
+        if (topY[x + step] !== topY[x + 2 * step]) continue;
+        const xb = x - step, xf = x - 4 * step;
+        if (xb < 0 || xb >= topY.length || xf < 0 || xf >= topY.length) continue;
+        if (topY[xb] < 0 || topY[xf] < 0) continue;
+        const entry = topY[x] - topY[xb];
+        const approach = topY[xb] - topY[xf];
+        if (entry >= 2 && approach >= 3 && Math.abs(x - pick) <= 2) return x - step * 0.5;
       }
       return pick;
     };
@@ -327,13 +378,22 @@
   function clipOffsetForEl(el, frac, cellWidth) {
     if (!(frac > 0)) return 0;
     if (frac >= 1) return cellWidth;
-    let curve = null;
+    let curve = null, size = 0;
     try {
       const info = glyphInfoFor(el);
       curve = info && glyphAreaCurve(info);
+      size = info ? info.size : 0;
     } catch (e) { curve = null; }
     if (!curve) return frac * cellWidth;
-    return clipOffsetForFrac(curve, frac, cellWidth);
+    // v2.8.61: same landmarks as the static fill. The widget used to clip on
+    // the bare area curve, so its .25/.75 missed the elbow and its .5 missed
+    // the glyph centre line while the static row beside it stopped on the
+    // elbow and the centre. Route through pageEdgeForFrac and express the
+    // page-exact edge back as an offset inside the cell, clamped like the
+    // curve path always was.
+    const rect = el.getBoundingClientRect();
+    const edge = pageEdgeForFrac(curve, frac, rect.left, cellWidth, size);
+    return Math.max(0, Math.min(cellWidth, edge - rect.left));
   }
 
   // Idempotent: unchanged geometry performs no writes (no mutation churn).
@@ -363,17 +423,40 @@
     if (topRects.some(r => r.width <= 0)) return false;
     const baseWidths = baseSpans.map(s => s.getBoundingClientRect().width);
     if (baseWidths.some(w => w <= 0)) return false;
-    // Force border-box so the width we compute below maps 1:1 onto the clip box
-    // regardless of the page's default sizing (the site resets to border-box, but
-    // tippy clones / other contexts may not).
-    setStyle(top, 'boxSizing', 'border-box');
-    for (let i = 0; i < topSpans.length && i < baseSpans.length; i++) {
-      // border-box so the pinned width equals the gray twin's FULL box: with
-      // content-box the padding would make the pink glyph sit ~padding narrower
-      // than its twin, misaligning the clip boundary in flex layouts.
-      setStyle(topSpans[i], 'boxSizing', 'border-box');
-      setStyle(topSpans[i], 'width', baseWidths[i] + 'px');
-      setStyle(topSpans[i], 'flexShrink', '0');
+    // Pin the pink spans to their gray twins' boxes. When every twin measured
+    // one uniform width (within 0.01px; layout snaps widths to the 1/64px grid)
+    // the pin is a row marker class plus a single --qs-star-w custom property,
+    // and quarter-stars.css forces border-box, flex-shrink 0 and that width on
+    // .stars-top and its .star spans — no inline style on the native markup.
+    // Twins that genuinely differ (font fallback, mixed zoom) cannot share one
+    // width, so the whole row falls back to the per-span inline pin below.
+    const maxBaseW = Math.max(...baseWidths);
+    const minBaseW = Math.min(...baseWidths);
+    if (maxBaseW - minBaseW <= 0.01) {
+      // Shed any inline pin a previous fallback paint left before the
+      // stylesheet rules take over; no-op on a clean or already-uniform row.
+      topSpans.forEach(span => restoreSavedStyles(span, PIN_PROPS));
+      restoreSavedStyles(top, ['boxSizing']);
+      if (!rowEl.classList.contains(GLYPH_PIN_CLASS)) rowEl.classList.add(GLYPH_PIN_CLASS);
+      const starW = maxBaseW + 'px';
+      if (rowEl.__qsGlyphPinW !== starW) {
+        rowEl.style.setProperty('--qs-star-w', starW);
+        rowEl.__qsGlyphPinW = starW;
+      }
+    } else {
+      clearGlyphPin(rowEl);
+      // Force border-box so the width we compute below maps 1:1 onto the clip
+      // box regardless of the page's default sizing (the site resets to
+      // border-box, but tippy clones / other contexts may not).
+      setStyle(top, 'boxSizing', 'border-box');
+      for (let i = 0; i < topSpans.length && i < baseSpans.length; i++) {
+        // border-box so the pinned width equals the gray twin's FULL box: with
+        // content-box the padding would make the pink glyph sit ~padding
+        // narrower than its twin, misaligning the clip boundary in flex layouts.
+        setStyle(topSpans[i], 'boxSizing', 'border-box');
+        setStyle(topSpans[i], 'width', baseWidths[i] + 'px');
+        setStyle(topSpans[i], 'flexShrink', '0');
+      }
     }
     // Measure the pink row AFTER pinning so the clip boundary follows where the
     // glyphs actually render (origin offsets and prior compression included).
@@ -466,28 +549,30 @@
     // CSSOM write, so the style observer that feeds mutations back into this
     // helper settles instead of re-entering forever. setStyle records the
     // original width and clip-path so restoreStaticRow can put the site back.
-    if (top.style.width !== widthPx) setStyle(top, 'width', widthPx);
-    if ((top.style.clipPath || '') !== clipPx) setStyle(top, 'clipPath', clipPx);
+    // The wanted values go through the cssom probe first so the comparison is
+    // against the exact string CSSOM echoes back (v2.8.61: trailing-zero cases
+    // like 110.0670px vs the readback 110.067px used to mismatch forever and
+    // rewrite both properties on every repaint).
+    if ((top.style.width || '') !== cssom('width', widthPx)) setStyle(top, 'width', widthPx);
+    if ((top.style.clipPath || '') !== cssom('clipPath', clipPx)) setStyle(top, 'clipPath', clipPx);
     rowEl.__qsGeomStopgap = stopgap;
     return true;
   }
 
-  // Undo the inline styles fixStaticRow wrote (box-sizing, pinned span widths,
-  // flex-shrink, and the 2.6.4 fractional clip-path) back to whatever the site
-  // had. The caller restores the clip width itself (it is a percentage it
-  // preserved separately). Idempotent: a row with nothing recorded performs no
-  // writes.
+  // Undo the pin: drop the stylesheet marker class and --qs-star-w first, then
+  // restore the saved inline width/clip-path on .stars-top and any per-span
+  // inline box-sizing/width/flex-shrink a non-uniform fallback paint wrote
+  // back to whatever the site had. The caller restores the clip width itself
+  // (it is a percentage it preserved separately). Idempotent: a row with
+  // nothing recorded performs no writes.
   function restoreStaticRow(rowEl) {
     if (!rowEl) return;
     rowEl.__qsGeomStopgap = false;
+    clearGlyphPin(rowEl);
     const top = rowEl.querySelector('.stars-top');
-    const els = top ? [top, ...top.querySelectorAll('.star')] : [];
-    els.forEach(el => {
-      const saved = el.__qsGeomSaved;
-      if (!saved) return;
-      Object.keys(saved).forEach(prop => { el.style[prop] = saved[prop]; });
-      delete el.__qsGeomSaved;
-    });
+    if (!top) return;
+    restoreSavedStyles(top, ['width', 'clipPath', 'boxSizing']);
+    [...top.querySelectorAll('.star')].forEach(span => restoreSavedStyles(span, PIN_PROPS));
   }
 
   // Which game owns a .star-ratings-static row? On game pages the row lives
@@ -524,7 +609,19 @@
     // first on every call, so a row that gains a game_id ancestor (or is
     // re-homed under one) refreshes the cache instead of serving it stale.
     if (row.__qsGeomGameId && GAME_ID_RE.test(row.__qsGeomGameId) &&
-        row.__qsGeomGameNode && row.__qsGeomGameNode.contains(row)) return row.__qsGeomGameId;
+        row.__qsGeomGameNode && row.__qsGeomGameNode.contains(row)) {
+      // v2.8.61: re-validate the cached scope before serving it. A second game
+      // card inserted into the same scope, or the owning card's game_id being
+      // rewritten, must not serve the stale id; one subtree query per cached
+      // row is still far cheaper than the seven-level slow path.
+      const ids = new Set();
+      row.__qsGeomGameNode.querySelectorAll('.game-cover[game_id], .quick-access-bar[game_id], .card[game_id], .user-rating[game_id]')
+        .forEach(el => {
+          const v = el.getAttribute('game_id');
+          if (v && GAME_ID_RE.test(v)) ids.add(v);
+        });
+      if (ids.size === 1 && ids.has(row.__qsGeomGameId)) return row.__qsGeomGameId;
+    }
     row.__qsGeomGameId = null;
     row.__qsGeomGameNode = null;
     let node = row.parentElement;

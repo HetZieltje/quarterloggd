@@ -437,6 +437,21 @@
     });
   }
 
+  // Layout-triggered repaint for widgets the scanner deliberately skips because
+  // their live clone already exists. Each game is painted once even when several
+  // surfaces (page, modal, filter) carry clones of it.
+  function repaintLiveWidgets() {
+    const ids = new Set();
+    document.querySelectorAll('.qs-field').forEach(w => {
+      if (w.__qsLive && w.dataset.gameId != null) ids.add(w.dataset.gameId);
+    });
+    ids.forEach(id => renderAll(id));
+  }
+  function repaintOwnSurface() {
+    repaintLiveWidgets();
+    repaintStopgapRows();
+  }
+
   /* ---------------- widget ---------------- */
   function buildWidget(gameId, m, opts) {
     opts = opts || {};
@@ -593,17 +608,32 @@
         Promise.resolve(submitRating(gameId, pos.stars)).catch(err => console.error(LOG, 'submit failed:', err));
       }
     };
+    // Clears any hover/keyboard preview and repaints the committed value. Used
+    // by mouseleave, blur and Escape so an abandoned preview cannot stay painted.
+    const clearPreview = () => {
+      if (!previews.has(gameId)) return;
+      previews.delete(gameId);
+      renderAll(gameId);
+    };
     stars.addEventListener('mousemove', e => {
       const pos = zoneAt(stars, e.clientX);
-      if (pos) { previews.set(gameId, pos.stars); renderAll(gameId); }
+      // Same resolved value: no state change, so no repaint (avoids style churn).
+      if (!pos || previews.get(gameId) === pos.stars) return;
+      previews.set(gameId, pos.stars);
+      renderAll(gameId);
     });
-    stars.addEventListener('mouseleave', () => { previews.delete(gameId); renderAll(gameId); });
+    stars.addEventListener('mouseleave', clearPreview);
+    stars.addEventListener('blur', clearPreview);
     stars.addEventListener('click', e => {
       const pos = zoneAt(stars, e.clientX);
       if (!pos) return;
       commitStars(pos);
     });
     stars.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        if (previews.has(gameId)) { e.preventDefault(); clearPreview(); }
+        return;
+      }
       const s = state.get(gameId);
       const current = parseFloat(stars.dataset.keyboardStars) || (s && s.stars) || 0;
       let next = current;
@@ -640,8 +670,14 @@
   // glyph's own elbow geometry and cached per star element.
   const zoneBoundsCache = new WeakMap();
   function zoneBoundsFor(base, r) {
+    // The glyph raster (and so its elbow positions) depends on the device scale
+    // and on whether the webfont has swapped in, so both are part of the key:
+    // a zoom (DPR) change or a font-status change must not serve pre-zoom or
+    // pre-swap elbows while the painted fill edge moves.
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
+    const fontStatus = (document.fonts && document.fonts.status) || 'n/a';
     const hit = zoneBoundsCache.get(base);
-    if (hit && hit.width === r.width) return hit;
+    if (hit && hit.width === r.width && hit.dpr === dpr && hit.fontStatus === fontStatus) return hit;
     let L = 0.25, R = 0.75; // equal-quarter fallback when the glyph can't be measured
     try {
       const geom = window.__bgdQSGeometry;
@@ -655,7 +691,7 @@
         if (rf > 0.5 && rf < 1) R = rf;
       }
     } catch (_) { /* keep equal quarters */ }
-    const b = { L: L, R: R, width: r.width };
+    const b = { L: L, R: R, width: r.width, dpr: dpr, fontStatus: fontStatus };
     zoneBoundsCache.set(base, b);
     return b;
   }
@@ -666,29 +702,51 @@
     return 0.75;
   }
   // Which star position + quarter is under clientX? Returns { pos, stars } or null.
-  // Fractions are measured against the glyph box (not the padded label box);
-  // pointer in a padding gap snaps to the nearest glyph's edge quarter.
+  // Fractions are measured against the glyph box (not the padded label box).
+  // The padding gaps belong to the previous star's .75 step: inside star i the
+  // value runs i+.0 until L, i+.25 until the centre, i+.5 until R, i+.75 from R
+  // through the gap up to the next star's left edge, and i+1.0 starts exactly
+  // at that empty left edge. Full is reached in the trailing padding after the
+  // last star (the only mouse path to 5.0).
   function zoneAt(starsEl, clientX) {
     const labels = starsEl.children;
-    let nearest = null;
+    let prev = -1; // index of the last star box lying left of clientX
+    let last = -1; // index of the last star box with a measurable glyph
     for (let i = 0; i < labels.length; i++) {
       const base = labels[i].querySelector('.qs-base');
       if (!base) continue;
       const r = base.getBoundingClientRect();
       if (r.width <= 0) continue;
+      last = i;
       if (clientX >= r.left && clientX <= r.right) {
         const frac = (clientX - r.left) / r.width;
         // v1.8.0: the supported range starts at 0.5 - the lowest quarter snaps up.
         return { pos: i + 1, stars: Math.max(0.5, i + quarterValueFor(frac, zoneBoundsFor(base, r))) };
       }
-      const dist = Math.abs(clientX - (r.left + r.width / 2));
-      if (!nearest || dist < nearest.dist) nearest = { dist, left: r.left, i };
+      if (clientX > r.right) { prev = i; continue; }
+      break; // left of this star: leading padding or the gap before it
     }
-    if (nearest) {
-      const q = clientX < nearest.left ? 0 : 3;
-      return { pos: nearest.i + 1, stars: Math.max(0.5, nearest.i + (q + 1) / 4) };
-    }
-    return null;
+    if (last < 0) return null;
+    if (prev < 0) return { pos: 1, stars: 0.5 }; // left of the first star: lowest step
+    if (prev === last) return { pos: prev + 1, stars: prev + 1 }; // trailing padding: full
+    return { pos: prev + 1, stars: prev + 0.75 }; // gap: previous star's .75 step
+  }
+
+  // Compare-before-write for the fill layers: repainting an unchanged value must
+  // not emit style mutation records (the shared observer would only discard
+  // them). Inline styles read back serialized (lengths rounded, colours as rgb,
+  // inset() compacted), so normalize the wanted value through a detached
+  // element before comparing against the inline style.
+  let fillStyleProbe = null;
+  function canonicalStyleValue(prop, val) {
+    if (val === '' || val == null) return '';
+    if (!fillStyleProbe) fillStyleProbe = document.createElement('span');
+    fillStyleProbe.style[prop] = '';
+    fillStyleProbe.style[prop] = val;
+    return fillStyleProbe.style[prop] || val;
+  }
+  function setFillStyle(el, prop, val) {
+    if (el.style[prop] !== canonicalStyleValue(prop, val)) el.style[prop] = val;
   }
 
   // Paints every widget instance for a game: positions the clipped fill layer
@@ -712,7 +770,10 @@
       starsGroup.setAttribute('aria-valuemax', '5');
       starsGroup.setAttribute('aria-valuenow', String(stars));
       starsGroup.setAttribute('aria-valuetext', stars + (stars === 1 ? ' star' : ' stars'));
-      if (!isPreview && stars > 0) starsGroup.dataset.keyboardStars = String(stars);
+      // Refresh on every committed paint (including 0): clearing a pending
+      // preview (blur/Escape/mouseleave) on an unrated game must let the next
+      // Arrow step start from 0.5, not from the abandoned preview value.
+      if (!isPreview) starsGroup.dataset.keyboardStars = String(stars);
     }
     const labels = widget.querySelectorAll('.qs-star');
     // Two passes: measure every star first, then write. Interleaving
@@ -743,15 +804,15 @@
       const label = m.base.closest('.qs-star');
       if (label) label.setAttribute('aria-checked', stars >= pos ? 'true' : 'false');
       if (br.width <= 0) {
-        fill.style.width = '0px'; fill.style.visibility = 'hidden';
-        if (both) { both.style.width = '0px'; both.style.visibility = 'hidden'; }
+        setFillStyle(fill, 'width', '0px'); setFillStyle(fill, 'visibility', 'hidden');
+        if (both) { setFillStyle(both, 'width', '0px'); setFillStyle(both, 'visibility', 'hidden'); }
         return;
       }
       // Align both fill layers exactly over the base glyph box.
       const align = el => {
-        el.style.left = (br.left - lr.left) + 'px';
-        el.style.top = (br.top - lr.top) + 'px';
-        el.style.height = br.height + 'px';
+        setFillStyle(el, 'left', (br.left - lr.left) + 'px');
+        setFillStyle(el, 'top', (br.top - lr.top) + 'px');
+        setFillStyle(el, 'height', br.height + 'px');
       };
       align(fill);
       if (both) align(both);
@@ -788,11 +849,10 @@
             clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
           } else w = br.width * frac;
         } else w = 0;
-        el.style.width = w + 'px';
-        const wantClip = clip || 'none';
-        if (el.style.clipPath !== wantClip) el.style.clipPath = wantClip;
-        el.style.visibility = w > 0 ? 'visible' : 'hidden';
-        el.style.color = color;
+        setFillStyle(el, 'width', w + 'px');
+        setFillStyle(el, 'clipPath', clip || 'none');
+        setFillStyle(el, 'visibility', w > 0 ? 'visible' : 'hidden');
+        setFillStyle(el, 'color', color);
       };
       // Union: dark pink over every clicked or hovered segment.
       setFill(fill, union, '');
@@ -866,7 +926,13 @@
     // v2.6 spike: the first scoped write below must not run on the name
     // fallback while the alias is merely unknown (one bounded retry inside).
     await ensureScopeReady();
-    if (s.busy) return;
+    if (s.busy) {
+      // A second click during an in-flight submit already dropped the hover
+      // preview in commitStars; repaint so the DOM does not keep that abandoned
+      // preview (data-qs-preview, intersection fill) while busy holds the lock.
+      renderAll(gameId);
+      return;
+    }
     interactionEpoch++;
     // Race v1.3.15 (NEW-1): capture the document/account boundary this op belongs
     // to. resetTurboCaches() bumps writeBoundaryEpoch on navigation but does NOT
@@ -1725,13 +1791,15 @@
           scheduleStaleRevalidation(gameId);
         }
       } else if (nativeStars > stored) {
-        // v1.11.0: the server genuinely holds a HIGHER rating than storage
-        // (re-rated elsewhere) - adopt it upward on every surface, not just memory.
-        if (!s.busy) { // v1.11.3: never clobber an in-flight submit's state
-          s.stars = nativeStars;
-          staticRowStars.set(gameId, nativeStars);
-          if (!opts.noZero) storageSet(starsKey(gameId), nativeStars); // v1.11.1: noZero contract
-        }
+        // v2.8.62 (precedence): a VALID stored quarter is the user's own
+        // capture, so a higher server value cannot outrank it. The site floors
+        // 0-10 ratings at render time, so a stored 0.75 can come back as 4.5
+        // (9/2) and adopting upward overwrote the exact local quarter in
+        // storage and in staticRowStars on every load. The server value is
+        // adopted upward only when nothing valid is stored (the branches
+        // above), never over a stored quarter.
+        // A higher in-memory value this session is a live capture: keep it (Race#5).
+        if (!s.busy) s.stars = s.stars > nativeStars ? s.stars : stored;
       } else if (nativeStars === 0 && opts.noZero && !s.busy) {
         // noZero callers (modal) cannot verify absence - never zero, and surface
         // the exact stored quarter instead of leaving the carrier at 0.
@@ -1742,7 +1810,10 @@
     // a newer/higher rating than memory or storage (re-rated on another device
     // while this page was open) — take it. A LOWER native reading is just the
     // floored render of our exact value and must never clobber it (audit F2).
-    if (nativeStars > s.stars && !s.busy) {
+    // v2.8.62: upward adoption is gated on there being NO valid stored quarter —
+    // a stored value is the user's own capture and outranks the server render
+    // (see the precedence branch above); writing it here would undo that.
+    if (nativeStars > s.stars && !s.busy && storedStars == null) {
       s.stars = nativeStars;
       // v1.11.0: the server is authoritative UPWARD too - repaint and persist so
       // profile rows, tooltips, sort and the histogram do not keep a stale lower value.
@@ -1880,7 +1951,11 @@
     guardRender('paint static rows', () => {
       document.querySelectorAll('.star-ratings-static').forEach(r => {
         if (rowGameId(r) !== gameId) return;
-        if (bgdFixStaticRow(r, stars)) recentlyFixedRows.set(r, Date.now());
+        if (!bgdFixStaticRow(r, stars)) return;
+        noteRowPaint(r, gameId, stars);
+        // A paint that landed before the webfont settled is a stopgap: queue the
+        // font-window retry here too, or it survives the font load.
+        if (r.__qsGeomStopgap) scheduleStopgapRetry(r, gameId);
       });
     });
     patchProfileCardsFor(gameId, stars);
@@ -1907,7 +1982,16 @@
         if (cur !== exact) card.setAttribute('data-rating', exact);
         card.dataset.qsLocalWritten = exact;
         const row = card.querySelector('.star-ratings-static');
-        if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
+        if (row && !row.closest('.tippy-box, [data-tippy-root]')) {
+          if (bgdFixStaticRow(row, stars)) {
+            noteRowPaint(row, gameId, stars);
+            if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
+          }
+        }
+        // The card is the reference an open popper was cloned from, so a card
+        // repaint must refresh that popper: nothing else re-runs it when the
+        // local quarter resolves after the tooltip was already shown.
+        refixOpenTips(card, false);
       });
     });
   }
@@ -1928,6 +2012,31 @@
     });
   }
 
+  // v2.8.61: the clones a native field owns under its parent subtree (not only
+  // direct children: a re-render or inserted sibling can displace one). A dead
+  // clone (no __qsLive: a Turbo-restored snapshot restores markup/attributes,
+  // not JS listeners) and duplicates are removed; a displaced live clone is
+  // moved back into the slot after its native field. Returns true when a live
+  // clone now serves the field. Filter clones are a page singleton and modal
+  // clones belong to scanModal, so neither is touched from a game-field check.
+  function ensureLiveClone(field, gameId, isFilter) {
+    const parent = field.parentNode;
+    if (!parent) return false;
+    const scope = isFilter ? document : parent;
+    const id = String(gameId);
+    let live = null;
+    [...scope.querySelectorAll('.qs-field')].forEach(w => {
+      if (isFilter ? w.dataset.qsFilterWidget !== '1' : (w.dataset.qsFilterWidget || w.dataset.qsModal)) return;
+      if (!w.__qsLive) { w.remove(); return; }
+      if (!isFilter && w.dataset.gameId !== id) return;
+      if (live) { w.remove(); return; } // duplicate live clone for the same field
+      live = w;
+    });
+    if (!live) return false;
+    if (field.nextElementSibling !== live) parent.insertBefore(live, field.nextSibling);
+    return true;
+  }
+
   // v1.10.1: the site's OWN rating picker in the filter menu, clone-replaced like
   // every other star input so the user actually SEES quarter options. The native
   // radios stay in the form (hidden) and are still what the site submits.
@@ -1935,6 +2044,15 @@
   function upgradeFilterField(field) {
     const radios = [...field.querySelectorAll('input[name="filters[rating]"]')];
     if (!radios.length) return;
+    // A fresh picker replacing the old one in place must reuse its live clone
+    // instead of building a second one.
+    if (ensureLiveClone(field, FILTER_WIDGET_ID, true)) {
+      field.dataset.qsFilterUpgraded = '1';
+      field.dataset.qsNative = 'filter';
+      field.style.display = 'none';
+      renderAll(FILTER_WIDGET_ID);
+      return;
+    }
     field.dataset.qsFilterUpgraded = '1';
     const checked = radios.find(r => r.checked);
     // v1.10.2: if a quarter intent targets this same bin, seed the picker with
@@ -1974,6 +2092,19 @@
     // .qs-cancel replacement created by buildWidget, so the native cancel is
     // never hidden without a replacement.
     if (!/^\d+$/.test(String(gameId))) return;
+
+    // A fresh native field replacing the old one in place leaves the live
+    // clone under the same parent; reuse it (moved back beside this field)
+    // instead of hiding the field and building a second widget.
+    if (ensureLiveClone(field, gameId, false)) {
+      field.dataset.qsUpgraded = '1';
+      field.dataset.qsNative = gameId;
+      field.style.display = 'none';
+      const nativeStars = readNativeStars(field);
+      Promise.resolve(initGame(gameId, nativeStars))
+        .catch(err => console.error(LOG, 'initGame failed:', err));
+      return;
+    }
 
     field.dataset.qsUpgraded = '1';
     field.dataset.qsNative = gameId;
@@ -2038,7 +2169,15 @@
           if (ids.size === 1 && ids.has(gameId)) row = sib;
         }
       }
-      if (row && !row.closest('.tippy-box, [data-tippy-root]')) bgdFixStaticRow(row, stars);
+      if (row && !row.closest('.tippy-box, [data-tippy-root]')) {
+        if (bgdFixStaticRow(row, stars)) {
+          noteRowPaint(row, gameId, stars);
+          if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
+        }
+      }
+      // An open popper cloned from this card keeps whatever data-rating it saw
+      // at show time; re-derive it now that the local quarter resolved/changed.
+      refixOpenTips(card, false);
     });
     const missing = [...new Set(cards.map(c => c.getAttribute('game_id')))]
       .filter(id => !staticRowStars.has(id));
@@ -2173,7 +2312,11 @@
     const stars = (Number.isFinite(stored) && stored >= 0.5 && stored <= 5) ? stored : tipStarsOf(ref);
     if (stars == null) return false; // unrated card: keep stock rendering
     const ok = bgdFixStaticRow(row, stars);
-    if (!ok) scheduleTipRetry(box);
+    if (!ok) { scheduleTipRetry(box); return ok; }
+    // A successful paint can still be the stopgap (fonts not settled yet), so
+    // queue the same font-window retry the static rows use: the six-frame frame
+    // retry above gives up long before the glyph arrives.
+    if (row.__qsGeomStopgap && gid != null) scheduleStopgapRetry(row, gid);
     return ok;
   }
   // One shared observer for every popper (a fresh MutationObserver per box kept
@@ -2253,9 +2396,16 @@
 
   const staticRowStars = new Map(); // gameId -> stars|null, resolved once per page
   const RECENT_ROW_MS = 3000;
-  // row -> painted-at. Bounded by AGE (the old Set kept every row ever painted
-  // alive for the document's lifetime and re-measured it on every scan).
+  // row -> {at, gameId, stars}. Bounded by AGE (the old Set kept every row ever
+  // painted alive for the document's lifetime and re-measured it on every scan).
+  // Stamped only on the first paint and on a value change: re-stamping on every
+  // scan kept every row "recent" forever, so the heal window never expired.
   const recentlyFixedRows = new Map();
+  function noteRowPaint(row, gameId, stars) {
+    const prev = recentlyFixedRows.get(row);
+    if (prev && prev.gameId === gameId && prev.stars === stars) return;
+    recentlyFixedRows.set(row, { at: Date.now(), gameId: gameId, stars: stars });
+  }
 
 
   // Which game owns a .star-ratings-static row? v2 wave 2A: the resolver moved
@@ -2282,8 +2432,16 @@
     rowRetryCount.set(row, n + 1);
     requestAnimationFrame(() => {
       if (!row.isConnected) return;
-      const v = staticRowStars.get(gameId);
-      if (v != null && bgdFixStaticRow(row, v)) recentlyFixedRows.set(row, Date.now());
+      // The row may have been re-associated with another game in place (a
+      // reused listing cell): the captured id is only a hint, so never paint it
+      // when the live resolver names a different game.
+      const liveId = rowGameId(row);
+      const id = liveId != null && liveId !== gameId ? liveId : gameId;
+      const v = staticRowStars.get(id);
+      if (v != null && bgdFixStaticRow(row, v)) {
+        noteRowPaint(row, id, v);
+        if (row.__qsGeomStopgap) scheduleStopgapRetry(row, id);
+      }
     });
   }
   // v2.8.60: a row painted before the webfont settled shows the stopgap (plain
@@ -2293,28 +2451,58 @@
   // edge on some rows and not others). Re-invoke the painter on a backoff that
   // spans the font-load window until the mark clears, i.e. until the real clip
   // lands. Timer-driven, not scan-driven, so it fires even on a page that goes
-  // quiet after load. Bounded per row.
+  // quiet after load. Bounded per row, ONE chain per row: every scan reaches the
+  // marked rows, and a second chain would share the same attempt budget and burn
+  // it within seconds.
   const stopgapRetryCount = new WeakMap();
+  const stopgapRetryTimers = new Map(); // row -> pending timeout id (cleared on Turbo)
+  function cancelStopgapRetries() {
+    stopgapRetryTimers.forEach(t => clearTimeout(t));
+    stopgapRetryTimers.clear();
+  }
   function scheduleStopgapRetry(row, gameId) {
+    if (!row || gameId == null) return;
+    if (stopgapRetryTimers.has(row)) return; // this row already has a chain in flight
     const n = stopgapRetryCount.get(row) || 0;
     if (n >= 24) return;
     stopgapRetryCount.set(row, n + 1);
     const delay = n < 6 ? 60 * (n + 1) : (n < 12 ? 400 : 900);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      stopgapRetryTimers.delete(row);
       if (!row.isConnected) return;
       if (!row.__qsGeomStopgap) return; // real clip already landed
+      // Re-association guard: paint whatever game the row resolves to NOW.
+      const liveId = rowGameId(row);
+      if (liveId != null && liveId !== gameId) {
+        const lv = staticRowStars.get(liveId);
+        if (lv != null) bgdFixStaticRow(row, lv);
+        if (row.__qsGeomStopgap) scheduleStopgapRetry(row, liveId);
+        return;
+      }
       const v = staticRowStars.get(gameId);
-      if (v == null) return;
+      // Momentarily unresolved (a scan's storage read is still in flight):
+      // reschedule instead of dropping, or the stopgap would outlive the font.
+      if (v == null) { if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId); return; }
       bgdFixStaticRow(row, v);
       if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
     }, delay);
+    stopgapRetryTimers.set(row, timer);
   }
   // Repaint every marked row at once (font-load path), so the stopgap is
   // replaced the instant the glyph is measurable instead of waiting for the
-  // next backoff tick.
+  // next backoff tick. Own-surface gated like every other row painter: a foreign
+  // row must never be painted with the own local value.
   function repaintStopgapRows() {
+    if (!isOwnProfileSurface()) return;
     document.querySelectorAll('.star-ratings-static').forEach(row => {
       if (!row.__qsGeomStopgap) return;
+      // Popper rows resolve no game id (the resolver rejects tippy markup); the
+      // tooltip painter owns them and derives its value from the reference.
+      if (row.closest('.tippy-box, [data-tippy-root]')) {
+        const box = row.closest('.tippy-box');
+        if (box) fixTipPopper(box);
+        return;
+      }
       const gameId = rowGameId(row);
       if (gameId == null) return;
       const v = staticRowStars.get(gameId);
@@ -2322,7 +2510,11 @@
     });
   }
   if (document.fonts && typeof document.fonts.addEventListener === 'function') {
-    document.fonts.addEventListener('loadingdone', () => { scan(); repaintStopgapRows(); });
+    // loadingdone AND loadingerror: a failed font load still has to run the
+    // repair pass, or every marked row keeps its stopgap for the page's life.
+    const fontSettled = () => { scan(); repaintOwnSurface(); };
+    document.fonts.addEventListener('loadingdone', fontSettled);
+    document.fonts.addEventListener('loadingerror', fontSettled);
   }
 
   function fixStaticRows() {
@@ -2338,7 +2530,7 @@
         // null = no stored value: leave the site's own render untouched (server
         // truth). Clearing a rating zeroes rows explicitly in clearRating().
         if (v != null && bgdFixStaticRow(row, v)) {
-          recentlyFixedRows.set(row, Date.now());
+          noteRowPaint(row, gameId, v);
           if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
         } else if (v != null) {
           scheduleRowRetry(row, gameId);
@@ -2376,7 +2568,7 @@
           const stars = validStoredStars(raw);
           staticRowStars.set(gameId, stars);
           if (stars != null && bgdFixStaticRow(row, stars)) {
-            recentlyFixedRows.set(row, Date.now());
+            noteRowPaint(row, gameId, stars);
             if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
           } else if (stars != null) scheduleRowRetry(row, gameId);
         });
@@ -2394,11 +2586,12 @@
     // (defense-in-depth; entries only enter the set via gated callers).
     if (!isOwnProfileSurface()) return;
     const cutoff = Date.now() - RECENT_ROW_MS;
-    for (const [row, at] of recentlyFixedRows) {
-      if (!row.isConnected || at < cutoff) { recentlyFixedRows.delete(row); continue; }
+    for (const [row, rec] of recentlyFixedRows) {
+      if (!row.isConnected || rec.at < cutoff) { recentlyFixedRows.delete(row); continue; }
       const gameId = rowGameId(row);
       const v = gameId != null ? staticRowStars.get(gameId) : null;
-      if (v != null) bgdFixStaticRow(row, v);
+      if (v == null) continue;
+      if (bgdFixStaticRow(row, v) && row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
     }
   }
 
@@ -3394,8 +3587,13 @@
   }
 
   function refinePersonalRatings() {
-    if (personalRatingsDone) return;
-    if (!personalColumns().length) return;
+    const colsNow = personalColumns();
+    if (!colsNow.length) return;
+    // The done flag belongs to the chart already treated. A newly inserted
+    // native-shaped column is a late/replaced chart and must be refined even
+    // though no storage or navigation event reset the flag.
+    const hasNative = colsNow.some(col => !col.querySelector('a[data-qs-native]'));
+    if (personalRatingsDone && !hasNative) return;
     const epoch = interactionEpoch; // v1.8.1: a Turbo navigation invalidates this read
     // v2.6.8 gap 1: the batch read is a direct chrome.* call; contain the
     // sync call so a dead context does not throw out of the IIFE.
@@ -3618,29 +3816,19 @@
       // upgrade any new native widgets (Turbo navigation, modal opening, re-renders)
       document.querySelectorAll('.star-rating-field').forEach(f => {
         if (f.classList.contains('qs-field')) return; // our clone, not a native field
+        const isFilter = !!f.querySelector('input[name="filters[rating]"]');
         if (f.dataset.qsUpgraded || f.dataset.qsFilterUpgraded) {
-          const isFilter = !!f.querySelector('input[name="filters[rating]"]');
-          const clone = f.nextElementSibling;
-          if (clone && clone.classList.contains('qs-field') && clone.__qsLive) return;
-          if (clone && clone.classList.contains('qs-field')) {
-            // Turbo restored the markup without listeners: drop the dead clone.
-            clone.remove();
-          } else {
-            // Displaced clone (a sibling was inserted between native and clone):
-            // move it back instead of rebuilding a duplicate.
-            const stray = isFilter
-              ? [...document.querySelectorAll('.qs-field[data-qs-filter-widget="1"]')].find(w => w.__qsLive)
-              : [...(f.parentNode ? f.parentNode.children : [])].find(w =>
-                  w.classList && w.classList.contains('qs-field') && w.__qsLive &&
-                  w.dataset.gameId === String(gameIdOf(f)));
-            if (stray) { f.parentNode.insertBefore(stray, f.nextSibling); return; }
-          }
-          // No clone at all: clear the marker or the hidden native stays hidden
-          // forever (the marker alone was treated as proof the widget exists).
+          // Reuse the live clone from anywhere under the owning container (or
+          // anywhere for the singleton filter picker) and move it back if a
+          // sibling displaced it; dead and duplicate clones are dropped. Only
+          // when no live clone survives is the marker cleared so the upgrade
+          // below rebuilds one instead of leaving the hidden native with none.
+          const gameId = isFilter ? FILTER_WIDGET_ID : gameIdOf(f);
+          if (ensureLiveClone(f, gameId, isFilter)) return;
           delete f.dataset.qsUpgraded;
           delete f.dataset.qsFilterUpgraded;
         }
-        if (f.querySelector('input[name="filters[rating]"]')) { guardRender('filter upgrade', () => upgradeFilterField(f)); return; }
+        if (isFilter) { guardRender('filter upgrade', () => upgradeFilterField(f)); return; }
         guardRender('widget upgrade', () => upgradeField(f));
       });
       // v1.10.2: a restored Turbo snapshot has the attribute but no live widget
@@ -3705,15 +3893,31 @@
   }
 
   // Group un-upgraded star-radio inputs by their rating_<gameId> name and upgrade
-  // them even when the container isn't .star-rating-field.
+  // them even when the container isn't .star-rating-field. Containers this
+  // scanner already upgraded (marker without the .star-rating-field class) are
+  // never seen by the main loop, so they are revisited here: a dead clone left
+  // by a Turbo restore is dropped and a missing one is rebuilt instead of the
+  // hidden native staying with no widget.
   function scanRadioGroups() {
     const groups = new Map();
+    const upgraded = new Set();
     document.querySelectorAll('input.star-radio').forEach(r => {
       const m = /^rating_(\d+)$/.exec(r.name || '');
       if (!m) return;
-      if (r.closest('[data-qs-upgraded]')) return;
+      const up = r.closest('[data-qs-upgraded]');
+      if (up) {
+        if (!up.classList.contains('star-rating-field') && !up.classList.contains('qs-field')) upgraded.add(up);
+        return;
+      }
       const arr = groups.get(m[1]);
       if (arr) arr.push(r); else groups.set(m[1], [r]);
+    });
+    upgraded.forEach(container => {
+      const gameId = gameIdOf(container);
+      if (!/^\d+$/.test(String(gameId))) return;
+      if (ensureLiveClone(container, gameId, false)) return;
+      delete container.dataset.qsUpgraded;
+      upgradeField(container);
     });
     groups.forEach((radios, gameId) => {
       if (reportedGroups.has(gameId)) return;
@@ -3890,6 +4094,11 @@
     // native-cancel hook, or re-armed by popstate); real navigations away drop it.
     if (filterClearedKey && filterClearedKey !== location.pathname + location.search) filterClearedKey = '';
     staticRowStars.clear(); // v1.9.5: row cache must not survive a navigation
+    // v2.8.62: heal bookkeeping and pending stopgap chains are keyed to rows of
+    // the previous document — expire them with it instead of letting a stale
+    // timer paint a detached row or keep every row "recent" for the new page.
+    recentlyFixedRows.clear();
+    cancelStopgapRetries();
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
@@ -4154,6 +4363,7 @@
     // Race#9 remainder: the render entry points exposed so a probe can force a
     // paint throw and assert the caller still sees a consistent state/busy.
     renderAll, setStateStars, applySitePostRateUI,
+    zoneAt, zoneBoundsFor,
     // v1.3.13: surface helpers exposed for live probing (the test drivers
     // drive these directly — e.g. F2 seedState preservation, F3 modal recovery).
     fixStaticRows, upgradeProfileCards,
@@ -4170,6 +4380,11 @@
     applyFilterQuarter,
     // v1.13.0: filter internals for live probing.
     filterExactStars, getFilterIntended: () => filterIntended,
+    // v2.8.62: row/tooltip retry internals for live probing (one chain per row,
+    // the heal window, the font-load repair pass, and the tooltip painter).
+    staticRowStars, recentlyFixedRows, stopgapRetryTimers, stopgapRetryCount, rowRetryCount,
+    scheduleRowRetry, scheduleStopgapRetry, repaintStopgapRows, healRecentRows,
+    fixTipPopper, refixOpenTips, RECENT_ROW_MS,
   });
 
   /* Debug bridge to the main world: the main-world half lives in
@@ -4375,6 +4590,7 @@
   if (window.__bgdQSClient && typeof window.__bgdQSClient.registerOwn === 'function') {
     window.__bgdQSClient.registerOwn({
       scan: scan,
+      onRepaint: repaintOwnSurface,
       onMutations: ownOnMutations,
       onTurboLoad: ownOnTurboLoad,
       onTurboClick: ownOnTurboClick,

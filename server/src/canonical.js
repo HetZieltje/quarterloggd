@@ -65,6 +65,9 @@ export function normalizeOrigin(origin) {
  * request does), so a signature is not portable between servers: an origin
  * allowed as serverUrl could otherwise replay it against production. The
  * verifying server rebuilds the same string from its own normalized origin.
+ * The verifying server accepts EITHER arity (auth.js tries the seven-field
+ * form, then the six-field legacy form for pre-origin clients); the choice
+ * is fixed by the request's fields, never guessed.
  * Callers that sign against a bare origin omit it, keeping the six-field
  * canonical those tests assert.
  *

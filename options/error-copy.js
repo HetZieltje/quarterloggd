@@ -47,6 +47,9 @@
     batch_too_large: ['Too many ratings were sent at once.', 'Leave sync on. The server will receive the changes in smaller groups.'],
     invalid_stars: ['One of the ratings could not be sent.', 'Reload the extension and try again.'],
     verify_failed: ['The check could not finish.', 'Check your connection, then try again.'],
+    unknown_token: ['This code has expired or was already used.', 'Get a new code and try again.'],
+    token_used: ['This code has expired or was already used.', 'Get a new code and try again.'],
+    expired_token: ['This code has expired or was already used.', 'Get a new code and try again.'],
     challenge_superseded: ['This code was replaced by a newer one.', 'Get a new code and try again.'],
     cancelled: ['The check was stopped.', 'Try again when you are ready.'],
     no_response: ['Quarterloggd did not get a reply.', 'Reload the extension and try again.'],
@@ -85,7 +88,10 @@
     retry_failed: ['Sync could not run again.', 'Check your internet connection, then choose "Check sync status" in Your ratings.'],
     sync_failed: ['Sync ran into a problem.', 'Choose "Check sync status" in Your ratings. If it keeps happening, reload the extension at chrome://extensions.'],
     revoke_failed: ['That computer could not be removed from the sync account.', 'Check your connection and try again.'],
-    disconnect_revoke_failed: ['This computer could not be removed from the sync account on the server.', 'Check your connection, then turn off sync again. If it keeps failing, reload the extension.']
+    disconnect_revoke_failed: ['This computer could not be removed from the sync account on the server.', 'Check your connection, then turn off sync again. If it keeps failing, reload the extension.'],
+    storage_quota_exceeded: ['This browser is out of storage space, so ratings cannot be saved until space is freed.', 'Remove old data in Quarterloggd, or free up space in your browser, then try again.'],
+    local_cleanup_failed: ['The saved data could not be cleared after this computer was removed.', 'Some data may still sit on this computer. Reload the extension and try again.'],
+    device_already_revoked_rebind_to_delete_account: ['This computer was already removed from the sync account.', 'Set up sync on this computer again, or delete this account, before you can continue.']
   };
   function explainError(error) {
     var code = String(error || '');

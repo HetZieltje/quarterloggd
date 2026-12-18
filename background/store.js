@@ -4,8 +4,8 @@
 // truth so the capture surface is untouched. This module owns every sync-namespaced key and
 // the ONE apply() helper through which all sync-originated writes to capture stars
 // keys go: a single chrome.storage.local.set of {starsKey, metaKey, applyMarker}
-// (a tombstone writes the marker first, then removes the stars key, so the
-// change event always finds a marker).
+// (a tombstone writes null for the stars row in the same batch, so it cannot
+// leave a live rating behind if the worker stops mid-apply).
 //
 // No bundler: the file is a plain script that also works under Node's CommonJS
 // require for the unit tests (ARCHITECTURE.md section 11).
@@ -208,7 +208,22 @@
       // trusting a client timestamp in the server frame.
       if (!account || !Number.isFinite(wallAt) || wallAt <= 0) return Promise.resolve();
       const safeServerAt = Number.isFinite(serverAt) && serverAt > 0 ? serverAt : 0;
-      return set({ [lastPullKey(account)]: { serverAt: safeServerAt, wallAt: wallAt } });
+      // The server anchor is monotonic: a worker-clock rollback or a
+      // mixed-origin response must not move since= backwards and re-download
+      // the same window. wallAt still advances because it is client-clock
+      // bookkeeping for retention/display, not the pull watermark.
+      return withLock('lastpull:' + account, async function () {
+        const k = lastPullKey(account);
+        const current = (await get(k))[k];
+        let currentServerAt = 0;
+        if (current && typeof current === 'object' && !Array.isArray(current)) {
+          const n = Number(current.serverAt);
+          currentServerAt = Number.isFinite(n) && n > 0 ? n : 0;
+        }
+        const nextServerAt = Math.max(currentServerAt, safeServerAt);
+        await set({ [k]: { serverAt: nextServerAt, wallAt: wallAt } });
+        return nextServerAt;
+      });
     }
     async function getLastPullAt(account) {
       const meta = await getLastPullMeta(account);
@@ -438,7 +453,7 @@
       return withLock('queue:' + account, async function () {
         const ids = list.map(function (it) { return String(it.gameId); });
         const metas = await getMetas(account, ids);
-        const q = await getQueue(account);
+        const q = await readQueueLocked(account);
         const batch = {};
         let stamped = 0;
         list.forEach(function (item) {
@@ -448,8 +463,15 @@
           if (!metaNow || metaNow.updatedAt !== e.updatedAt) return;
           const cur = q[g];
           if (cur && cur.updatedAt === e.updatedAt && cur.stars === e.stars) return;
+          // A future client stamp is clamped by the worker on receipt; stamp
+          // the meta with the reconciled server-side stamp when the push
+          // response carried one so the local copy cannot outrank newer
+          // honest values on the next pull.
+          const stampedAt = Number.isFinite(item.metaUpdatedAt) && item.metaUpdatedAt > 0
+            ? item.metaUpdatedAt
+            : metaNow.updatedAt;
           batch[metaKey(account, g)] = {
-            updatedAt: metaNow.updatedAt,
+            updatedAt: stampedAt,
             deviceId: metaNow.deviceId || null,
             syncedAt: now(),
           };
@@ -477,6 +499,11 @@
     /* ---------------- queue (one entry per game) ---------------- */
 
     async function getQueue(account) {
+      return withLock('queue:' + account, function () {
+        return readQueueLocked(account);
+      });
+    }
+    async function readQueueLocked(account) {
       const k = queueKey(account);
       const quarantineKey = invalidQueueKey(account);
       const items = await get([k, quarantineKey]);
@@ -546,7 +573,7 @@
     }
     function upsertQueue(account, gameId, entry, cap) {
       return withLock('queue:' + account, async function () {
-        const q = await getQueue(account);
+        const q = await readQueueLocked(account);
         const exists = Object.prototype.hasOwnProperty.call(q, gameId);
         const ids = Object.keys(q);
         if (!exists) {
@@ -581,7 +608,7 @@
     // edit to the same game during an in-flight push must survive).
     function removeQueueEntries(account, entries) {
       return withLock('queue:' + account, async function () {
-        const q = await getQueue(account);
+        const q = await readQueueLocked(account);
         let removed = 0;
         (entries || []).forEach(function (item) {
           const cur = q[item.gameId];
@@ -600,7 +627,7 @@
     // pushed snapshot: a rejected push must not overwrite a newer user edit.
     function updateQueueEntries(account, updates) {
       return withLock('queue:' + account, async function () {
-        const q = await getQueue(account);
+        const q = await readQueueLocked(account);
         let updated = 0;
         (updates || []).forEach(function (item) {
           const cur = q[item.gameId];
@@ -726,8 +753,11 @@
         const persistedMarker = Object.assign({}, marker, { recent: list.slice() });
         try {
           if (stars === 0) {
-            await set({ [metaKey(account, gameId)]: normalizedMeta, [applyKey(account)]: persistedMarker });
-            await remove(sk);
+            await set({
+              [sk]: null,
+              [metaKey(account, gameId)]: normalizedMeta,
+              [applyKey(account)]: persistedMarker,
+            });
           } else {
             await set({
               [sk]: stars,

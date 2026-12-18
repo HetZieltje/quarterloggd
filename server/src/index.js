@@ -29,6 +29,8 @@ export async function runCron(env, now) {
   // pulled within retention degrades to a full pull (lww.js shouldFullPull),
   // so the delete can never be missed by an in-retention peer. received_at,
   // not updated_at: retention runs from when the server accepted the delete.
+  // The partial index ratings_tombstones_received (migration 0007) covers
+  // this predicate, so the scan stays on stars = 0 rows.
   await db
     .prepare('DELETE FROM ratings WHERE stars = 0 AND received_at < ?')
     .bind(now - TOMBSTONE_RETENTION_MS)

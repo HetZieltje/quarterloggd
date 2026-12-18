@@ -69,7 +69,7 @@
     }
     if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
-    return host === 'qs-sync.qs-sync.workers.dev' || host.slice(-13) === '.workers.dev';
+    return host === 'qs-sync.qs-sync.workers.dev' || host.endsWith('.workers.dev');
   }
   function serverOriginOf(value) {
     try { return new URL(value).origin; } catch (_) { return null; }

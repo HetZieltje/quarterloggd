@@ -207,7 +207,7 @@ test('an edit to another game during an in-flight push is retained and pushed by
         posts++;
         if (posts === 1) await gate.promise;
       }
-      return { status: 200, body: { ratings: [], accepted: 1, rejected: 0 } };
+      return { status: 200, body: { ratings: [], accepted: 1, rejected: [] } };
     },
   });
   await setupSync(rig);
@@ -248,7 +248,7 @@ test('a same-game edit during an in-flight push survives removal of the pushed s
         posts++;
         if (posts === 1) await gate.promise;
       }
-      return { status: 200, body: { ratings: [], accepted: 1, rejected: 0 } };
+      return { status: 200, body: { ratings: [], accepted: 1, rejected: [] } };
     },
   });
   await setupSync(rig);

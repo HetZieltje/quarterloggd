@@ -332,20 +332,43 @@
   });
 
   // Pixel clip widths go stale on resize / font swap — re-measure on both
-  // surfaces (the former per-file listeners, dispatched own-first). The
-  // window-load completion reaches the foreign surface through the same
-  // dispatch (with the registration flush above for late documents).
-  window.addEventListener('resize', () => {
+  // surfaces (the former per-file listeners, dispatched own-first). The own
+  // repaint also covers live upgraded clones, which scan() intentionally skips,
+  // and marked stopgap rows (including an open tooltip).
+  function repaintSurfaces() {
     if (ownModule && typeof ownModule.scan === 'function') ownModule.scan();
+    if (ownModule && typeof ownModule.onRepaint === 'function') ownModule.onRepaint();
     if (foreignModule && typeof foreignModule.onResize === 'function') foreignModule.onResize();
-  });
+  }
+  window.addEventListener('resize', repaintSurfaces);
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {
       fontsReadyFired = true;
       if (ownModule && typeof ownModule.scan === 'function') ownModule.scan();
+      if (ownModule && typeof ownModule.onRepaint === 'function') ownModule.onRepaint();
       if (foreignModule && typeof foreignModule.onFontsReady === 'function') foreignModule.onFontsReady();
     }).catch(() => {});
   }
+  // A DPR-only change emits no resize event. Re-arm a one-shot resolution query
+  // after every transition so monitor moves and emulation changes both run the
+  // same immediate repaint without requiring a CSS viewport change.
+  let resolutionQuery = null;
+  function watchResolution() {
+    if (!window.matchMedia) return;
+    if (resolutionQuery && typeof resolutionQuery.removeEventListener === 'function') {
+      resolutionQuery.removeEventListener('change', onResolutionChange);
+    }
+    const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    resolutionQuery = window.matchMedia('(resolution: ' + dpr + 'dppx)');
+    if (typeof resolutionQuery.addEventListener === 'function') {
+      resolutionQuery.addEventListener('change', onResolutionChange, { once: true });
+    }
+  }
+  function onResolutionChange() {
+    watchResolution();
+    repaintSurfaces();
+  }
+  watchResolution();
   window.addEventListener('load', () => {
     windowLoadFired = true;
     if (foreignModule && typeof foreignModule.onWindowLoad === 'function') foreignModule.onWindowLoad();

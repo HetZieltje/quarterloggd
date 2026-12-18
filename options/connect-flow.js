@@ -41,6 +41,9 @@
     'invalid_username',
     'no_pending_challenge',
     'challenge_expired',
+    'unknown_token',
+    'token_used',
+    'expired_token',
     'challenge_superseded',
     'rate_limited',
     'username_changed',
@@ -74,7 +77,10 @@
     if (code === 'unverified_account') return 'This account has not finished checking yet. Finish setting up sync for this account and try again.';
     if (code === 'user_cap') return 'This account has reached the sync server limit. Wait a moment, then try again.';
     if (code === 'invalid_stars') return 'One of the ratings could not be sent. Reload the extension and try again.';
-    if (code === 'challenge_expired' || code === 'no_pending_challenge') return 'This code has expired or was already used. Get a new code and try again.';
+    if (code === 'challenge_expired' || code === 'no_pending_challenge' ||
+        code === 'unknown_token' || code === 'token_used' || code === 'expired_token') {
+      return 'This code has expired or was already used. Get a new code and try again.';
+    }
     if (code === 'challenge_superseded') return 'This code was replaced by a newer one. Get a new code and try again.';
     if (code === 'invalid_token') return 'That code is not valid. Get a new code and try again.';
     if (code === 'invalid_username') return 'Enter a valid Backloggd username (letters, numbers, underscore or hyphen, up to 32 characters).';
@@ -89,6 +95,9 @@
 
     if (code === 'not_bound') return 'This computer is not set up for sync yet. Set up sync first.';
     if (code === 'revoke_failed') return 'That computer could not be removed from the sync account. Check your connection and try again.';
+    if (code === 'local_cleanup_failed') return 'The saved data could not be cleared after this computer was removed. Some data may still sit on this computer. Reload the extension and try again.';
+    if (code === 'device_already_revoked_rebind_to_delete_account') return 'This computer was already removed from the sync account. Set up sync on this computer again, or delete this account, before you can continue.';
+    if (code === 'storage_quota_exceeded') return 'This browser is out of storage space, so ratings cannot be saved until space is freed. Remove old data in Quarterloggd, or free up space in your browser, then try again.';
     if (code === 'queue_full') return 'Too many changes are waiting to sync. Your ratings stay saved on this computer and will sync once the server catches up.';
     if (code === 'share_push_failed') return 'Your sharing setting could not be saved on the server. Quarterloggd will try again.';
     if (code === 'connect_unavailable' || code === 'unknown_type') return 'This copy of Quarterloggd is out of date. Reload the extension and try again.';

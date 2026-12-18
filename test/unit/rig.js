@@ -73,7 +73,7 @@ function createRig(options) {
   });
   const timers = fakes.createFakeTimers();
   let handlerFn = opts.fetch || async function () {
-    return { status: 200, body: { ratings: [], accepted: 0, rejected: 0 } };
+    return { status: 200, body: { ratings: [], accepted: 0, rejected: [] } };
   };
   const fetchFn = fakes.createFakeFetch(function (call) { return handlerFn(call); });
   const engine = QS2Sync.createEngine({

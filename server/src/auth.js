@@ -7,7 +7,17 @@
 //   X-QS-Signature: base64(ECDSA-P256-SHA256(canonical))
 //
 //   canonical = METHOD \n pathAndQuery \n bodyHash \n timestamp \n nonce \n deviceId
+//             [\n origin]
 //   bodyHash  = sha256hex(rawBody); sha256hex("") for bodyless requests
+//
+// The canonical has two exact arities and the wire carries no marker saying
+// which one a client signed: extensions >= 2.5.12 append
+// normalizeOrigin(serverUrl) as a seventh line (binding the signature to the
+// worker's origin), while older clients sign the six-field form without it.
+// Verification below therefore rebuilds BOTH forms from the request's own
+// fields and accepts the signature only when it matches one of them exactly -
+// never a guessed or partial variant. A seven-field signature still fails on
+// any other origin, and a signature over tampered fields fails both forms.
 //
 // Server checks, in order: cheap format/clock-window shed pre-checks (no DB
 // or ECDSA spend); device exists and is not revoked (device_id is globally
@@ -157,15 +167,14 @@ export async function authenticate(request, env, now) {
     };
   }
   const rawBody = bodyToBytes(read.bytes);
-  const canonical = await buildRequestCanonical({
+  const canonicalParts = {
     method: request.method,
     pathAndQuery: pathAndQueryOf(url),
     body: rawBody,
     timestamp: timestampRaw,
     nonce,
     deviceId,
-    origin: url.origin,
-  });
+  };
   let pubkeyJwk;
   try {
     pubkeyJwk = JSON.parse(device.pubkey_jwk);
@@ -175,7 +184,25 @@ export async function authenticate(request, env, now) {
   if (!pubkeyJwk) {
     return { ok: false, response: jsonError('stored_key_invalid', request, env, 500) };
   }
-  const signatureOk = await verifySignature(pubkeyJwk, canonical, signature);
+  // Current contract first: the seven-field canonical binds the signature to
+  // this worker's origin, so a signature made for one server is not
+  // replayable against another. Only when it fails do we rebuild the legacy
+  // six-field canonical (same request fields, no origin line) for clients
+  // older than the origin append. Both candidates are fixed shapes derived
+  // from the request itself; accepting either cannot validate a signature
+  // over different field values.
+  let signatureOk = await verifySignature(
+    pubkeyJwk,
+    await buildRequestCanonical({ ...canonicalParts, origin: url.origin }),
+    signature,
+  );
+  if (!signatureOk) {
+    signatureOk = await verifySignature(
+      pubkeyJwk,
+      await buildRequestCanonical(canonicalParts),
+      signature,
+    );
+  }
   if (!signatureOk) {
     return { ok: false, response: jsonError('invalid_signature', request, env, 401) };
   }

@@ -131,3 +131,21 @@
 .top-tooltip a[data-qs-quarters] {
   position: relative;
 }
+
+/* Static-row glyph pin (v2.8.61): content/geometry.js marks a painted
+ * .star-ratings-static row with .qs-glyph-pinned and hands it the measured
+ * uniform star width through --qs-star-w, so the row's native .stars-top /
+ * .star markup carries no inline geometry beyond .stars-top's own width and
+ * clip-path. border-box makes the pinned width the gray twin's FULL box (the
+ * glyph padding must not add to it), flex-shrink keeps the pink spans at that
+ * width, and the width matches the twin so the elbow clip lands on a real star
+ * edge. */
+.star-ratings-static.qs-glyph-pinned .stars-top {
+  box-sizing: border-box;
+}
+
+.star-ratings-static.qs-glyph-pinned .stars-top .star {
+  box-sizing: border-box;
+  flex-shrink: 0;
+  width: var(--qs-star-w);
+}

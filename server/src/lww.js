@@ -32,6 +32,10 @@ export function clampUpdatedAt(updatedAt, now) {
 /**
  * Decide whether an incoming record wins over the stored one.
  *
+ * The same ordering is the WHERE of the conditional upsert in
+ * handlers/ratings.js (excluded.updated_at, then excluded.device_id). A
+ * change here that is not mirrored there splits the decision from the write.
+ *
  * @param {{updatedAt: number, deviceId: string}} incoming updatedAt already clamped
  * @param {{updatedAt: number, deviceId: string}|null} existing stored row, or null
  * @returns {boolean} true when the incoming record should be written

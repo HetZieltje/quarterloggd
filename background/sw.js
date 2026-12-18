@@ -56,6 +56,76 @@
       : null;
   })();
   const now = deps.now || function () { return Date.now(); };
+
+  // Router catch pass-through: a thrown error may carry a structured code the
+  // options pages already explain (identity/indexeddb storage failures, the
+  // fetchJson network classes, quota exhaustion). Only those codes reach the
+  // caller and lastError; everything else stays internal_error so arbitrary
+  // exception text never crosses the message boundary. Codes are taken from
+  // err.code, or from the message's "code: detail" / bare-code head - never
+  // the detail tail.
+  const SAFE_ERROR_PREFIXES = ['identity_', 'indexeddb_', 'fetch_'];
+  const SAFE_ERROR_CODES = {
+    storage_quota_exceeded: true,
+    scope_invalid_identity: true,
+    invalid_account: true,
+    fetch_unavailable: true,
+  };
+  // fetchJson surfaces raw fetch rejections (TypeError), abort/timeout
+  // DOMExceptions and unexpected throws; tag its failures so the catch can
+  // classify them without mislabeling a TypeError thrown elsewhere.
+  const rawFetchJson = fetchJson;
+  const taggedFetchJson = rawFetchJson
+    ? function (serverUrl, path, opts) {
+        return Promise.resolve()
+          .then(function () { return rawFetchJson(serverUrl, path, opts); })
+          .catch(function (err) {
+            if (err && typeof err === 'object') {
+              try { err.qsFetchError = true; } catch (_) {}
+            }
+            throw err;
+          });
+      }
+    : rawFetchJson;
+  function fetchErrorCode(err) {
+    const name = String(err && err.name || '');
+    if (name === 'AbortError' || name === 'TimeoutError') return 'fetch_timeout';
+    if (err instanceof TypeError) return 'fetch_rejected';
+    return 'fetch_failed';
+  }
+  // engine.signedRequest reaches fetchJson through the engine's own reference,
+  // so its fetch failures arrive untagged; mark them the same way for the
+  // router's own signed calls (the share push and bind housekeeping).
+  const rawSignedRequest = engine && typeof engine.signedRequest === 'function'
+    ? engine.signedRequest.bind(engine)
+    : null;
+  function signedRequestTagged() {
+    return Promise.resolve()
+      .then(function () { return rawSignedRequest.apply(null, arguments); })
+      .catch(function (err) {
+        if (err && typeof err === 'object') {
+          try { err.qsFetchError = true; } catch (_) {}
+        }
+        throw err;
+      });
+  }
+  function safeErrorCode(err) {
+    if (!err) return null;
+    let code = typeof err.code === 'string' && err.code ? err.code : null;
+    if (!code) {
+      const msg = String(err.message || '');
+      const head = msg.split(':', 1)[0].trim();
+      code = head || null;
+    }
+    if (!code) return null;
+    for (const p of SAFE_ERROR_PREFIXES) {
+      if (code.indexOf(p) === 0) return code;
+    }
+    if (SAFE_ERROR_CODES[code]) return code;
+    if (err.qsFetchError) return fetchErrorCode(err);
+    return null;
+  }
+
   // Registry bootstrap gate: a promise (or thunk returning one) settling once
   // adoption/repair finishes. The router awaits it before dispatch so a
   // message can never observe a half-built registry; unit rigs omit it.
@@ -111,13 +181,39 @@
   }
 
   function http(serverUrl, path, opts) {
-    return fetchJson(serverUrl, path, Object.assign({ fetchImpl: fetchImpl }, opts || {}));
+    return taggedFetchJson(serverUrl, path, Object.assign({ fetchImpl: fetchImpl }, opts || {}));
   }
 
   function apiError(res, fallback) {
     if (res && res.json && typeof res.json.error === 'string') return res.json.error;
     if (res && res.status) return 'http_' + res.status;
     return fallback;
+  }
+
+  // The share toggle and the signed profile read must address the SAME
+  // device the drain pushes with: the canonical scope id (getActiveScope,
+  // falling back to the legacy active-account pointer), never the legacy
+  // pointer alone - a renamed account or a forked u:<id> sid stores its
+  // device under devKey(sid), which the encoded-username pointer misses.
+  async function getActiveBoundTarget() {
+    let account = null;
+    if (typeof store.getActiveScope === 'function') {
+      try { account = await store.getActiveScope(); } catch (_) { account = null; }
+    }
+    if (!account) account = await store.getActiveAccount();
+    if (!account) return { account: null, device: null };
+    let device = await store.getDevice(account);
+    if (!device && typeof store.listDevices === 'function') {
+      const devices = await store.listDevices();
+      const matches = devices.filter(function (d) {
+        return d.account === account || d.username === account || d.username === decodeScopeLabel(account);
+      });
+      if (matches.length === 1) device = matches[0];
+    }
+    return { account: account, device: device };
+  }
+  async function getActiveBoundDevice() {
+    return (await getActiveBoundTarget()).device;
   }
 
   async function getSettings() {
@@ -147,15 +243,22 @@
     }
     // Sharing is server state too: push it when this install is bound.
     if (patch.shareEnabled !== undefined && patch.shareEnabled !== before.shareEnabled) {
-      const account = await store.getActiveAccount();
-      const device = account ? await store.getDevice(account) : null;
-      if (device) {
-        const res = await engine.signedRequest(device, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
+      if (settings.storageMode !== 'sync') {
+        await store.setSharePushPending(true);
+      } else {
+        const device = await getActiveBoundDevice();
+        if (!device) {
+          await store.setSharePushPending(true);
+          return { ok: true, settings: settings };
+        }
+        const res = await signedRequestTagged(device, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
         if (!res.ok) {
           // Remember the failed push: the next pull alarm re-pushes the
           // local value instead of adopting the server's stale one.
+          const error = apiError(res, 'share_push_failed');
           await store.setSharePushPending(true);
-          return { ok: false, error: apiError(res, 'share_push_failed') };
+          await store.setLastError(error);
+          return { ok: false, error: error };
         }
         await store.setSharePushPending(false);
       }
@@ -327,7 +430,7 @@
     // connecting must not be shared until they say so. Best-effort - a
     // failed push is retried by the alarm reconciliation (pending flag).
     try {
-      const shareRes = await engine.signedRequest(
+      const shareRes = await signedRequestTagged(
         { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
         'PATCH',
         '/v1/me',
@@ -918,8 +1021,9 @@
     if (cached && now() - cached.at < cached.ttl) {
       return { ok: true, ratings: cached.ratings, cached: true };
     }
-    const account = await store.getActiveAccount();
-    const device = account ? await store.getDevice(account) : null;
+    const bound = await getActiveBoundTarget();
+    const device = bound.device;
+    const account = bound.account;
     const path = '/v1/users/' + encodeURIComponent(username) + '/ratings';
     // Bound installs use the signed read tier (higher server limits); only an
     // unbound install falls back to the anonymous lookup.
@@ -928,7 +1032,7 @@
       res = await http(settings.serverUrl, path, { method: 'GET' });
     } else {
       try {
-        res = await engine.signedRequest(device, 'GET', path);
+        res = await signedRequestTagged(device, 'GET', path);
       } catch (_) {
         // A dead server URL or an unreadable keypair must not blank the page:
         // fall through to the anonymous lookup like an unbound install.
@@ -939,10 +1043,13 @@
         (res.json.error === 'revoked_device' || res.json.error === 'unknown_device')) {
       // The device died server-side (revoked elsewhere, cleaned up).
       // Degrade to the anonymous lookup instead of failing hard, and clear
-      // the stale binding so the engine stops retrying 401s.
-      await store.clearDevice(account);
+      // the stale binding so the engine stops retrying 401s. Same cleanup
+      // the drain's revoked-device path runs (clearBindingLocal also drops
+      // the active-scope pointer and session sid hint).
+      if (account && typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
+      else if (account) await store.clearDevice(account);
       const activeNow = await store.getActiveAccount();
-      if (activeNow === account) await store.setActiveAccount(null);
+      if (account && activeNow === account) await store.setActiveAccount(null);
       await engine.refreshMode();
       res = await http(settings.serverUrl, path, { method: 'GET' });
     } else if (device && (res.status === 401 || res.status === 429 || res.status === 0)) {
@@ -1147,6 +1254,17 @@
       }
     } catch (err) {
       dbg('sw.error', { message: String(err && err.message || err) });
+      // A structured, allowlisted code (identity/indexeddb storage, the
+      // fetchJson network classes, quota) keeps its meaning for the caller
+      // and the options tiles; record it like the engine's own failures.
+      // Anything else stays internal_error and is never written to lastError.
+      const code = safeErrorCode(err);
+      if (code) {
+        if (store && typeof store.setLastError === 'function') {
+          try { await store.setLastError(code); } catch (_) { /* best effort */ }
+        }
+        return { ok: false, error: code };
+      }
       return { ok: false, error: 'internal_error' };
     }
   }

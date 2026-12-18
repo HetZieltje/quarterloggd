@@ -135,7 +135,7 @@ test('dirty-flag re-drain pushes edits that arrived during a push', async functi
           await rig.store.upsertQueue('acct', '222', { stars: 3, updatedAt: rig.clock.now, deviceId: 'd1' }, QS2Sync.QUEUE_CAP);
         }
       }
-      return { status: 200, body: { ratings: [], accepted: 1, rejected: 0 } };
+      return { status: 200, body: { ratings: [], accepted: 1, rejected: [] } };
     },
   });
   await rig.store.updateSettings({ storageMode: 'sync' });
@@ -895,7 +895,7 @@ test('the durable retry alarm firing drains due entries and clears itself', asyn
           return { status: 200, body: { accepted: 0, rejected: [{ gameId: '111', reason: 'invalid_updated_at' }] } };
         }
       }
-      return { status: 200, body: { ratings: [], accepted: 1, rejected: 0 } };
+      return { status: 200, body: { ratings: [], accepted: 1, rejected: [] } };
     },
   });
   await rig.store.updateSettings({ storageMode: 'sync' });

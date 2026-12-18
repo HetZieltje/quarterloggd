@@ -2,6 +2,30 @@
 
 ### Changed
 
+- (2.8.61) The quarter fill is pinned to the site's own markup and repaints
+  itself on every event that can move it. The fill edge now rides a marker
+  class and a row custom property that outrank the site's own rules, so the
+  paint stays on the native element instead of fighting it, and a repaint
+  that would change nothing performs no writes. The elbow pick holds against
+  the quantized smear a hinted glyph produces where the steep apex meets the
+  flat top, and the widget, tooltip, font-settle, resize and resolution
+  triggers all repaint live rows instead of only scanning for new ones, so a
+  fill measured before the webfont settled or before a resize is replaced the
+  moment the glyph or layout is real. The foreign histogram no longer
+  rebuilds itself in a loop, refines a late or replaced chart, and counts
+  exact-quarter ratings the native buckets skip. The sync stack behind it was
+  hardened in the same pass: a pull failure is no longer erased by the drain
+  that follows it, a malformed push response no longer marks entries synced,
+  a page without ratings no longer advances the watermark, a skewed clock
+  converges to the server's clamped time, the watermark never moves backwards,
+  the share toggle resolves the canonical scope and stays local when the
+  browser is in local mode, tombstones apply in one atomic batch, the queue
+  quarantine runs under the queue lock, the worker decides ratings atomically
+  and tells the truth on a stale delete, the cron purge has its own index,
+  the worker accepts signatures from older extensions, the router keeps
+  actionable error codes instead of collapsing them, the origin allowlist
+  accepts the whole workers.dev family, and the server's challenge states show
+  real copy instead of generic failure text.
 - (2.8.60) The quarter fill no longer sticks on the wrong edge on some rows
   and not others. A row painted before the star webfont finished loading was
   given a plain width fill instead of the elbow clip, and that paint counted

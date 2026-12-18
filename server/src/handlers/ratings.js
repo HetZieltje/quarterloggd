@@ -17,7 +17,6 @@ import { parseJsonBody } from '../auth.js';
 import { isValidGameId, isValidStars } from '../validation.js';
 import {
   clampUpdatedAt,
-  lwwWins,
   shouldFullPull,
 } from '../lww.js';
 
@@ -98,36 +97,49 @@ export async function handleGetRatings(request, env, now, auth, query) {
   );
 }
 
+// The WHERE is lwwWins in SQL: greater updated_at wins, an equal updated_at
+// goes to the lexicographically greater device_id, and an equal pair is a
+// no-op. It has to live in the statement. A prior SELECT plus an
+// unconditional upsert lets two devices both read the old row and both
+// write; the later write then lands even when it is the older record.
+const APPLY_SQL = `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, game_id) DO UPDATE SET
+       stars = excluded.stars,
+       updated_at = excluded.updated_at,
+       received_at = excluded.received_at,
+       device_id = excluded.device_id
+     WHERE excluded.updated_at > ratings.updated_at
+        OR (excluded.updated_at = ratings.updated_at
+            AND excluded.device_id > ratings.device_id)
+     RETURNING stars, updated_at, device_id`;
+
 /**
- * Apply one validated record with clamped LWW. Returns 'written' | 'stale'.
+ * Apply one validated record with clamped LWW, atomically.
+ * Returns { outcome: 'written' } when this record is now the row, or
+ * { outcome: 'stale', stars, updatedAt, deviceId } for the row that won.
+ * A missing survivor (the row vanished between the guarded write and the
+ * read) is reported as 'stale' with no row fields.
  */
 async function applyRecord(db, userId, gameId, stars, clampedUpdatedAt, deviceId, now) {
-  const existingRow = await db
-    .prepare('SELECT updated_at, device_id FROM ratings WHERE user_id = ? AND game_id = ?')
+  const written = await db.prepare(APPLY_SQL)
+    .bind(userId, gameId, stars, clampedUpdatedAt, now, deviceId)
+    .first();
+  if (written) return { outcome: 'written' };
+
+  // The upsert condition failed, so another row won. Read it back for the
+  // caller; this read cannot change who won.
+  const survivor = await db
+    .prepare('SELECT stars, updated_at, device_id FROM ratings WHERE user_id = ? AND game_id = ?')
     .bind(userId, gameId)
     .first();
-
-  // Map the stored row into the camelCase shape lwwWins expects.
-  const existing = existingRow
-    ? { updatedAt: existingRow.updated_at, deviceId: existingRow.device_id }
-    : null;
-
-  const incoming = { updatedAt: clampedUpdatedAt, deviceId };
-  if (!lwwWins(incoming, existing)) return 'stale';
-
-  await db
-    .prepare(
-      `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id, game_id) DO UPDATE SET
-         stars = excluded.stars,
-         updated_at = excluded.updated_at,
-         received_at = excluded.received_at,
-         device_id = excluded.device_id`,
-    )
-    .bind(userId, gameId, stars, clampedUpdatedAt, now, deviceId)
-    .run();
-  return 'written';
+  if (!survivor) return { outcome: 'stale' };
+  return {
+    outcome: 'stale',
+    stars: survivor.stars,
+    updatedAt: survivor.updated_at,
+    deviceId: survivor.device_id,
+  };
 }
 
 export async function handlePostRatings(request, env, now, auth) {
@@ -210,7 +222,7 @@ export async function handlePostRatings(request, env, now, auth) {
       newRows++;
     }
 
-    const outcome = await applyRecord(
+    const applied = await applyRecord(
       env.DB,
       userId,
       gameId,
@@ -221,7 +233,7 @@ export async function handlePostRatings(request, env, now, auth) {
     );
     // accepted stays "valid record processed" (clients rely on it);
     // stale tells them the server kept an existing newer value instead.
-    if (outcome === 'stale') stale++;
+    if (applied.outcome === 'stale') stale++;
     accepted++;
   }
 
@@ -255,9 +267,11 @@ export async function handleDeleteRating(request, env, now, auth, params) {
   }
 
   // Tombstone: stars = 0, never removes the row (peers must see the clear).
-  // Server-time updatedAt; clamped LWW still applies for consistency.
+  // Server-time updatedAt; the same guarded upsert applies, so a delete that
+  // loses the tie (or lands behind a newer row) must not claim the row is 0.
   const clamped = clampUpdatedAt(now, now);
-  await applyRecord(env.DB, userId, gameId, 0, clamped, deviceId, now);
+  const applied = await applyRecord(env.DB, userId, gameId, 0, clamped, deviceId, now);
+  const stars = applied.outcome === 'written' ? 0 : (applied.stars ?? null);
 
-  return json({ ok: true, gameId, stars: 0 }, request, env, 200);
+  return json({ ok: true, gameId, stars }, request, env, 200);
 }
