@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.68) The quarter edge no longer goes stale when the browser zoom changes.
+  The edge is measured against the glyph raster at the current device scale,
+  but the browser updates the device scale and re-lays-out the glyph on
+  separate ticks, so repainting on the zoom-change event alone could measure
+  the old scale and leave the edge at the previous zoom's elbow, which read as
+  filled too little or too much after zooming. The zoom change now repaints
+  again on the next frame and after a short settle, so the edge always lands on
+  the new scale's elbow. This was the flakiness: the same rating looked right
+  at one zoom and wrong at another until the next hover re-painted it.
 - (2.8.67) A quarter fill can no longer show as a full star. When the glyph
   raster did not run, the quarter used to be left unclipped at full width, so
   every fractional star read as filled. The quarter is now clipped in every

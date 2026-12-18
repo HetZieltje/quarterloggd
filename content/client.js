@@ -367,6 +367,14 @@
   function onResolutionChange() {
     watchResolution();
     repaintSurfaces();
+    // The browser updates devicePixelRatio and re-lays-out the glyph on
+    // separate ticks, so repainting on the change event alone can measure the
+    // old scale and leave the quarter edge at the previous zoom's elbow, which
+    // read as filled too little or too much after a zoom change. Repaint again
+    // on the next frame and after a short settle so the edge always lands on
+    // the new scale's elbow.
+    requestAnimationFrame(repaintSurfaces);
+    setTimeout(repaintSurfaces, 60);
   }
   watchResolution();
   window.addEventListener('load', () => {
