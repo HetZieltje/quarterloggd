@@ -449,7 +449,6 @@
   }
   function repaintOwnSurface() {
     repaintLiveWidgets();
-    repaintStopgapRows();
   }
 
   /* ---------------- widget ---------------- */
@@ -666,32 +665,24 @@
   // elbow (.75), so the hover steps now change at those same x positions
   // instead of equal quarters: the empty left edge reads .0, the step to .25
   // lands at the left elbow, .5 at the centre, .75 at the right elbow, and
-  // full is the next star's empty left edge. Bounds are measured from the
-  // glyph's own elbow geometry and cached per star element.
+  // full is the next star's empty left edge. Bounds come from the same
+  // layout-box rule as the painted edge, so they depend only on the star width.
   const zoneBoundsCache = new WeakMap();
   function zoneBoundsFor(base, r) {
-    // The glyph raster (and so its elbow positions) depends on the device scale
-    // and on whether the webfont has swapped in, so both are part of the key:
-    // a zoom (DPR) change or a font-status change must not serve pre-zoom or
-    // pre-swap elbows while the painted fill edge moves.
-    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
-    const fontStatus = (document.fonts && document.fonts.status) || 'n/a';
     const hit = zoneBoundsCache.get(base);
-    if (hit && hit.width === r.width && hit.dpr === dpr && hit.fontStatus === fontStatus) return hit;
-    let L = 0.25, R = 0.75; // equal-quarter fallback when the glyph can't be measured
+    if (hit && hit.width === r.width) return hit;
+    let L = 0.25, R = 0.75; // equal-quarter fallback when geometry is unavailable
     try {
       const geom = window.__bgdQSGeometry;
-      const info = geom && geom.glyphInfoFor ? geom.glyphInfoFor(base) : null;
-      const curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
-      if (curve) {
-        const le = geom.pageEdgeForFrac(curve, 0.25, r.left, r.width, info.size) - r.left;
-        const re = geom.pageEdgeForFrac(curve, 0.75, r.left, r.width, info.size) - r.left;
+      if (geom && geom.pageEdgeForFrac) {
+        const le = geom.pageEdgeForFrac(null, 0.25, r.left, r.width, 0) - r.left;
+        const re = geom.pageEdgeForFrac(null, 0.75, r.left, r.width, 0) - r.left;
         const lf = le / r.width, rf = re / r.width;
         if (lf > 0 && lf < 0.5) L = lf;
         if (rf > 0.5 && rf < 1) R = rf;
       }
     } catch (_) { /* keep equal quarters */ }
-    const b = { L: L, R: R, width: r.width, dpr: dpr, fontStatus: fontStatus };
+    const b = { L: L, R: R, width: r.width };
     zoneBoundsCache.set(base, b);
     return b;
   }
@@ -795,7 +786,6 @@
       });
     });
     const committed = s ? s.stars : 0;
-    let deferred = false;
     measured.forEach(m => {
       const br = m.br;
       const lr = m.lr;
@@ -828,17 +818,23 @@
       const union = Math.max(c, p);
       const inter = isPreview ? Math.min(c, p) : 0;
       const geom = window.__bgdQSGeometry;
+      const landmark = f => f === 0.25 || f === 0.5 || f === 0.75;
+      const needsCurve = (union > 0 && union < 1 && !landmark(union)) ||
+        (inter > 0 && inter < 1 && !landmark(inter));
       let curve = null, info = null;
-      try {
-        info = geom && geom.glyphInfoFor ? geom.glyphInfoFor(m.base) : null;
-        curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
-      } catch (e) { curve = null; }
+      if (needsCurve) {
+        try {
+          info = geom && geom.glyphInfoFor ? geom.glyphInfoFor(m.base) : null;
+          curve = info && geom.glyphAreaCurve ? geom.glyphAreaCurve(info) : null;
+        } catch (e) { curve = null; }
+      }
       // Page-exact fractional partial fill (2.6.4): the star ink is a star
       // shape, so a plain frac*width clip over-reads high fractions and
       // under-reads low ones. Same glyph calibration as the static rows
       // (geometry.js pageEdgeForFrac): clip at the page-exact fractional
       // boundary via clip-path, width pinned to the FULL base glyph so the
-      // overflow clip never cuts before the fractional edge.
+      // overflow clip never cuts before the fractional edge. The .25/.5/.75
+      // landmarks come from the glyph's layout geometry and skip the curve.
       const setFill = (el, frac, color) => {
         if (!el) return;
         let w, clip = null;
@@ -848,10 +844,6 @@
             const edge = geom.pageEdgeForFrac(curve, frac, br.left, br.width, info ? info.size : 0);
             w = br.width; // full base width; the clip-path does the fractional cut
             clip = 'inset(0px ' + (br.width - (edge - br.left)).toFixed(4) + 'px 0px 0px)';
-            // When the raster did not run the edge is the geometric elbow; mark
-            // the widget for a re-paint once the glyph is real so the measured
-            // elbow takes over. The quarter is clipped either way, never full.
-            if (curve == null && (frac === 0.25 || frac === 0.75)) deferred = true;
           } else w = br.width * frac;
         } else w = 0;
         setFillStyle(el, 'width', w + 'px');
@@ -864,21 +856,6 @@
       // Intersection: light pink over the clicked-and-hovered overlap.
       setFill(both, inter, isPreview ? '#fc6399' : '');
     });
-    // A quarter painted before the glyph raster was available has no measured
-    // elbow yet and shows the stock glyph. Re-paint the whole widget once the
-    // raster can be taken: on fonts.ready when the webfont is still loading, or
-    // on the next frame when the font is loaded but the raster came back empty
-    // (a transient empty canvas). Guarded per widget so repeated paints do not
-    // stack retries.
-    if (deferred && !widget.__qsFontRepaint) {
-      widget.__qsFontRepaint = true;
-      const again = () => { widget.__qsFontRepaint = false; paintWidget(widget, stars, s, isPreview); };
-      if (document.fonts && document.fonts.status && document.fonts.status !== 'loaded') {
-        document.fonts.ready.then(again);
-      } else {
-        requestAnimationFrame(again);
-      }
-    }
   }
 
   // Replicates the site's post-rate DOM updates (bundle @251319 T() and
@@ -1973,9 +1950,6 @@
         if (rowGameId(r) !== gameId) return;
         if (!bgdFixStaticRow(r, stars)) return;
         noteRowPaint(r, gameId, stars);
-        // A paint that landed before the webfont settled is a stopgap: queue the
-        // font-window retry here too, or it survives the font load.
-        if (r.__qsGeomStopgap) scheduleStopgapRetry(r, gameId);
       });
     });
     patchProfileCardsFor(gameId, stars);
@@ -2005,7 +1979,6 @@
         if (row && !row.closest('.tippy-box, [data-tippy-root]')) {
           if (bgdFixStaticRow(row, stars)) {
             noteRowPaint(row, gameId, stars);
-            if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
           }
         }
         // The card is the reference an open popper was cloned from, so a card
@@ -2192,7 +2165,6 @@
       if (row && !row.closest('.tippy-box, [data-tippy-root]')) {
         if (bgdFixStaticRow(row, stars)) {
           noteRowPaint(row, gameId, stars);
-          if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
         }
       }
       // An open popper cloned from this card keeps whatever data-rating it saw
@@ -2333,10 +2305,6 @@
     if (stars == null) return false; // unrated card: keep stock rendering
     const ok = bgdFixStaticRow(row, stars);
     if (!ok) { scheduleTipRetry(box); return ok; }
-    // A successful paint can still be the stopgap (fonts not settled yet), so
-    // queue the same font-window retry the static rows use: the six-frame frame
-    // retry above gives up long before the glyph arrives.
-    if (row.__qsGeomStopgap && gid != null) scheduleStopgapRetry(row, gid);
     return ok;
   }
   // One shared observer for every popper (a fresh MutationObserver per box kept
@@ -2460,78 +2428,12 @@
       const v = staticRowStars.get(id);
       if (v != null && bgdFixStaticRow(row, v)) {
         noteRowPaint(row, id, v);
-        if (row.__qsGeomStopgap) scheduleStopgapRetry(row, id);
       }
-    });
-  }
-  // v2.8.60: a row painted before the webfont settled shows the stopgap (plain
-  // width fraction, no elbow clip) and the painter marks it. That paint counts
-  // as success, so the row was never queued for a retry and the stopgap simply
-  // survived the font load (the user-rated sorted view filling to the wrong
-  // edge on some rows and not others). Re-invoke the painter on a backoff that
-  // spans the font-load window until the mark clears, i.e. until the real clip
-  // lands. Timer-driven, not scan-driven, so it fires even on a page that goes
-  // quiet after load. Bounded per row, ONE chain per row: every scan reaches the
-  // marked rows, and a second chain would share the same attempt budget and burn
-  // it within seconds.
-  const stopgapRetryCount = new WeakMap();
-  const stopgapRetryTimers = new Map(); // row -> pending timeout id (cleared on Turbo)
-  function cancelStopgapRetries() {
-    stopgapRetryTimers.forEach(t => clearTimeout(t));
-    stopgapRetryTimers.clear();
-  }
-  function scheduleStopgapRetry(row, gameId) {
-    if (!row || gameId == null) return;
-    if (stopgapRetryTimers.has(row)) return; // this row already has a chain in flight
-    const n = stopgapRetryCount.get(row) || 0;
-    if (n >= 24) return;
-    stopgapRetryCount.set(row, n + 1);
-    const delay = n < 6 ? 60 * (n + 1) : (n < 12 ? 400 : 900);
-    const timer = setTimeout(() => {
-      stopgapRetryTimers.delete(row);
-      if (!row.isConnected) return;
-      if (!row.__qsGeomStopgap) return; // real clip already landed
-      // Re-association guard: paint whatever game the row resolves to NOW.
-      const liveId = rowGameId(row);
-      if (liveId != null && liveId !== gameId) {
-        const lv = staticRowStars.get(liveId);
-        if (lv != null) bgdFixStaticRow(row, lv);
-        if (row.__qsGeomStopgap) scheduleStopgapRetry(row, liveId);
-        return;
-      }
-      const v = staticRowStars.get(gameId);
-      // Momentarily unresolved (a scan's storage read is still in flight):
-      // reschedule instead of dropping, or the stopgap would outlive the font.
-      if (v == null) { if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId); return; }
-      bgdFixStaticRow(row, v);
-      if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
-    }, delay);
-    stopgapRetryTimers.set(row, timer);
-  }
-  // Repaint every marked row at once (font-load path), so the stopgap is
-  // replaced the instant the glyph is measurable instead of waiting for the
-  // next backoff tick. Own-surface gated like every other row painter: a foreign
-  // row must never be painted with the own local value.
-  function repaintStopgapRows() {
-    if (!isOwnProfileSurface()) return;
-    document.querySelectorAll('.star-ratings-static').forEach(row => {
-      if (!row.__qsGeomStopgap) return;
-      // Popper rows resolve no game id (the resolver rejects tippy markup); the
-      // tooltip painter owns them and derives its value from the reference.
-      if (row.closest('.tippy-box, [data-tippy-root]')) {
-        const box = row.closest('.tippy-box');
-        if (box) fixTipPopper(box);
-        return;
-      }
-      const gameId = rowGameId(row);
-      if (gameId == null) return;
-      const v = staticRowStars.get(gameId);
-      if (v != null) bgdFixStaticRow(row, v);
     });
   }
   if (document.fonts && typeof document.fonts.addEventListener === 'function') {
-    // loadingdone AND loadingerror: a failed font load still has to run the
-    // repair pass, or every marked row keeps its stopgap for the page's life.
+    // Font metrics can change the star box width: re-measure rows and widgets
+    // when a font batch settles so the pinned boxes match the real glyph.
     const fontSettled = () => { scan(); repaintOwnSurface(); };
     document.fonts.addEventListener('loadingdone', fontSettled);
     document.fonts.addEventListener('loadingerror', fontSettled);
@@ -2551,7 +2453,6 @@
         // truth). Clearing a rating zeroes rows explicitly in clearRating().
         if (v != null && bgdFixStaticRow(row, v)) {
           noteRowPaint(row, gameId, v);
-          if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
         } else if (v != null) {
           scheduleRowRetry(row, gameId);
           if (!row.dataset.qsWarned) {
@@ -2589,7 +2490,6 @@
           staticRowStars.set(gameId, stars);
           if (stars != null && bgdFixStaticRow(row, stars)) {
             noteRowPaint(row, gameId, stars);
-            if (row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
           } else if (stars != null) scheduleRowRetry(row, gameId);
         });
       });
@@ -2611,7 +2511,7 @@
       const gameId = rowGameId(row);
       const v = gameId != null ? staticRowStars.get(gameId) : null;
       if (v == null) continue;
-      if (bgdFixStaticRow(row, v) && row.__qsGeomStopgap) scheduleStopgapRetry(row, gameId);
+      bgdFixStaticRow(row, v);
     }
   }
 
@@ -4137,11 +4037,9 @@
     // native-cancel hook, or re-armed by popstate); real navigations away drop it.
     if (filterClearedKey && filterClearedKey !== location.pathname + location.search) filterClearedKey = '';
     staticRowStars.clear(); // v1.9.5: row cache must not survive a navigation
-    // v2.8.62: heal bookkeeping and pending stopgap chains are keyed to rows of
-    // the previous document — expire them with it instead of letting a stale
-    // timer paint a detached row or keep every row "recent" for the new page.
+    // v2.8.62: heal bookkeeping is keyed to rows of the previous document —
+    // expire it with them so old rows do not stay "recent" for the new page.
     recentlyFixedRows.clear();
-    cancelStopgapRetries();
     // v1.5.7: a pending modal-save reconciliation must not cross a navigation.
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
     modalOptimistic.clear();
@@ -4424,9 +4322,9 @@
     // v1.13.0: filter internals for live probing.
     filterExactStars, getFilterIntended: () => filterIntended,
     // v2.8.62: row/tooltip retry internals for live probing (one chain per row,
-    // the heal window, the font-load repair pass, and the tooltip painter).
-    staticRowStars, recentlyFixedRows, stopgapRetryTimers, stopgapRetryCount, rowRetryCount,
-    scheduleRowRetry, scheduleStopgapRetry, repaintStopgapRows, healRecentRows,
+    // the heal window, and the tooltip painter).
+    staticRowStars, recentlyFixedRows, rowRetryCount,
+    scheduleRowRetry, healRecentRows,
     fixTipPopper, refixOpenTips, RECENT_ROW_MS,
   });
 

@@ -366,9 +366,6 @@
           // Ownership mark for undoPaint: The own-profile surface paints its own rows through the
           // SAME geometry helper, so an unscoped undo would strip the own-profile styles.
           row.__qsV2Painted = true;
-          // Painted before the webfont settled: queue the per-row retry (see the
-          // stopgap block below) or the fallback clip would outlive the font load.
-          noteForeignPaint(row);
         }
       });
     }
@@ -418,114 +415,16 @@
       preserveServerRating(en.row);
       geom.fixStaticRow(en.row, stars);
       en.row.__qsV2Painted = true;
-      // Feed row painted before the webfont settled: same per-row retry as the
-      // profile path (the value is re-resolved live on every attempt).
-      noteForeignPaint(en.row);
       painted++;
     });
     return painted;
   }
 
-  /* ---------------- stopgap retry (foreign half) --------------------------
-   * geometry.js marks a row __qsGeomStopgap when the paint landed before the
-   * webfont settled: the clip is a plain width fraction, or was measured off
-   * the fallback glyph, instead of the real elbow clip. That paint counts as
-   * success, so without a retry the mark (and the wrong edge) survives the
-   * font load. This mirrors the own-profile recovery (own-profile.js
-   * scheduleStopgapRetry / repaintStopgapRows) for the foreign value sources:
-   * one pending timer per row, bounded backoff spanning the font-load window,
-   * a per-batch font-settle pass, and live re-resolution of the value on every
-   * attempt so a re-associated row is never painted with a stale or foreign
-   * rater's value. Self-contained: the own helper is own-surface gated, so the
-   * foreign surface needs its own chains and listeners. */
-  const stopgapRetryCount = new WeakMap(); // row -> attempts spent on its chain
-  const stopgapRetryTimers = new Map(); // row -> pending timeout id
-  function cancelStopgapRetries() {
-    stopgapRetryTimers.forEach(t => clearTimeout(t));
-    stopgapRetryTimers.clear();
-  }
-
-  // What THIS row shows right now, resolved with the same rules the two
-  // painters use: rows inside the multi-rater hosts take the entry's live rater
-  // and game through the rater-keyed map (never the page user's map); every
-  // other row takes the page user's profile map and is refused while the own
-  // surface owns the page. Returns null for a row that is not ours to paint.
-  function foreignRowValue(row) {
-    if (!geom || !row || !row.isConnected) return null;
-    if (row.closest('#friends-activity, #friend_plays')) {
-      const en = feedEntries().find(e => e.row === row);
-      if (!en) return null;
-      const stars = feedStars(en.rater, en.gameId);
-      return stars == null ? null : { rater: en.rater, gameId: en.gameId, stars };
-    }
-    if (!fetched || !fetched.size) return null;
-    if (fetchedFor !== profileUsername()) return null; // map belongs to a previous document
-    if (ownSurface()) return null; // own-profile storage path owns those rows
-    const gameId = geom.rowGameId(row);
-    if (gameId == null) return null;
-    const stars = fetched.get(gameId);
-    return stars == null ? null : { rater: profileUsername(), gameId, stars };
-  }
-
-  // One repaint attempt for a foreign row. True when the row resolved to a
-  // foreign value (even if the painter bailed for lack of layout); false when
-  // the row is not ours (own surface, rater shares nothing, unknown markup).
-  function paintForeignRow(row) {
-    const cur = foreignRowValue(row);
-    if (!cur) return false;
-    if (geom.fixStaticRow(row, cur.stars)) row.__qsV2Painted = true;
-    return true;
-  }
-
-  function scheduleStopgapRetry(row) {
-    if (!row || !row.isConnected) return;
-    if (!row.__qsGeomStopgap) { stopgapRetryCount.delete(row); return; }
-    if (stopgapRetryTimers.has(row)) return; // this row already has a chain in flight
-    const n = stopgapRetryCount.get(row) || 0;
-    if (n >= 24) return; // bounded: a row that never regains layout stops retrying
-    stopgapRetryCount.set(row, n + 1);
-    const delay = n < 6 ? 60 * (n + 1) : (n < 12 ? 400 : 900);
-    const timer = setTimeout(() => {
-      stopgapRetryTimers.delete(row);
-      if (!row.isConnected) return;
-      if (!row.__qsGeomStopgap) { stopgapRetryCount.delete(row); return; } // real clip landed
-      // Value + identity are re-resolved live: a row re-associated with another
-      // game or rater paints the new value (or nothing), never the old one.
-      paintForeignRow(row);
-      // A bail (row inside a display:none subtree) leaves the painter's mark
-      // set by design, so the chain keeps going and recovers once it has layout.
-      if (row.__qsGeomStopgap) scheduleStopgapRetry(row);
-      else stopgapRetryCount.delete(row); // landed: a later font batch starts fresh
-    }, delay);
-    stopgapRetryTimers.set(row, timer);
-  }
-
-  // Queue the retry after any foreign paint that landed on the stopgap; a paint
-  // that lands the real clip forgets the budget so a second font batch on the
-  // same row gets a fresh chain (the mark itself is the done signal).
-  function noteForeignPaint(row) {
-    if (!row) return;
-    if (row.__qsGeomStopgap) scheduleStopgapRetry(row);
-    else stopgapRetryCount.delete(row);
-  }
-
-  // Font-settle repair pass: repaint every marked foreign row at once. Rows
-  // whose repaint bails for lack of layout are re-armed (never dropped) and
-  // rows the own surface painted are refused by foreignRowValue.
-  function repaintStopgapRows() {
-    document.querySelectorAll('.star-ratings-static').forEach(row => {
-      if (!row.__qsGeomStopgap) return;
-      if (!paintForeignRow(row)) return;
-      noteForeignPaint(row);
-    });
-  }
-
   if (document.fonts && typeof document.fonts.addEventListener === 'function') {
-    // loadingdone AND loadingerror, registered for good: the listener fires for
-    // EVERY font-load batch, so a second batch that starts after the first
-    // settles still repaints the rows it marked. A failed load still has to run
-    // the repair pass, or every marked row keeps its stopgap for the page's life.
-    const fontSettled = () => { repaintStopgapRows(); };
+    // Font metrics can change the star box width: re-measure rows when a font
+    // batch settles so the pinned boxes match the real glyph. loadingdone AND
+    // loadingerror cover every batch (a failed load still re-measures).
+    const fontSettled = () => { scheduleRenderRows(RENDER_PROFILE | RENDER_FEED); };
     document.fonts.addEventListener('loadingdone', fontSettled);
     document.fonts.addEventListener('loadingerror', fontSettled);
   }
@@ -958,7 +857,6 @@
     fetched = null; fetchedFor = ''; feedFetched = null;
     requestedRaters = new Set();
     cancelScheduledRender();
-    cancelStopgapRetries(); // rows and their values belong to the old document
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
     clearProfileRatings(); load();
   }
@@ -967,7 +865,6 @@
     fetched = null; fetchedFor = ''; feedFetched = null;
     requestedRaters = new Set();
     cancelScheduledRender();
-    cancelStopgapRetries();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
     clearProfileRatings();
   }
@@ -1051,7 +948,6 @@
       feedFetched = null;
       requestedRaters = new Set();
       cancelScheduledRender();
-      cancelStopgapRetries(); // nothing left to repaint once the paint is undone
       if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
       clearProfileRatings();
       undoPaint();
@@ -1237,9 +1133,6 @@
     feedFetched: () => feedFetched,
     friendPlaysEntries: friendPlaysEntries,
     ownSurface: ownSurface,
-    // v2.8.61: stopgap-retry internals for live probing (same names as the
-    // own-surface debug surface).
-    stopgapRetryTimers, stopgapRetryCount, scheduleStopgapRetry, repaintStopgapRows,
   };
 
   // Register the foreign surface with the shared client router

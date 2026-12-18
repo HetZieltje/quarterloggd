@@ -2,6 +2,19 @@
 
 ### Changed
 
+- (2.8.69) The quarter fill's edge is now one clean rule that holds at every
+  zoom and device scale. The .25 and .75 edges used to be measured from a
+  raster of the star glyph at the current device scale, with fallbacks and
+  re-paints for when the raster was not ready, and that measurement went stale
+  across zoom changes, so the same rating looked right at one zoom and wrong at
+  another until the next hover re-painted it. The edge is now a fixed fraction
+  of the star's layout box, taken from the glyph's own outline, so it scales
+  with the star at every zoom, needs no raster, device scale or font state, and
+  cannot go stale between repaints. The fallback pile and the zoom-settle
+  re-paint are gone. The edge stops on the star's upper elbow notch, the half
+  step stays on the centre line, and a quarter never shows as a full star. This
+  holds on the game page rating controls, the profile hover ratings bar and the
+  profile sort-by-user-rating view alike.
 - (2.8.68) The quarter edge no longer goes stale when the browser zoom changes.
   The edge is measured against the glyph raster at the current device scale,
   but the browser updates the device scale and re-lays-out the glyph on

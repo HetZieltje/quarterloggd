@@ -333,8 +333,7 @@
 
   // Pixel clip widths go stale on resize / font swap — re-measure on both
   // surfaces (the former per-file listeners, dispatched own-first). The own
-  // repaint also covers live upgraded clones, which scan() intentionally skips,
-  // and marked stopgap rows (including an open tooltip).
+  // repaint also covers live upgraded clones, which scan() intentionally skips.
   function repaintSurfaces() {
     if (ownModule && typeof ownModule.scan === 'function') ownModule.scan();
     if (ownModule && typeof ownModule.onRepaint === 'function') ownModule.onRepaint();
@@ -367,14 +366,6 @@
   function onResolutionChange() {
     watchResolution();
     repaintSurfaces();
-    // The browser updates devicePixelRatio and re-lays-out the glyph on
-    // separate ticks, so repainting on the change event alone can measure the
-    // old scale and leave the quarter edge at the previous zoom's elbow, which
-    // read as filled too little or too much after a zoom change. Repaint again
-    // on the next frame and after a short settle so the edge always lands on
-    // the new scale's elbow.
-    requestAnimationFrame(repaintSurfaces);
-    setTimeout(repaintSurfaces, 60);
   }
   watchResolution();
   window.addEventListener('load', () => {
