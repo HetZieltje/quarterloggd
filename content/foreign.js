@@ -654,22 +654,23 @@
         return Promise.resolve(null);
       }
       selfReviewPending = new Promise(resolve => {
+        // The read can settle after the passes that would paint the card;
+        // schedule one when it settles so a late local value repaints the
+        // review row immediately instead of waiting for the next mutation.
+        const settle = v => {
+          selfReviewStars = v;
+          selfReviewRead = true;
+          if (typeof scheduleRenderRows === 'function') scheduleRenderRows(RENDER_REVIEWS | RENDER_TOPUP);
+          resolve(v);
+        };
         try {
           chrome.storage.local.get(key, items => {
-            if (chrome.runtime && chrome.runtime.lastError) {
-              selfReviewStars = null;
-              selfReviewRead = true;
-              resolve(null);
-              return;
-            }
+            if (chrome.runtime && chrome.runtime.lastError) { settle(null); return; }
             const v = items && typeof items === 'object' ? dbg.validStoredStars(items[key]) : null;
-            selfReviewStars = v;
-            selfReviewRead = true;
-            resolve(v);
+            settle(v);
           });
         } catch (_) {
-          selfReviewRead = true;
-          resolve(null);
+          settle(null);
         }
       });
     }

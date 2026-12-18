@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.75) The signed-in user's review value now triggers a render pass the
+  moment the local-storage read settles, so the review card paints as soon as
+  the value is known instead of waiting for the next page mutation. Previously
+  the value could settle after the passes that would paint the card, leaving a
+  late-rendered review card at the site's floored width for minutes until some
+  unrelated event re-ran a pass.
 - (2.8.74) Review cards now repaint on every render pass while they are
   present, not only when a scope bit names them. The game page's review
   section can render lazily after the load pass, and a missed scope left the
