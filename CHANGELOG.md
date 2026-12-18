@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.76) A lazily-added review card now repaints the moment its value lands.
+  The first render pass for a late review card can run before the local read or
+  the rater fetch has settled, leaving the row at the site's floored width until
+  some unrelated mutation re-ran a pass (the card applying only after reload or
+  minutes later). A bounded recovery now re-runs the review pass for up to eight
+  ticks while any review row is still unpainted, stopping once every row is
+  filled, so the exact quarter fill shows on lazy load the same as on reload.
 - (2.8.75) The signed-in user's review value now triggers a render pass the
   moment the local-storage read settles, so the review card paints as soon as
   the value is known instead of waiting for the next page mutation. Previously

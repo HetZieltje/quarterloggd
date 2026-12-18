@@ -354,6 +354,34 @@
     // Only a record that ADDED feed/friend nodes (or the full load pass) can
     // have discovered new raters — a text/style rewrite or resize cannot.
     if ((s & RENDER_TOPUP) || hasReviews) scheduleRaterTopUp();
+    // A lazy-added review card's first pass can run before its value exists
+    // (the local read or the rater fetch has not settled yet), leaving the row
+    // native until some unrelated mutation re-runs a pass. Keep re-painting any
+    // unpainted review row for a bounded window so it paints the moment its
+    // value lands, matching the reload path.
+    if (hasReviews) scheduleReviewRecovery();
+  }
+
+  // Bounded retry for review rows that are present but still unpainted. Each
+  // tick re-runs the review pass and re-arms while any entry lacks its fill,
+  // stopping once every row is painted or the budget is spent.
+  let reviewRecoverTimer = null;
+  let reviewRecoverTries = 0;
+  function scheduleReviewRecovery() {
+    if (reviewRecoverTimer) return;
+    if (reviewRecoverTries >= 8) return;
+    const pending = reviewEntries().some(en => !en.row.__qsV2Painted);
+    if (!pending) return;
+    reviewRecoverTries++;
+    reviewRecoverTimer = setTimeout(() => {
+      reviewRecoverTimer = null;
+      renderReviews();
+      scheduleReviewRecovery();
+    }, 400);
+  }
+  function resetReviewRecovery() {
+    if (reviewRecoverTimer) { clearTimeout(reviewRecoverTimer); reviewRecoverTimer = null; }
+    reviewRecoverTries = 0;
   }
   function renderRows() {
     cancelScheduledRender();
@@ -1056,6 +1084,7 @@
     requestedRaters = new Set();
     cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
+    resetReviewRecovery();
     clearProfileRatings(); load();
   }
   function onTurboClick() {
@@ -1065,6 +1094,7 @@
     requestedRaters = new Set();
     cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
+    resetReviewRecovery();
     clearProfileRatings();
   }
 
