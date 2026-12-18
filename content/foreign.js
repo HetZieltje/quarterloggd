@@ -72,14 +72,6 @@
   // v2.5.5: the game-page friend-plays strip shares the SAME rater-keyed map
   // (one requestRatings per distinct rater across every present surface).
   let feedFetched = null;
-  // v2.8.71: the self review value for the current document (the game
-  // page has one game, so there is at most one self review row). The
-  // value is read from local storage once and cached for the document,
-  // like feedFetched.
-  let selfReviewGameId = null;
-  let selfReviewStars = null;
-  let selfReviewRead = false;
-  let selfReviewPending = null;
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
   // v2.5.12: raters already requested for the current document (reset with
@@ -357,31 +349,61 @@
     // A lazy-added review card's first pass can run before its value exists
     // (the local read or the rater fetch has not settled yet), leaving the row
     // native until some unrelated mutation re-runs a pass. Keep re-painting any
-    // unpainted review row for a bounded window so it paints the moment its
-    // value lands, matching the reload path.
-    if (hasReviews) scheduleReviewRecovery();
+    // unpainted review row on a short retry so it paints the moment its value
+    // lands, matching the reload path.
+    if (hasReviews) scheduleReviewRetry(true);
   }
 
   // Bounded retry for review rows that are present but still unpainted. Each
   // tick re-runs the review pass and re-arms while any entry lacks its fill,
-  // stopping once every row is painted or the budget is spent.
-  let reviewRecoverTimer = null;
-  let reviewRecoverTries = 0;
-  function scheduleReviewRecovery() {
-    if (reviewRecoverTimer) return;
-    if (reviewRecoverTries >= 8) return;
-    const pending = reviewEntries().some(en => !en.row.__qsV2Painted);
-    if (!pending) return;
-    reviewRecoverTries++;
-    reviewRecoverTimer = setTimeout(() => {
-      reviewRecoverTimer = null;
-      renderReviews();
-      scheduleReviewRecovery();
-    }, 400);
+  // stopping once every row is painted or the budget is spent. reset clears
+  // the budget and timer (used on review mutations and Turbo navigation).
+  const REVIEW_RETRY_MAX = 24;
+  let reviewRetryTimer = 0;
+  let reviewRetryTick = 0;
+
+  // The review scope bits an added node could affect (a review card, its row,
+  // or any wrapper carrying either), or 0 when it carries neither.
+  function reviewMutationFlags(node) {
+    if (!node || node.nodeType !== 1) return 0;
+    let hit = false;
+    if (typeof node.matches === 'function') {
+      if (node.matches('.review-card')) {
+        hit = !!node.querySelector('.star-ratings-static');
+      } else if (node.matches('.star-ratings-static')) {
+        hit = !!node.closest('.review-card');
+      }
+    }
+    if (!hit && typeof node.querySelector === 'function') {
+      const card = node.querySelector('.review-card');
+      if (card && card.querySelector('.star-ratings-static')) hit = true;
+      if (!hit) {
+        const row = node.querySelector('.star-ratings-static');
+        if (row && row.closest('.review-card')) hit = true;
+      }
+    }
+    return hit ? (RENDER_REVIEWS | RENDER_TOPUP) : 0;
   }
-  function resetReviewRecovery() {
-    if (reviewRecoverTimer) { clearTimeout(reviewRecoverTimer); reviewRecoverTimer = null; }
-    reviewRecoverTries = 0;
+
+  function scheduleReviewRetry(reset) {
+    if (reset) {
+      reviewRetryTick = 0;
+      if (reviewRetryTimer) {
+        clearTimeout(reviewRetryTimer);
+        reviewRetryTimer = 0;
+      }
+    }
+    if (reviewRetryTimer || reviewRetryTick >= REVIEW_RETRY_MAX) return;
+    reviewRetryTimer = setTimeout(() => {
+      reviewRetryTimer = 0;
+      reviewRetryTick++;
+      renderReviews();
+      if (reviewHasUnpaintedRows() && reviewRetryTick < REVIEW_RETRY_MAX) {
+        scheduleReviewRetry(false);
+      } else {
+        reviewRetryTick = 0;
+      }
+    }, 50);
   }
   function renderRows() {
     cancelScheduledRender();
@@ -627,6 +649,25 @@
   // on a page that resolves THE PAGE GAME. Cards inside the feed /
   // friend-plays hosts and rows that already resolve via rowGameId
   // belong to those paths and are skipped.
+  // The reviewer of one review card: the first /u/<name>/ href whose href
+  // matches the profile-root shape and decodes to a valid username (a
+  // game-status or review link never matches).
+  function reviewRaterOf(card) {
+    const links = card.querySelectorAll('a[href^="/u/"]');
+    for (const a of links) {
+      const m = /^\/u\/([^/]+)\/?$/.exec(a.getAttribute('href') || '');
+      if (!m || !m[1]) continue;
+      let rater = m[1];
+      try { rater = decodeURIComponent(rater); } catch (_) {}
+      if (typeof USERNAME_RE !== 'undefined' && USERNAME_RE) {
+        USERNAME_RE.lastIndex = 0;
+        if (!USERNAME_RE.test(rater)) continue;
+      }
+      return rater;
+    }
+    return null;
+  }
+
   function reviewEntries() {
     const gameId = pageGameId();
     if (gameId == null) return [];
@@ -637,20 +678,15 @@
       // Rows inside the feed / friend-plays hosts belong to those
       // paths, never a review entry.
       if (row.closest('#friends-activity, #friend_plays')) return;
-      // A row that already resolves via rowGameId belongs to the
-      // profile/feed path; it is not a review-card row.
-      if (geom && geom.rowGameId(row)) return;
-      // Rater: the first /u/<name>/ href on the card (game-status and
-      // review links never match the profile-root shape).
-      let rater = null;
-      for (const a of card.querySelectorAll('a[href^="/u/"]')) {
-        const m = /^\/u\/([^/]+)\/?$/.exec(a.getAttribute('href') || '');
-        if (m && m[1]) {
-          try { rater = decodeURIComponent(m[1]); } catch (_) { rater = m[1]; }
-          break;
-        }
+      // A row that resolves via rowGameId to ANOTHER game belongs to the
+      // profile/feed path; a review-card row on the page game (or one
+      // rowGameId cannot resolve) is painted by the review pass.
+      if (geom && typeof geom.rowGameId === 'function') {
+        const rowGid = geom.rowGameId(row);
+        if (rowGid && rowGid !== gameId) return;
       }
-      if (!rater || !USERNAME_RE.test(rater)) return;
+      const rater = reviewRaterOf(card);
+      if (!rater) return;
       out.push({ rater: rater, gameId: gameId, row: row });
     });
     return out;
@@ -666,71 +702,156 @@
     try { return dbg.starsKey(gameId); } catch (_) { return null; }
   }
 
-  // Resolve the self review value for gameId (local storage). The
-  // promise is cached for the gameId, so repeated calls do not re-read
-  // storage.
-  function selfReviewPromiseFor(gameId) {
-    if (selfReviewGameId !== gameId) {
-      selfReviewGameId = gameId;
-      selfReviewStars = null;
-      selfReviewRead = false;
-      const dbg = window.__bgdQSDebug;
-      const key = selfReviewKeyFor(gameId);
-      if (key == null || !dbg || typeof dbg.validStoredStars !== 'function') {
-        // Dead context: no local source, leave the row native.
-        selfReviewRead = true;
-        return Promise.resolve(null);
-      }
-      selfReviewPending = new Promise(resolve => {
-        // The read can settle after the passes that would paint the card;
-        // schedule one when it settles so a late local value repaints the
-        // review row immediately instead of waiting for the next mutation.
-        const settle = v => {
-          selfReviewStars = v;
-          selfReviewRead = true;
-          if (typeof scheduleRenderRows === 'function') scheduleRenderRows(RENDER_REVIEWS | RENDER_TOPUP);
-          resolve(v);
-        };
-        try {
-          chrome.storage.local.get(key, items => {
-            if (chrome.runtime && chrome.runtime.lastError) { settle(null); return; }
-            const v = items && typeof items === 'object' ? dbg.validStoredStars(items[key]) : null;
-            settle(v);
-          });
-        } catch (_) {
-          settle(null);
-        }
-      });
+  // Coerce one raw stored value to a quarter number in (0,5], or null.
+  function selfReviewStoredValue(raw) {
+    if (raw == null) return null;
+    const dbg = window.__bgdQSDebug;
+    let checked;
+    if (dbg && typeof dbg.validStoredStars === 'function') {
+      try { checked = dbg.validStoredStars(raw); } catch (_) { checked = undefined; }
     }
-    if (!selfReviewPending) return Promise.resolve(selfReviewStars);
-    return selfReviewPending;
+    if (typeof checked === 'number') {
+      return isFinite(checked) && checked > 0 && checked <= 5 ? checked : null;
+    }
+    if (checked === false || checked === null) return null;
+    if (typeof checked === 'string' && checked !== '') {
+      const n = Number(checked);
+      if (isFinite(n) && n > 0 && n <= 5) return n;
+    }
+    let candidate = raw;
+    if (raw && typeof raw === 'object') {
+      if (Object.prototype.hasOwnProperty.call(raw, 'stars')) candidate = raw.stars;
+      else if (Object.prototype.hasOwnProperty.call(raw, 'value')) candidate = raw.value;
+    }
+    const n = typeof candidate === 'number' ? candidate : Number(candidate);
+    return isFinite(n) && n > 0 && n <= 5 ? n : null;
   }
 
-  // The cached self review value for gameId (null until the local
-  // storage read has settled, or when there is no stored value).
+  // Read the raw stored value for gameId once, resolving to { ok, value }.
+  function selfReviewReadLocal(gameId) {
+    const key = selfReviewKeyFor(gameId);
+    if (!key) return Promise.resolve({ ok: false, value: null });
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+      return Promise.resolve({ ok: true, value: null });
+    }
+    return new Promise(resolve => {
+      let settled = false;
+      function finish(items, err) {
+        if (settled) return;
+        settled = true;
+        if (err) { resolve({ ok: false, value: null }); return; }
+        const raw = items && Object.prototype.hasOwnProperty.call(items, key) ? items[key] : null;
+        resolve({ ok: true, value: selfReviewStoredValue(raw) });
+      }
+      try {
+        const ret = chrome.storage.local.get([key], items => {
+          const err = chrome.runtime && chrome.runtime.lastError ? chrome.runtime.lastError : null;
+          finish(items, err);
+        });
+        if (ret && typeof ret.then === 'function') {
+          ret.then(items => finish(items, null), err => finish(null, err || true));
+        }
+      } catch (err) {
+        finish(null, err || true);
+      }
+    });
+  }
+
+  // Tri-state self cache per game: { loaded, value }. loaded false means the
+  // local read has not settled yet; loaded true with value null means local
+  // storage holds nothing for the game (fall back to the server map).
+  const reviewSelfCache = new Map();
+  const reviewSelfPending = new Map();
+
+  function selfReviewPromiseFor(gameId) {
+    const gid = String(gameId);
+    if (reviewSelfPending.has(gid)) return reviewSelfPending.get(gid);
+    const p = selfReviewReadLocal(gid).then(res => {
+      reviewSelfPending.delete(gid);
+      if (!res || !res.ok) return null;
+      reviewSelfCache.set(gid, { loaded: true, value: res.value == null ? null : res.value });
+      try { scheduleRenderRows(RENDER_REVIEWS | RENDER_TOPUP); } catch (_) {}
+      return res.value == null ? null : res.value;
+    }, () => {
+      reviewSelfPending.delete(gid);
+      return null;
+    });
+    reviewSelfPending.set(gid, p);
+    return p;
+  }
+
+  function selfReviewStateOf(gameId) {
+    const gid = String(gameId);
+    const rec = reviewSelfCache.get(gid);
+    if (rec) return rec;
+    if (!selfReviewKeyFor(gid)) return { loaded: true, value: null };
+    selfReviewPromiseFor(gid);
+    return { loaded: false, value: null };
+  }
+
   function selfReviewValueOf(gameId) {
-    if (selfReviewGameId !== gameId || !selfReviewRead) return null;
-    return selfReviewStars;
+    const state = selfReviewStateOf(gameId);
+    return state.loaded ? state.value : null;
   }
 
-  // The exact stars for one review entry: the signed-in user's own review
-  // comes from local storage first; when local storage holds nothing for
-  // the game the server map still carries the exact value, so fall back to
-  // it rather than leaving the row at the site's floored width. Any other
-  // rater's value comes from the rater-keyed server map.
+  // The exact stars for one review entry. The signed-in user's own review
+  // waits for the local read to settle (tri-state) and then uses the local
+  // value, falling back to the server map when local storage holds nothing
+  // for the game. Any other rater's value comes from the server map.
   function reviewEntryStars(en) {
     if (isSelfRater(en.rater)) {
-      const local = selfReviewValueOf(en.gameId);
-      if (local != null) return local;
+      const state = selfReviewStateOf(en.gameId);
+      if (!state.loaded) return null;
+      if (state.value != null) return state.value;
       return feedStars(en.rater, en.gameId);
     }
     return feedStars(en.rater, en.gameId);
   }
 
+  // Review raters whose value is not yet resolvable (no server map entry and,
+  // for the self, no settled local value): these are the ones the top-up must
+  // still request so the server fallback can back the row.
+  function reviewMissingRaters() {
+    const seen = new Set();
+    const out = [];
+    reviewEntries().forEach(en => {
+      if (feedStars(en.rater, en.gameId) != null) return;
+      if (isSelfRater(en.rater)) {
+        const state = selfReviewStateOf(en.gameId);
+        if (state.loaded && state.value != null) return;
+      }
+      if (seen.has(en.rater)) return;
+      seen.add(en.rater);
+      out.push(en.rater);
+    });
+    return out;
+  }
+
+  // Every review row present on the page (the recovery's work list).
+  function reviewRows() {
+    const out = [];
+    document.querySelectorAll('.review-card').forEach(card => {
+      const row = card.querySelector('.star-ratings-static');
+      if (!row) return;
+      if (row.closest('#friends-activity, #friend_plays')) return;
+      out.push(row);
+    });
+    return out;
+  }
+
+  function reviewHasUnpaintedRows() {
+    const rows = reviewRows();
+    for (const row of rows) {
+      if (row.__qsV2Painted !== true) return true;
+    }
+    return false;
+  }
+
   // Paint every review entry (the exact quarter fill for the row's
-  // reviewer). Idempotent like the feed pass; the self entry paints
-  // from the cached local value, so the load path must await the
-  // storage read before calling this.
+  // reviewer). Idempotent like the feed pass; the self entry waits for the
+  // local read, then uses the local value or the server fallback. A row the
+  // painter cannot lay out yet (fixStaticRow false) is left unpainted so the
+  // recovery re-tries it instead of marking it done.
   function renderReviews() {
     if (!geom) return 0;
     let painted = 0;
@@ -738,7 +859,11 @@
       const stars = reviewEntryStars(en);
       if (stars == null) return; // rater shares nothing for this game
       preserveServerRating(en.row);
-      geom.fixStaticRow(en.row, stars);
+      const ok = geom.fixStaticRow(en.row, stars);
+      if (ok === false) {
+        en.row.__qsV2Painted = false;
+        return;
+      }
       en.row.__qsV2Painted = true;
       painted++;
     });
@@ -1035,7 +1160,10 @@
     for (const gid of selfGames) await selfReviewPromiseFor(gid);
     renderFeed();
     renderFriendPlays();
-    if (reviewEntries().length) renderReviews();
+    if (reviewEntries().length) {
+      renderReviews();
+      scheduleReviewRetry(true);
+    }
   }
 
   // v2.5.5: the multi-rater branch of load() - the surfaces without a page
@@ -1080,21 +1208,21 @@
   // for the new pathname.
   function onTurboLoad() {
     fetched = null; fetchedFor = ''; feedFetched = null;
-    selfReviewGameId = null; selfReviewStars = null; selfReviewRead = false; selfReviewPending = null;
+    reviewSelfCache.clear(); reviewSelfPending.clear();
     requestedRaters = new Set();
     cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
-    resetReviewRecovery();
+    scheduleReviewRetry(true);
     clearProfileRatings(); load();
   }
   function onTurboClick() {
     reqSeq++;
     fetched = null; fetchedFor = ''; feedFetched = null;
-    selfReviewGameId = null; selfReviewStars = null; selfReviewRead = false; selfReviewPending = null;
+    reviewSelfCache.clear(); reviewSelfPending.clear();
     requestedRaters = new Set();
     cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
-    resetReviewRecovery();
+    scheduleReviewRetry(true);
     clearProfileRatings();
   }
 
@@ -1204,8 +1332,13 @@
   // attribute ever fires and the childList observer is the only witness.
   function rowClassify(records) {
     try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('observer.fire', { kind: 'row', count: records.length }); } catch (_) { /* debug hook is best-effort */ }
-    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size) && !reviewEntries().length) return;
-    if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
+    const hasReviews = reviewEntries().length > 0;
+    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size) && !hasReviews) return;
+    // On a game page ownSurface() answers conservatively "own" (no page user),
+    // so the review surface must not be gated by it: a lazy review card is
+    // painted from local storage / the rater map even while feedFetched is
+    // empty. A real own profile (page user known) keeps the gate.
+    if (ownSurface() && profileUsername() && (!feedFetched || !feedFetched.size)) return;
     // Scope bits name the surfaces each relevant record could affect, so the
     // scheduled pass skips renderFeed/renderGraph/the rater top-up when the
     // record cannot touch them. Multiple records union into one pass.
@@ -1236,16 +1369,11 @@
       for (const node of rec.addedNodes) {
         if (scopes === RENDER_ALL) break;
         if (node.nodeType !== 1 || !node.querySelectorAll) continue;
-        // A review card with its static row is a review surface: the
-        // review pass repaints it and a new card may name a rater to
-        // top up.
-        const reviewCard = (node.classList && node.classList.contains('review-card'))
-          ? node : (node.querySelector ? node.querySelector('.review-card') : null);
-        if (reviewCard && reviewCard.querySelector('.star-ratings-static')) { scopes |= RENDER_REVIEWS | RENDER_TOPUP; break; }
-        // A row added inside an already-present review card is also a
-        // review row (the card may have arrived without its row).
-        if (node.classList && node.classList.contains('star-ratings-static') &&
-            node.closest && node.closest('.review-card')) { scopes |= RENDER_REVIEWS | RENDER_TOPUP; break; }
+        // A review card, its static row, or any wrapper carrying either is a
+        // review surface: repaint it, top up its raters, and reset the retry
+        // budget so the freshly added card gets the full bounded retry window.
+        const reviewFlags = reviewMutationFlags(node);
+        if (reviewFlags) { scopes |= reviewFlags; scheduleReviewRetry(true); break; }
         if (node.classList && node.classList.contains('star-ratings-static')) { scopes |= scopeFor(node); break; }
         if (node.classList && node.classList.contains('stars-top')) {
           // v2.5.1: only a clip that sits inside a real static row can be a
@@ -1298,8 +1426,9 @@
   // ours: our writes are px, the site's are %/empty, and renderRows() writes
   // px again, so the guard terminates the loop.
   function styleClassify(records) {
-    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size)) return;
-    if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
+    const hasReviewSurface = !!document.querySelector('.review-card .star-ratings-static');
+    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size) && !hasReviewSurface) return;
+    if (ownSurface() && profileUsername() && (!feedFetched || !feedFetched.size)) return;
     let scopes = 0;
     for (const rec of records) {
       const t = rec.target;
@@ -1320,6 +1449,10 @@
       if (!row) continue;
       const w = t.style.width || '';
       if (w !== '' && !/%\s*$/.test(w)) continue;
+      if (row.closest('.review-card') && !row.closest('#friends-activity, #friend_plays')) {
+        scopes |= RENDER_REVIEWS | RENDER_TOPUP;
+        continue;
+      }
       scopes |= row.closest('#friends-activity, #friend_plays') ? RENDER_FEED : RENDER_PROFILE;
     }
     if (scopes) scheduleRenderRows(scopes);

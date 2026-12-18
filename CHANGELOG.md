@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.77) The review quarter-star implementation was reimplemented so the
+  signed-in user's own review card shows the exact quarter fill on the game
+  page in every case. The shared mutation classifiers early-returned on a game
+  page because ownSurface() answers conservatively "own" there while the server
+  map is still empty, so a lazily-added review card never scheduled a pass. The
+  gate now only applies when a real page user exists, the review surface also
+  schedules on its own clip rewrites, the self value is a tri-state local cache
+  that waits for the storage read then falls back to the server map, and a
+  bounded retry re-paints any unpainted review row until its value lands.
 - (2.8.76) A lazily-added review card now repaints the moment its value lands.
   The first render pass for a late review card can run before the local read or
   the rater fetch has settled, leaving the row at the site's floored width until
