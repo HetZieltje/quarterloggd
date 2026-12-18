@@ -72,6 +72,14 @@
   // v2.5.5: the game-page friend-plays strip shares the SAME rater-keyed map
   // (one requestRatings per distinct rater across every present surface).
   let feedFetched = null;
+  // v2.8.71: the self review value for the current document (the game
+  // page has one game, so there is at most one self review row). The
+  // value is read from local storage once and cached for the document,
+  // like feedFetched.
+  let selfReviewGameId = null;
+  let selfReviewStars = null;
+  let selfReviewRead = false;
+  let selfReviewPending = null;
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
   // v2.5.12: raters already requested for the current document (reset with
@@ -298,12 +306,14 @@
   // Observer/event triggers go through scheduleRenderRows: one rAF plus a
   // ~50 ms timer coalesces a mutation batch (or a resize drag) into a single
   // pass, and the caller declares which surfaces the triggering record could
-  // possibly affect so unaffected passes (feed, histogram, rater top-up) are
-  // skipped entirely. renderRows itself stays the synchronous full pass —
+  // possibly affect so unaffected passes (profile, feed, histogram, rater
+  // top-up) are skipped entirely. renderRows itself stays the synchronous
+  // full pass —
   // load() reads graphQuarters immediately after it, and the debug hook
   // (__bgdQS2Client.renderRows) keeps its call-and-painted contract.
   const RENDER_PROFILE = 1, RENDER_FEED = 2, RENDER_GRAPH = 4, RENDER_TOPUP = 8;
-  const RENDER_ALL = RENDER_PROFILE | RENDER_FEED | RENDER_GRAPH | RENDER_TOPUP;
+  const RENDER_REVIEWS = 16;
+  const RENDER_ALL = RENDER_PROFILE | RENDER_FEED | RENDER_GRAPH | RENDER_TOPUP | RENDER_REVIEWS;
   let pendingRenderScopes = 0;
   let renderRafId = null;
   let renderTimerId = null;
@@ -332,6 +342,7 @@
     const s = scopes || RENDER_ALL;
     if (s & RENDER_PROFILE) renderProfileRows();
     if (s & RENDER_FEED) { renderFeed(); renderFriendPlays(); }
+    if (s & RENDER_REVIEWS) renderReviews();
     if (s & RENDER_GRAPH) renderGraph(); // v2.5.6: the histogram pass shares the load path
     // Entries added after the first read (infinite scroll) name raters we have
     // not requested yet: top them up, debounced so a scroll burst is one pass.
@@ -538,6 +549,157 @@
       if (!p.hasAttribute('data-qs-server-text')) p.setAttribute('data-qs-server-text', p.textContent);
       setFriendPlayText(p, value);
       p.dataset.qsLocalWritten = value;
+      painted++;
+    });
+    return painted;
+  }
+
+  // Review cards (the game page's Reviews section and the dedicated
+  // /games/<slug>/reviews/ page). Each .review-card carries the
+  // reviewer's .star-ratings-static row, which the site renders at a
+  // floored half-star width; the exact quarter fill replaces it, the
+  // same paint contract as the feed / friend-plays rows. The review's
+  // game is THE PAGE GAME (pageGameId), and the reviewer is the card's
+  // first /u/<name>/ href (a game-status or review link never matches
+  // the profile-root shape).
+  // The signed-in user's own review paints from LOCAL storage (the
+  // same schema own-profile.js writes), even when show-others is off;
+  // other raters paint from the rater-keyed server map.
+
+  // The signed-in username (content/client.js selfUsername, exposed on
+  // __bgdQSDebug); null while unknown.
+  function selfUserName() {
+    const dbg = window.__bgdQSDebug;
+    if (!dbg || typeof dbg.selfUsername !== 'function') return null;
+    try { return dbg.selfUsername(); } catch (_) { return null; }
+  }
+
+  // Case-insensitive + NFC-normalized username comparison, the same
+  // normalization ownSurface() applies when comparing the page user
+  // against the self.
+  function userNorm(v) {
+    try { return String(v).normalize('NFC').toLowerCase(); }
+    catch (_) { return String(v).toLowerCase(); }
+  }
+
+  // Is `rater` the signed-in user? The self's own review is painted
+  // from local storage, never fetched from the server.
+  function isSelfRater(rater) {
+    const self = selfUserName();
+    if (!self || !rater) return false;
+    return userNorm(rater) === userNorm(self);
+  }
+
+  // Review entries: every .review-card with a .star-ratings-static row,
+  // on a page that resolves THE PAGE GAME. Cards inside the feed /
+  // friend-plays hosts and rows that already resolve via rowGameId
+  // belong to those paths and are skipped.
+  function reviewEntries() {
+    const gameId = pageGameId();
+    if (gameId == null) return [];
+    const out = [];
+    document.querySelectorAll('.review-card').forEach(card => {
+      const row = card.querySelector('.star-ratings-static');
+      if (!row) return;
+      // Rows inside the feed / friend-plays hosts belong to those
+      // paths, never a review entry.
+      if (row.closest('#friends-activity, #friend_plays')) return;
+      // A row that already resolves via rowGameId belongs to the
+      // profile/feed path; it is not a review-card row.
+      if (geom && geom.rowGameId(row)) return;
+      // Rater: the first /u/<name>/ href on the card (game-status and
+      // review links never match the profile-root shape).
+      let rater = null;
+      for (const a of card.querySelectorAll('a[href^="/u/"]')) {
+        const m = /^\/u\/([^/]+)\/?$/.exec(a.getAttribute('href') || '');
+        if (m && m[1]) {
+          try { rater = decodeURIComponent(m[1]); } catch (_) { rater = m[1]; }
+          break;
+        }
+      }
+      if (!rater || !USERNAME_RE.test(rater)) return;
+      out.push({ rater: rater, gameId: gameId, row: row });
+    });
+    return out;
+  }
+
+  // The self review value for gameId, from local storage through the
+  // own-profile schema (window.__bgdQSDebug.starsKey / validStoredStars).
+  // Absent helpers (dead context / harness) or a storage failure leave
+  // the row native: no value is cached for that game.
+  function selfReviewKeyFor(gameId) {
+    const dbg = window.__bgdQSDebug;
+    if (!dbg || typeof dbg.starsKey !== 'function') return null;
+    try { return dbg.starsKey(gameId); } catch (_) { return null; }
+  }
+
+  // Resolve the self review value for gameId (local storage). The
+  // promise is cached for the gameId, so repeated calls do not re-read
+  // storage.
+  function selfReviewPromiseFor(gameId) {
+    if (selfReviewGameId !== gameId) {
+      selfReviewGameId = gameId;
+      selfReviewStars = null;
+      selfReviewRead = false;
+      const dbg = window.__bgdQSDebug;
+      const key = selfReviewKeyFor(gameId);
+      if (key == null || !dbg || typeof dbg.validStoredStars !== 'function') {
+        // Dead context: no local source, leave the row native.
+        selfReviewRead = true;
+        return Promise.resolve(null);
+      }
+      selfReviewPending = new Promise(resolve => {
+        try {
+          chrome.storage.local.get(key, items => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              selfReviewStars = null;
+              selfReviewRead = true;
+              resolve(null);
+              return;
+            }
+            const v = items && typeof items === 'object' ? dbg.validStoredStars(items[key]) : null;
+            selfReviewStars = v;
+            selfReviewRead = true;
+            resolve(v);
+          });
+        } catch (_) {
+          selfReviewRead = true;
+          resolve(null);
+        }
+      });
+    }
+    if (!selfReviewPending) return Promise.resolve(selfReviewStars);
+    return selfReviewPending;
+  }
+
+  // The cached self review value for gameId (null until the local
+  // storage read has settled, or when there is no stored value).
+  function selfReviewValueOf(gameId) {
+    if (selfReviewGameId !== gameId || !selfReviewRead) return null;
+    return selfReviewStars;
+  }
+
+  // The exact stars for one review entry: the signed-in user's own
+  // review comes from local storage (never the server); any other
+  // rater's value comes from the rater-keyed server map.
+  function reviewEntryStars(en) {
+    if (isSelfRater(en.rater)) return selfReviewValueOf(en.gameId);
+    return feedStars(en.rater, en.gameId);
+  }
+
+  // Paint every review entry (the exact quarter fill for the row's
+  // reviewer). Idempotent like the feed pass; the self entry paints
+  // from the cached local value, so the load path must await the
+  // storage read before calling this.
+  function renderReviews() {
+    if (!geom) return 0;
+    let painted = 0;
+    reviewEntries().forEach(en => {
+      const stars = reviewEntryStars(en);
+      if (stars == null) return; // rater shares nothing for this game
+      preserveServerRating(en.row);
+      geom.fixStaticRow(en.row, stars);
+      en.row.__qsV2Painted = true;
       painted++;
     });
     return painted;
@@ -800,44 +962,64 @@
   // read is not retried forever - the SW's cache makes a later navigation cheap).
   function scheduleRaterTopUp() {
     if (raterTopUpTimer) return;
-    // Neither multi-rater host present: the entry walk in topUpRaters can
-    // only return [] (profile/games pages), so skip scheduling entirely
-    // instead of rebuilding both entry lists on every render.
-    if (!document.getElementById('friends-activity') && !document.getElementById('friend_plays')) return;
+    // Neither multi-rater host nor a review card present: the entry walk
+    // in topUpRaters can only return [] (profile/games pages), so skip
+    // scheduling entirely instead of rebuilding the entry lists on
+    // every render.
+    if (!document.getElementById('friends-activity') && !document.getElementById('friend_plays') &&
+        !document.querySelector('.review-card')) return;
     raterTopUpTimer = setTimeout(() => { raterTopUpTimer = null; topUpRaters(); }, 300);
   }
 
   async function topUpRaters() {
-    const entries = feedEntries().concat(friendPlaysEntries());
+    const entries = feedEntries().concat(friendPlaysEntries()).concat(reviewEntries());
+    if (!entries.length) return;
     const missing = [];
     entries.forEach(en => {
+      // The signed-in user's own review paints from local storage, never
+      // the server.
+      if (isSelfRater(en.rater)) return;
       if (!requestedRaters.has(en.rater) && missing.indexOf(en.rater) === -1) missing.push(en.rater);
     });
-    if (!missing.length) return;
-    missing.forEach(r => requestedRaters.add(r));
-    const req = reqSeq; // incremental fill: never bumps the navigation generation
-    const respList = await fetchRatersLimited(missing);
-    if (req !== reqSeq) return;
-    if (!feedFetched) feedFetched = new Map();
-    missing.forEach((r, i) => {
-      const inner = raterInnerMap(respList[i]);
-      if (inner.size) feedFetched.set(r, inner);
-    });
+    if (missing.length) {
+      missing.forEach(r => requestedRaters.add(r));
+      const req = reqSeq; // incremental fill: never bumps the navigation generation
+      const respList = await fetchRatersLimited(missing);
+      if (req !== reqSeq) return;
+      if (!feedFetched) feedFetched = new Map();
+      missing.forEach((r, i) => {
+        const inner = raterInnerMap(respList[i]);
+        if (inner.size) feedFetched.set(r, inner);
+      });
+    }
+    // The self review (if any) paints from local storage: resolve its
+    // value before the review pass.
+    const selfGames = entries.filter(en => isSelfRater(en.rater)).map(en => en.gameId);
+    for (const gid of selfGames) await selfReviewPromiseFor(gid);
     renderFeed();
     renderFriendPlays();
+    if (reviewEntries().length) renderReviews();
   }
 
   // v2.5.5: the multi-rater branch of load() - the surfaces without a page
-  // username (the homepage feed, the game-page friend strip). Each PRESENT
-  // surface renders and logs its OWN line; an absent surface stays silent
-  // and fetches nothing, so the feed's observable behaviour is byte-identical
-  // on the feed page and the friend strip never fires off the feed page.
+  // username (the homepage feed, the game-page friend strip, the review
+  // cards on a game page). Each PRESENT surface renders and logs its OWN
+  // line; an absent surface stays silent and fetches nothing, so the
+  // feed's observable behaviour is byte-identical on the feed page and
+  // the friend strip never fires off the feed page.
   async function loadRaterSurfaces(req) {
     const feed = feedEntries();
     const plays = friendPlaysEntries();
-    if (!feed.length && !plays.length) return; // not a multi-rater surface: nothing happens
-    const map = await loadRaterMaps(feed.concat(plays), req);
+    const reviews = reviewEntries();
+    if (!feed.length && !plays.length && !reviews.length) return; // not a multi-rater surface: nothing happens
+    // The signed-in user's own review paints from local storage, never
+    // the server, so it is excluded from the rater fetch.
+    const fetchEntries = feed.concat(plays).concat(reviews.filter(en => !isSelfRater(en.rater)));
+    const map = await loadRaterMaps(fetchEntries, req);
     if (!map) return; // a newer navigation or toggle owns the page now
+    // Resolve the self review value (local storage) before the review pass.
+    const selfGames = [...new Set(reviews.filter(en => isSelfRater(en.rater)).map(en => en.gameId))];
+    for (const gid of selfGames) await selfReviewPromiseFor(gid);
     if (feed.length) {
       const painted = renderFeed();
       if (map.size) console.log(LOG, 'foreign client: feed rendered', painted, 'rating(s) across', map.size, 'rater(s)');
@@ -848,6 +1030,11 @@
       if (map.size) console.log(LOG, 'foreign client: friend plays rendered', painted, 'rating(s) across', map.size, 'rater(s)');
       else console.info(LOG, 'foreign client: friend plays has no shared ratings');
     }
+    if (reviews.length) {
+      const painted = renderReviews();
+      if (painted) console.log(LOG, 'foreign client: review rendered', painted, 'rating(s)');
+      else console.info(LOG, 'foreign client: review has no shared ratings');
+    }
   }
 
   // Turbo navigations swap the document under us: the fetched values belong to
@@ -855,6 +1042,7 @@
   // for the new pathname.
   function onTurboLoad() {
     fetched = null; fetchedFor = ''; feedFetched = null;
+    selfReviewGameId = null; selfReviewStars = null; selfReviewRead = false; selfReviewPending = null;
     requestedRaters = new Set();
     cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
@@ -863,6 +1051,7 @@
   function onTurboClick() {
     reqSeq++;
     fetched = null; fetchedFor = ''; feedFetched = null;
+    selfReviewGameId = null; selfReviewStars = null; selfReviewRead = false; selfReviewPending = null;
     requestedRaters = new Set();
     cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
@@ -975,7 +1164,7 @@
   // attribute ever fires and the childList observer is the only witness.
   function rowClassify(records) {
     try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('observer.fire', { kind: 'row', count: records.length }); } catch (_) { /* debug hook is best-effort */ }
-    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size)) return;
+    if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size) && !reviewEntries().length) return;
     if (ownSurface() && (!feedFetched || !feedFetched.size)) return;
     // Scope bits name the surfaces each relevant record could affect, so the
     // scheduled pass skips renderFeed/renderGraph/the rater top-up when the
@@ -1007,6 +1196,16 @@
       for (const node of rec.addedNodes) {
         if (scopes === RENDER_ALL) break;
         if (node.nodeType !== 1 || !node.querySelectorAll) continue;
+        // A review card with its static row is a review surface: the
+        // review pass repaints it and a new card may name a rater to
+        // top up.
+        const reviewCard = (node.classList && node.classList.contains('review-card'))
+          ? node : (node.querySelector ? node.querySelector('.review-card') : null);
+        if (reviewCard && reviewCard.querySelector('.star-ratings-static')) { scopes |= RENDER_REVIEWS | RENDER_TOPUP; break; }
+        // A row added inside an already-present review card is also a
+        // review row (the card may have arrived without its row).
+        if (node.classList && node.classList.contains('star-ratings-static') &&
+            node.closest && node.closest('.review-card')) { scopes |= RENDER_REVIEWS | RENDER_TOPUP; break; }
         if (node.classList && node.classList.contains('star-ratings-static')) { scopes |= scopeFor(node); break; }
         if (node.classList && node.classList.contains('stars-top')) {
           // v2.5.1: only a clip that sits inside a real static row can be a

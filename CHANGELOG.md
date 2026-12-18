@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.71) Review cards now show quarter-star ratings. The game page's Reviews
+  section and the reviews page render each reviewer's rating at the site's
+  floored half-star width, so a 2.75 review shows as two and a half stars. The
+  extension now replaces that with the exact quarter fill. The signed-in
+  user's own reviews render from local storage and always show the exact
+  value; other reviewers' reviews render from the shared ratings when
+  show-others is on. A review whose rating the extension cannot resolve keeps
+  the site's own render.
 - (2.8.70) The hover rating now steps up at the quarter marks of each star
   instead of lagging behind them. The steps used to sit on the fill's elbow
   landmarks, so the leading third of every star still read the previous value
