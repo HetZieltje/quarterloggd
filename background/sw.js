@@ -1059,6 +1059,19 @@
       // once so the page still shows what the public tier has.
       res = await http(settings.serverUrl, path, { method: 'GET' });
     }
+    if (res.status === 429) {
+      // The read tier is throttled for this key. Negative-cache for the
+      // server's retry-after window so repeated reads inside the window are
+      // answered from cache instead of re-issuing a network round trip that
+      // would immediately 429 again (the throttle that made throttled pages
+      // slow and spam the error list). After the window the next read re-hits
+      // the server and recovers on its own.
+      const ra = res.json && Number(res.json.retryAfterSeconds) > 0
+        ? Number(res.json.retryAfterSeconds) : 60;
+      const ttl = Math.min(Math.max(ra * 1000, 30 * 1000), 10 * 60 * 1000);
+      cachePut(lookupKey, { at: now(), ttl: ttl, ratings: [] });
+      return { ok: true, ratings: [], cached: true, throttled: true };
+    }
     if (res.status === 404) {
       cachePut(lookupKey, { at: now(), ttl: PROFILE_CACHE_NEGATIVE_MS, ratings: [] });
       return { ok: true, ratings: [], cached: false, notShared: true };

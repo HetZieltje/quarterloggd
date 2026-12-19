@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.80) A throttled profile read no longer hammers the network. When the read
+  tier answers 429 too_many_reads the service worker now negative-caches the
+  read for the server's retry-after window and answers from cache inside it, so
+  a throttled page stops re-issuing round trips that immediately 429 again (the
+  cause of the slow page and the repeated error lines) and re-reads on its own
+  once the window rolls over.
 - (2.8.79) New logo. The icons and the store logo now clip the quarter fill at
   the star's upper elbow (558/1664 of the star box, the same constant the
   extension's clip-path uses) in the pink/slate/navy palette, instead of the
