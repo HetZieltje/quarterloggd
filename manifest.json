@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Quarterloggd",
-  "version": "2.8.84",
+  "version": "2.8.85",
   "minimum_chrome_version": "111",
   "description": "Adds quarter-star (0.5-5.0) rating precision to Backloggd everywhere you rate: game pages, search results, log modal.",
   "permissions": [

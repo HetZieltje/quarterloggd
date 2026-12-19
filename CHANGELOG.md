@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.85) The personal ratings histogram now counts your own ratings even
+  when the site's chart lags behind. The site caches its histogram server-side,
+  so minutes after rating a second game at 5 stars its column still showed the
+  old count, and the extension trusted that count and only moved local values
+  inside it, dropping the new rating entirely. Local exact values now land
+  directly in their quarter bins and the site's counts survive only as the
+  remainder for games with no local value. The chart also repaints in place the
+  moment a rating changes, without a reload.
 - (2.8.84) Lowering a rating from 5 stars now shows at once. The site's own
   stylesheet paints every star label pink from the checked radio onwards, and
   at 5 stars the checked radio is the first one in the markup, so the color the

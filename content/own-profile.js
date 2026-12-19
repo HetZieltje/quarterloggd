@@ -3545,9 +3545,12 @@
         // seeded from the server) there is nothing to refine; leave the site's
         // native histogram standing instead of splitting it into empty columns.
         if (!exact.length) return;
-        // Quarter counts (index 1..20 = 0.25★..5★). Server counts are exact
-        // half-stars, i.e. even quarter positions; exact local values move one
-        // count to their nearest quarter.
+        // Quarter counts (index 1..20 = 0.25★..5★). The site's own histogram
+        // is cached server-side and can lag minutes behind a rating the user
+        // just made, so its counts are only a fallback for games that have no
+        // local value: the site rounds each rating to the nearest half star,
+        // the local exact values are subtracted from the half bin they came
+        // from and every local value then lands in its own quarter bin.
         const qc = new Array(21).fill(0);
         let parsedCols = 0;
         // Re-treat idempotence (same rule as the foreign renderGraph): once
@@ -3568,6 +3571,7 @@
             quarterDirect = true;
           }
         }
+        const siteC = new Array(11).fill(0); // half-star bin -> site count
         countCols.forEach(col => {
           const a = col.querySelector('a[href]');
           const cm = /^(\d+) \|/.exec(col.getAttribute('data-tippy-content') || '');
@@ -3579,21 +3583,23 @@
           } else {
             const m = /rating:(\d+)/.exec((a && a.getAttribute('href')) || '');
             const n = m ? parseInt(m[1], 10) : 0;
-            if (n >= 1 && n <= 10) qc[2 * n] += c;
+            if (n >= 1 && n <= 10) siteC[n] += c;
           }
         });
-        if (!quarterDirect) exact.forEach(v => {
-          const sq = 2 * Math.floor(v * 2); // where the server counted it
-          const tq = Math.round(v * 4); // nearest quarter
-          if (sq < 1 || sq > 20 || tq < 1 || tq > 20) return;
-          if (tq !== sq && qc[sq] > 0) {
-            // The site counted this game at the half star; refine it to the quarter.
-            qc[sq]--; qc[tq]++;
-          } else if (qc[sq] === 0) {
-            // The site never counted it (a server-only quarter rating); still show it.
-            qc[tq]++;
-          }
-        });
+        if (!quarterDirect) {
+          // v2.8.85: the site's personal-ratings histogram is cached
+          // server-side and kept a rating the user just made out for minutes
+          // (user-visible: two games at 5 stars, the 5-star column still
+          // showed one). The local exact values are the fresher truth for this
+          // account, so the site counts survive only as the remainder for
+          // games with no local value: subtract the local values the site
+          // must have counted (it rounds to the nearest half star) from their
+          // half bin, then place every local exact value into its quarter.
+          const localHalf = new Array(11).fill(0);
+          exact.forEach(v => { const h = Math.round(v * 2); if (h >= 1 && h <= 10) localHalf[h]++; });
+          for (let h = 1; h <= 10; h++) qc[2 * h] = Math.max(0, siteC[h] - localHalf[h]);
+          exact.forEach(v => { const tq = Math.round(v * 4); if (tq >= 1 && tq <= 20) qc[tq]++; });
+        }
         if (!parsedCols) {
           // Tooltip format changed/unknown: every count is 0, max would become 1
           // and every native bar would be flattened to 1%. Leave the site's own
