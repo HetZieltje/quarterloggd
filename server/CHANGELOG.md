@@ -13,7 +13,7 @@ Releases of the `qs-sync-server` package in this directory. The root
 
 - Include retry wait times in rate-limit error bodies as well as the
   `Retry-After` header.
-- Reject proof-of-work difficulty above 32, matching the extension solver.
+- Reject proof-of-work difficulty above 6, matching the extension solver.
 - Clarify that account deletion leaves shared per-IP rate buckets to expire.
 
 ## 2.5.1

@@ -2,6 +2,30 @@
 
 ### Changed
 
+- (2.8.88) Audit fixes across every surface. The sync server no longer blanks
+  your username when a status or reviews page carries a different name, the
+  ownership proof matches exact class tokens instead of substrings, a
+  concurrent push can no longer be skipped by the pull watermark, a full
+  500-record push is batched into one existence lookup, and a delete now
+  reports whether its tombstone actually won. On your own profile the rating
+  widget no longer repaints with another account's value when you rate a
+  different account in another tab, turning off other players' ratings no
+  longer clobbers your own profile's histogram and card marks, the quarter
+  fill edge no longer recedes at the landmark fractions, and back/forward
+  navigation no longer scans the page twice. On foreign profiles your review
+  row updates the moment you re-rate instead of staying stale until a
+  navigation, the feed and friend-plays strips no longer paint the previous
+  page's ratings into the new page during a Turbo swap, rating requests stop
+  after you navigate or toggle other ratings off, and review rows only paint
+  for the game they belong to. The connect flow no longer leaves a cancelled
+  claim pending forever, a failed switch to Cloud rolls back the optimistic
+  setting, and the options page surfaces a failed status check instead of
+  painting stale state. The options page also shows a failed verify as a
+  failure instead of overwriting it with Sync is on, an import surfaces its
+  warnings and skipped count, and the error copy covers the full set of
+  server error codes. Forgotten scopes stop listing, delete-all counts only
+  accounts with real data, and the popup's lists fallback points at the
+  settings page.
 - (2.8.87) Audit fixes for the sync engine. An edit you make while the sync
   queue is full is no longer lost: the queue-full path used to skip the
   provenance stamp, so the re-queue sweep treated the game as already pushed

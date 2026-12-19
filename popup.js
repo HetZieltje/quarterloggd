@@ -120,6 +120,18 @@
   // The username prefill (active-tab detection) runs at most once per popup.
   var detectAttempted = false;
 
+  // A claim confirm is a promise the connect run waits on. Every run
+  // transition must settle it, or the run's tail stays pending forever and
+  // blocks later runs on the same token (and leaves the retry button dead).
+  function settleClaim(decision) {
+    var resolve = run.claimResolve;
+    if (!resolve) return;
+    run.claimResolve = null;
+    resolve(decision);
+    els.retry.removeAttribute('data-tip');
+    els.retry.textContent = 'Check';
+  }
+
   /* ---------------------------------------------------------------- messaging */
 
   // A service worker that stays alive but never answers must not leave the
@@ -521,6 +533,7 @@
   }
 
   function beginRun(kind, token) {
+    settleClaim(false); // a takeover/new run releases any old claim wait first
     run.token = token;
     run.phase = 'running';
     run.gen += 1;
@@ -588,6 +601,13 @@
     els.autoFail.classList.remove('hidden');
     var flow = self.BGDQSConnectFlow;
     var retryable = !(flow && flow.isTerminalError && flow.isTerminalError(run.failCode));
+    // rate_limited is terminal for issuing new codes, but the existing token
+    // stays valid: keep the Check button while it is still live, as the copy
+    // says, instead of hiding the only way to use that token.
+    if (!retryable && run.failCode === 'rate_limited' && state.pendingToken &&
+        !(state.pendingExpiresAt && Date.now() > state.pendingExpiresAt)) {
+      retryable = true;
+    }
     els.retry.classList.toggle('hidden', !retryable);
     els.retry.textContent = 'Check';
     setLiveStatus('The check stopped. Press Check to try again.', false);
@@ -650,23 +670,37 @@
   // Delete the code list from the signed-in Backloggd account. The content
   // script on the active Backloggd tab reads the edit page's delete form (action
   // plus CSRF token) and posts the delete, so the popup never needs cookies.
+  // One delete attempt at a time: a late tab answer must not repaint over a
+  // newer attempt, and the timeout only re-enables the button once.
+  var deleteGen = 0;
   function deleteCodeList(slug, username) {
     if (!slug) return;
+    var my = ++deleteGen;
+    var settled = false;
     els.cleanupDelete.disabled = true;
     els.cleanupDelete.textContent = 'Deleting...';
+    var timer = setTimeout(function () {
+      if (settled || my !== deleteGen) return;
+      settled = true;
+      els.cleanupDelete.disabled = false;
+      els.cleanupDelete.textContent = 'Delete list';
+    }, 8000);
+    function finish(ok, text) {
+      if (settled || my !== deleteGen) return; // late answer from a stale attempt
+      settled = true;
+      clearTimeout(timer);
+      els.cleanupDelete.disabled = false;
+      if (ok) {
+        els.cleanupText.textContent = 'List deleted.';
+        els.cleanupLink.classList.add('hidden');
+        els.cleanupDelete.classList.add('hidden');
+      } else {
+        els.cleanupDelete.textContent = 'Delete list';
+        els.cleanupText.textContent = text || 'The list could not be deleted. Delete it on the edit page.';
+      }
+    }
     chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
       var tab = tabs && tabs[0];
-      var finish = function (ok, text) {
-        els.cleanupDelete.disabled = false;
-        if (ok) {
-          els.cleanupText.textContent = 'List deleted.';
-          els.cleanupLink.classList.add('hidden');
-          els.cleanupDelete.classList.add('hidden');
-        } else {
-          els.cleanupDelete.textContent = 'Delete list';
-          els.cleanupText.textContent = text || 'The list could not be deleted. Delete it on the edit page.';
-        }
-      };
       if (!tab || typeof tab.id !== 'number') { finish(false); return; }
       try {
         chrome.tabs.sendMessage(tab.id, { type: 'bgd_qs_delete_list', slug: slug, username: username }, function (res) {
@@ -675,9 +709,6 @@
         });
       } catch (_) { finish(false); }
     });
-    setTimeout(function () {
-      if (els.cleanupDelete.disabled) { els.cleanupDelete.disabled = false; els.cleanupDelete.textContent = 'Delete list'; }
-    }, 8000);
   }
 
   // Ask the active tab's content script for the signed-in username so the
@@ -717,6 +748,12 @@
     });
   }
 
+  // Keep the switch's ARIA state in step with its checked state: a stored
+  // preference can differ from the unchecked HTML default after a render.
+  function syncSwitchAria(control) {
+    control.setAttribute('aria-checked', control.checked ? 'true' : 'false');
+  }
+
   function render() {
     var mode = currentMode();
     var user = boundUser();
@@ -724,6 +761,8 @@
 
     els.share.checked = state.settings.shareEnabled !== false;
     els.showOthers.checked = state.settings.showOthers !== false;
+    syncSwitchAria(els.share);
+    syncSwitchAria(els.showOthers);
     var isConnected = mode === 'cloud' && !!(sessionConnectedUser() || (anyBinding() && !namedUnboundSession()));
     // Sharing and the sync actions only exist while sync is chosen and set up.
     els.shareRow.classList.toggle('hidden', !isConnected);
@@ -799,12 +838,25 @@
     return Promise.all([send({ type: 'qs2_getSettings' }), send({ type: 'qs2_getStatus' })])
       .then(function (results) {
         if (gen !== loadGen) return; // a newer refresh owns the state
-        if (results[0].ok) state.settings = results[0].settings || results[0];
-        if (results[1].ok) {
+        var settingsOk = !!(results[0] && results[0].ok);
+        var statusOk = !!(results[1] && results[1].ok);
+        if (settingsOk) state.settings = results[0].settings || results[0];
+        if (statusOk) {
           state.status = results[1].status || results[1];
           adoptPending();
+        } else {
+          // A worker that did not answer is not a connected state: never
+          // paint a stale status as current.
+          state.status = null;
         }
         render();
+        if (settingsOk && statusOk) {
+          if (state.loadFailed) { state.loadFailed = false; clearMsg(); }
+          return;
+        }
+        state.loadFailed = true;
+        var err = settingsOk ? results[1].error : results[0].error;
+        showMsg(false, friendly(err) || 'Could not check your sync status. Try again.');
       })
       .catch(function () {
         // Every caller treats this as a fire-and-forget refresh; a stray
@@ -848,6 +900,7 @@
   /* --------------------------------------------------------------------- mode */
 
   function cancelRun() {
+    settleClaim(false); // unwind a claim wait before the controller is cancelled
     if (run.controller) run.controller.cancel();
     run.phase = 'idle';
     run.token = null;
@@ -871,6 +924,11 @@
         if (response && response.ok && response.settings) state.settings = response.settings;
         else if (response && !response.ok) {
           showMsg(false, friendly(response.error) || 'Could not change where your ratings live. Try again.');
+          // The worker is still local: undo the optimistic Cloud paint and
+          // reload the truth instead of leaving the wizard open in a mode the
+          // worker never accepted.
+          state.wizardOpen = false;
+          return loadAll();
         }
       }));
       if (run.controller && run.controller.isActive()) {
@@ -883,7 +941,9 @@
       // server rate-limits challenge issuance per hour - while an expired
       // (or missing) one is dropped. A failed run is NOT silently restarted:
       // the token step keeps its Try again button.
+      var statusGen = ++loadGen;
       guard(send({ type: 'qs2_getStatus' }).then(function (st) {
+        if (statusGen !== loadGen) return; // a newer refresh owns the state
         if (st && st.ok) state.status = st.status || st;
         adoptPending();
         showWizard();
@@ -1130,7 +1190,7 @@
       deleteCodeList(els.cleanupDelete.dataset.slug || '', els.cleanupDelete.dataset.username || '');
     });
     els.share.addEventListener('change', function () {
-      els.share.setAttribute('aria-checked', els.share.checked ? 'true' : 'false');
+      syncSwitchAria(els.share);
       saveSetting({ shareEnabled: els.share.checked },
         els.share.checked ? 'Other players can see your ratings.' : 'Other players cannot see your ratings.',
         { keptLocally: true });
@@ -1143,7 +1203,7 @@
           control.dispatchEvent(new Event('change'));
         }
       });
-      control.setAttribute('aria-checked', control.checked ? 'true' : 'false');
+      syncSwitchAria(control);
     });
     if (els.checkStatus) els.checkStatus.addEventListener('click', function () {
       if (state.checkStatusBusy) return;
@@ -1184,7 +1244,7 @@
       }));
     });
     els.showOthers.addEventListener('change', function () {
-      els.showOthers.setAttribute('aria-checked', els.showOthers.checked ? 'true' : 'false');
+      syncSwitchAria(els.showOthers);
       saveSetting({ showOthers: els.showOthers.checked },
         els.showOthers.checked ? 'Showing other players ratings.' : 'Not showing other players ratings.');
     });

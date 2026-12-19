@@ -72,6 +72,12 @@
   // v2.5.5: the game-page friend-plays strip shares the SAME rater-keyed map
   // (one requestRatings per distinct rater across every present surface).
   let feedFetched = null;
+  // The document (pathname+search) the feedFetched map belongs to. During a
+  // Turbo body swap before turbo:load the observer can otherwise paint the old
+  // page's rater map into the new page's rows; the render passes refuse a map
+  // whose document key no longer matches the live document.
+  let feedFetchedFor = '';
+  function feedDocKey() { return location.pathname + location.search; }
   // Monotonic request id: a Turbo navigation invalidates in-flight responses.
   let reqSeq = 0;
   // v2.5.12: raters already requested for the current document (reset with
@@ -190,9 +196,18 @@
   // a fresh round trip that wakes the worker and lets it answer.
   function requestRatings(username, attempt) {
     attempt = attempt || 0;
+    // Generation captured at entry: a navigation or show-others flip bumps
+    // reqSeq, so a queued retry or a late answer from a stale generation
+    // settles null instead of repainting a page that no longer exists.
+    const gen = reqSeq;
     return new Promise(resolve => {
       let settled = false;
+      // Once a retry is queued the in-flight callback must not also resolve:
+      // a late success would overlap the retry and hand the caller a value
+      // from the generation that already gave up.
+      let retrying = false;
       let timeout = null;
+      const stale = () => gen !== reqSeq;
       const done = v => {
         if (settled) return;
         settled = true;
@@ -200,19 +215,22 @@
         resolve(v);
       };
       const fail = () => {
-        if (settled) return;
+        if (settled || retrying) return;
+        retrying = true;
         if (timeout) clearTimeout(timeout);
-        if (attempt >= 2) { done(null); return; }
+        if (attempt >= 2 || stale()) { done(null); return; }
         // Short beat so a worker that was just killed can restart before the
         // next round trip lands.
         timeout = setTimeout(() => {
+          if (settled) return;
+          if (stale()) { done(null); return; }
           requestRatings(username, attempt + 1).then(done);
         }, 250);
       };
       timeout = setTimeout(fail, 8000);
       try {
         chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username }, resp => {
-          if (settled) return;
+          if (settled || retrying) return;
           if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { fail(); return; }
           done(resp && typeof resp === 'object' ? resp : null);
         });
@@ -445,6 +463,12 @@
       });
     }
   } catch (_) { /* dead context: no storage listener this page */ }
+  // Identity hydration re-triggers foreign evaluation: load() skips a /u/<name>
+  // page while the signed-in identity is unknown, so the client announces the
+  // hydrated username and this module re-runs load().
+  try {
+    window.addEventListener('bgd-qs-self', () => { load(); });
+  } catch (_) { /* dead context: no window listener this page */ }
   function renderRows() {
     cancelScheduledRender();
     doRenderRows(RENDER_ALL);
@@ -514,6 +538,9 @@
 
   function renderFeed() {
     if (!feedFetched || !feedFetched.size || !geom) return 0;
+    // The map belongs to a previous document (Turbo swapped the body before
+    // turbo:load cleared it): never paint it into the current one.
+    if (feedFetchedFor !== feedDocKey()) return 0;
     let painted = 0;
     feedEntries().forEach(en => {
       const stars = feedStars(en.rater, en.gameId);
@@ -544,7 +571,13 @@
   // are never friend entries: enumeration walks #friend_plays descendants
   // only). The game page has no page username, so load() reaches this
   // surface through the same per-rater branch as the feed.
-  function pageGameId() {
+  // The dedicated single-game reviews route is the one place a bare
+  // [game_id] fallback is safe: the whole page is about one game.
+  function isReviewsRoute() {
+    return /\/reviews\/?$/.test(location.pathname) || location.pathname.indexOf('/reviews/') >= 0;
+  }
+
+  function pageGameId(strict) {
     // Prefer the page's own header/rating widget over the first [game_id] in
     // document order: a recommendation rail, activity card or ad slot above the
     // header would otherwise make the strip request/paint another game's map.
@@ -552,8 +585,11 @@
       document.querySelector('#game_rating_widget [game_id]'),
       document.querySelector('input[name="rating"][game_id]'),
       document.querySelector('#game_header [game_id]'),
-      document.querySelector('[game_id]'),
     ];
+    // The bare first-[game_id] fallback is only trusted on a single-game
+    // reviews route; the review / friend-plays passes pass strict so they never
+    // resolve an unrelated game off a stray [game_id] attribute.
+    if (!strict || isReviewsRoute()) candidates.push(document.querySelector('[game_id]'));
     for (const el of candidates) {
       if (!el) continue;
       const gid = el.getAttribute('game_id');
@@ -565,7 +601,7 @@
   function friendPlaysEntries() {
     const host = document.getElementById('friend_plays');
     if (!host) return [];
-    const gameId = pageGameId();
+    const gameId = pageGameId(true);
     if (gameId == null) return [];
     const out = [];
     [...host.querySelectorAll('.col.friend-activity')].forEach(col => {
@@ -628,6 +664,9 @@
   // zero attributes.
   function renderFriendPlays() {
     if (!feedFetched || !feedFetched.size) return 0;
+    // Same document-ownership guard as renderFeed: a stale map must not paint
+    // the new page's friend-plays strip.
+    if (feedFetchedFor !== feedDocKey()) return 0;
     let painted = 0;
     friendPlaysEntries().forEach(en => {
       const stars = feedStars(en.rater, en.gameId);
@@ -709,7 +748,7 @@
   }
 
   function reviewEntries() {
-    const gameId = pageGameId();
+    const gameId = pageGameId(true);
     if (gameId == null) return [];
     const out = [];
     document.querySelectorAll('.review-card').forEach(card => {
@@ -807,12 +846,17 @@
     const gid = String(gameId);
     if (reviewSelfPending.has(gid)) return reviewSelfPending.get(gid);
     const p = selfReviewReadLocal(gid).then(res => {
+      // A re-rate (or a newer read) replaced the pending entry while this
+      // read was in flight: this answer is stale, so leave the newer cache
+      // and pending entry alone instead of overwriting them with the old value.
+      if (reviewSelfPending.get(gid) !== p) return null;
       reviewSelfPending.delete(gid);
       if (!res || !res.ok) return null;
       reviewSelfCache.set(gid, { loaded: true, value: res.value == null ? null : res.value });
       try { scheduleRenderRows(RENDER_REVIEWS | RENDER_TOPUP); } catch (_) {}
       return res.value == null ? null : res.value;
     }, () => {
+      if (reviewSelfPending.get(gid) !== p) return null;
       reviewSelfPending.delete(gid);
       return null;
     });
@@ -894,6 +938,10 @@
   // recovery re-tries it instead of marking it done.
   function renderReviews() {
     if (!geom) return 0;
+    // A stale rater map must not paint the new page's review cards. The self
+    // row paints from local storage and survives a cleared map, so the guard
+    // only applies while a feed map is present.
+    if (feedFetched && feedFetchedFor !== feedDocKey()) return 0;
     let painted = 0;
     reviewEntries().forEach(en => {
       const stars = reviewEntryStars(en);
@@ -966,7 +1014,8 @@
     if (ownSurface()) return 0; // own-profile storage path owns the own profile
     const cols = graphColumns();
     if (!cols.length) return 0;
-    // Quarter counts (index 1..20 = 0.25-star..5-star). The site's half-star
+    // Quarter counts (index 2..20 = 0.5-star..5-star; the product floor is
+    // 0.5, index 1 is dead). The site's half-star
     // counts are exact even quarter positions; the fetched exact values move
     // one count to their nearest quarter (the fetched source - the own-profile
     // surface reads local storage for the same moves).
@@ -1051,6 +1100,16 @@
       window.__bgdQS2ProfileSettled = '';
     }
     if (!username) { loadRaterSurfaces(req); return; } // feed / friend-plays surfaces: per-rater reads
+    // Identity not yet hydrated on a /u/<name> page: the own/foreign verdict is
+    // unknown, so skip the avoidable server read (which could be our own
+    // profile) until the identity-hydration event re-runs load(). A positively
+    // signed-out page still fetches.
+    if (username) {
+      const dbg = window.__bgdQSDebug;
+      const selfNow = dbg && typeof dbg.selfUsername === 'function' ? dbg.selfUsername() : null;
+      const signedOut = !!(document.body && document.body.dataset.authenticated === 'false');
+      if (!selfNow && !signedOut) return;
+    }
     // A confirmed own profile is painted from local storage by the own-profile surface: no server
     // read and no published map (renderProfileRows/renderGraph refuse it too).
     if (confirmedOwnSurface()) return;
@@ -1159,6 +1218,7 @@
       if (inner.size) map.set(r, inner);
     });
     feedFetched = map;
+    feedFetchedFor = feedDocKey();
     return map;
   }
 
@@ -1189,6 +1249,7 @@
       const respList = await fetchRatersLimited(missing);
       if (req !== reqSeq) return;
       if (!feedFetched) feedFetched = new Map();
+      feedFetchedFor = feedDocKey();
       missing.forEach((r, i) => {
         const inner = raterInnerMap(respList[i]);
         if (inner.size) feedFetched.set(r, inner);
@@ -1257,7 +1318,7 @@
   }
   function onTurboClick() {
     reqSeq++;
-    fetched = null; fetchedFor = ''; feedFetched = null;
+    fetched = null; fetchedFor = ''; feedFetched = null; feedFetchedFor = '';
     reviewSelfCache.clear(); reviewSelfPending.clear();
     requestedRaters = new Set();
     cancelScheduledRender();
@@ -1343,11 +1404,19 @@
       fetched = null;
       fetchedFor = '';
       feedFetched = null;
+      feedFetchedFor = '';
       requestedRaters = new Set();
       cancelScheduledRender();
       if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
       clearProfileRatings();
       undoPaint();
+      // The signed-in user's own review paints from local storage and is not
+      // part of "other players' ratings", so it survives the flip-off: drop the
+      // in-flight self reads (a stale answer must not repaint the old value)
+      // and re-run the review pass so the self row is repainted from local
+      // storage while every other rater's paint stays undone.
+      reviewSelfPending.clear();
+      scheduleReviewRetry(true);
       // The sort loses its exact-value authority: re-run it so the site's
       // order stands again without waiting for the next mutation.
       window.dispatchEvent(new CustomEvent('bgd-qs2-profile'));

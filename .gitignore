@@ -23,6 +23,7 @@ test/extension-test/
 /test/qs-create-harness-tab.js
 # Local-only build and audit artifacts.
 /release/
+/dist/
 /store-assets/
 /test/audit-reports/
 /tmp-diag.js

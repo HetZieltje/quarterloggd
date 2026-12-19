@@ -37,7 +37,7 @@
 import { json, jsonError, clientIp, MAX_UNAUTH_BODY_BYTES } from '../http.js';
 import { readJsonBody } from '../auth.js';
 import { isValidToken } from '../token.js';
-import { isValidDeviceId } from '../validation.js';
+import { isValidDeviceId, isValidUsername } from '../validation.js';
 import { buildVerifyCanonical, bytesToHex, verifySignature } from '../canonical.js';
 import { fetchProfileForToken, fetchTurboListMatches } from '../fetcher.js';
 import {
@@ -208,6 +208,13 @@ export async function finalizeBinding(opts) {
   let { canonicalUsername } = opts;
   const claimNewAccount = opts.claimNewAccount === true;
 
+  // A canonical that is not a valid username is extractor chrome (a page
+  // title mis-read as the account name), not a real rename signal: treat it
+  // as unknown so the binding falls back to the stored case instead of
+  // storing the chrome or unverify the account on a mis-read page title.
+  if (canonicalUsername && !isValidUsername(canonicalUsername)) {
+    canonicalUsername = null;
+  }
   // Token found. Canonical display case comes from the fetched page.
   canonicalUsername =
     canonicalUsername ||
@@ -708,7 +715,13 @@ async function verifyListTitleCarrier(opts) {
   }
 
   const slug = token.toLowerCase();
-  const match = read.matches.find((m) => m.slug === slug);
+  // Several accounts can hold a list whose slug equals the token, and the
+  // search order is not the pinned owner's. Prefer the card the pinned user
+  // actually owns; only report a mismatch when no owner-matching card exists,
+  // so a legitimate owner is not told username_changed by a stranger's list.
+  const match =
+    read.matches.find((m) => m.slug === slug && m.owner.toLowerCase() === usernameKey) ||
+    read.matches.find((m) => m.slug === slug);
   if (!match) {
     // Empty Read A: NOT escalated server-side. The extension drives the
     // relayed Read B explicitly (/v1/verify-pow/begin + /complete); the

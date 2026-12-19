@@ -122,7 +122,8 @@ function popupSpec() {
     'pp-session-remembered': Object.assign({}, hidden),
     'pp-cleanup': Object.assign({}, hidden),
     'pp-cleanup-text': {},
-    'pp-cleanup-link': { tag: 'a', href: 'https://backloggd.com/lists' },
+    'pp-cleanup-link': { tag: 'a', href: 'https://backloggd.com/settings' },
+    'pp-cleanup-delete': Object.assign({ tag: 'button', text: 'Delete list' }, hidden),
     'pp-share-row': { tag: 'label' },
     'pp-share': { tag: 'input', type: 'checkbox', checked: true },
     'pp-show-others': { tag: 'input', type: 'checkbox', checked: true },
@@ -139,6 +140,7 @@ function popupSpec() {
     'pp-open-site': Object.assign({ tag: 'button' }, hidden),
     'pp-newlist-link': { tag: 'a', href: 'https://backloggd.com/' },
     'pp-token': { tag: 'code' },
+    'pp-code-line': {},
     'pp-instruct-token': { tag: 'code' },
     'pp-copy': { tag: 'button' },
     'pp-retry': Object.assign({ tag: 'button' }, hidden),
@@ -434,7 +436,8 @@ test('options getStatus failure resets the tiles instead of showing stale state'
   assert.match(els['status-error'].textContent, /could not finish checking your sync status/);
   assert.equal(els['status-error'].classList.contains('error-text'), false);
   assert.equal(els['status-queue'].textContent, '-');
-  assert.equal(els['status-connected'].textContent, 'Not syncing yet.');
+  assert.equal(els['status-connected'].textContent, 'Sync status is unavailable right now.');
+  assert.equal(els['status-synced'].textContent, '');
   assert.equal(els['connect-card'].classList.contains('hidden'), true);
   assert.equal(els['disconnect'].classList.contains('hidden'), true);
   assert.match(els['device-list'].textContent, /No computers set up for sync yet\./);
@@ -639,10 +642,22 @@ test('options single-group import auto-selects the only account', async function
   assertDeep(sent[0].accounts, [0]);
   assert.equal(sent[0].text, text);
   assert.equal(ctx.els['import-accounts'].classList.contains('hidden'), true);
-  assert.equal(ctx.els['backup-result'].textContent, 'Restored Alice to this computer.');
-  assert.equal(ctx.els['backup-result'].textContent, 'Restored Alice to this computer.');
+  assert.equal(ctx.els['backup-result'].textContent, 'Restored Alice to this computer. 1 rating was not changed: already up to date on this computer, or the file record could not be read.');
   assert.equal(ctx.els['backup-result'].classList.contains('ok'), true);
   assert.equal(ctx.els['import-input'].value, '');
+});
+
+test('options single-group import without an account name has no double space', async function () {
+  const ctx = bootOptions({
+    fixtures: { importResponse: { ok: true, imported: 1, groups: [{ account: null, linked: false }] } },
+  });
+  await flush();
+  const text = v2Text([{ account: null, ratings: [{ gameId: '111', stars: 4, updatedAt: 1000 }] }]);
+  ctx.els['import-input'].files = [makeFile('anon.json', text)];
+  ctx.els['import-input'].fire('change');
+  await flush();
+  assert.equal(ctx.els['backup-result'].textContent, 'Restored to this computer.');
+  assert.doesNotMatch(ctx.els['backup-result'].textContent, /Restored  to/);
 });
 
 test('options multi-group import opens the picker and honours the selection', async function () {
@@ -797,6 +812,43 @@ test('options verify falls back to the bio carrier when the list is not visible 
   assert.equal(verify[0].carrier, 'list_title');
   assert.equal(Object.prototype.hasOwnProperty.call(verify[1], 'carrier'), false);
   assert.equal(ctx.els['sync-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
+});
+
+test('options verify failure never overwrites the banner when a binding already exists', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({ boundUser: 'Alice', devices: [{ deviceId: 'd1', account: 'Alice', name: 'Alice', current: true }] }),
+      verifyResponse: { ok: false, error: 'rate_limited' },
+    },
+  });
+  await flush();
+  const els = ctx.els;
+  els['username-input'].value = 'Alice';
+  els['start-challenge'].click();
+  await flush();
+  els['verify-challenge'].click();
+  await flush();
+  // The check failed, so the banner stays a failure even though a binding exists.
+  assert.equal(els['sync-result'].classList.contains('error'), true);
+  assert.doesNotMatch(els['sync-result'].textContent, /Sync is on/);
+  assert.match(els['sync-result'].textContent, /limiting new codes/);
+});
+
+test('options verify blocked by Backloggd points to the popup', async function () {
+  const ctx = bootOptions({
+    fixtures: { verifyResponse: { ok: false, error: 'anubis_blocked' } },
+  });
+  await flush();
+  const els = ctx.els;
+  els['username-input'].value = 'Alice';
+  els['start-challenge'].click();
+  await flush();
+  els['verify-challenge'].click();
+  await flush();
+  assert.equal(els['sync-result'].classList.contains('error'), true);
+  assert.match(els['sync-result'].textContent, /Backloggd is blocking checks/);
+  assert.match(els['sync-result'].textContent, /Finish the check in the Quarterloggd popup\./);
 });
 
 test('options Enter in the username / token fields starts and verifies', async function () {
@@ -1326,14 +1378,21 @@ test('popup Retry after a failed list check connects, cleans up and turns sync o
   assert.equal(callsOf(ctx.chrome, 'qs2_verify').length, 2);
   assert.equal(
     callsOf(ctx.chrome, 'qs2_setSettings').some((m) => m.patch.storageMode === 'sync'), true);
-  assert.equal(els['pp-msg'].textContent, 'Sync is on for Alice. You can delete the list now.');
+  // One post-connect message, not two: the success line lives in the cleanup
+  // block (which carries the account name), so pp-msg stays empty here.
+  assert.equal(els['pp-msg'].textContent, '');
   assert.equal(els['pp-main'].classList.contains('hidden'), false);
   assert.equal(els['pp-wizard'].classList.contains('hidden'), true);
   assert.equal(els['pp-status'].textContent, 'Syncing as Alice. Synced.');
   assert.equal(els['pp-status-sub'].textContent, '');
   assert.equal(els['pp-cleanup'].classList.contains('hidden'), false);
-  assert.equal(els['pp-cleanup-text'].textContent, 'Sync is set up. You can delete the list now.');
-  assert.equal(els['pp-cleanup-link'].href, 'https://backloggd.com/u/Alice/lists');
+  assert.equal(els['pp-cleanup-text'].textContent, 'Sync is on for Alice. You can delete the list now.');
+  // List path: the delete button is the only action, the deep link is redundant
+  // and hidden; the button carries the slug and username for the content script.
+  assert.equal(els['pp-cleanup-link'].classList.contains('hidden'), true);
+  assert.equal(els['pp-cleanup-delete'].classList.contains('hidden'), false);
+  assert.equal(els['pp-cleanup-delete'].dataset.slug, 'tok123');
+  assert.equal(els['pp-cleanup-delete'].dataset.username, 'Alice');
 });
 
 test('popup Verify bio paste uses the default carrier and connects', async function () {
@@ -1353,7 +1412,7 @@ test('popup Verify bio paste uses the default carrier and connects', async funct
   const verify = callsOf(ctx.chrome, 'qs2_verify');
   assert.equal(verify.length, 2);
   assert.equal(Object.prototype.hasOwnProperty.call(verify[1], 'carrier'), false);
-  assert.equal(ctx.els['pp-cleanup-text'].textContent, 'Sync is set up. You can remove the code from your profile now.');
+  assert.equal(ctx.els['pp-cleanup-text'].textContent, 'Sync is on for Alice. You can remove the code from your profile now.');
   assert.equal(ctx.els['pp-cleanup-link'].href, 'https://backloggd.com/settings');
   assert.equal(ctx.els['pp-status'].textContent, 'Syncing as Alice. Synced.');
   assert.equal(ctx.els['pp-status-sub'].textContent, '');
@@ -1548,4 +1607,38 @@ test('shared error copy: options and popup share friendly wording and keep their
   assert.equal(optCopy.codeText('totally_unknown_code'), 'Something went wrong. Check the troubleshooting log for details.');
   assert.equal(optCopy.codeText('', 'Fallback sentence.'), 'Fallback sentence.');
   assert.equal(optCopy.friendly('totally_unknown_code'), null);
+});
+
+test('shared error copy: scope_registry_failed reaches its own table entry', function () {
+  const copy = bootOptions({}).sandbox.BGDQSErrors;
+  // The exact registry entry is returned, not the generic scope repair wording
+  // the old prefix rule shadowed it with.
+  assert.equal(copy.explainError('scope_registry_failed'), copy.ERROR_MESSAGES.scope_registry_failed);
+  // A scope code with no entry of its still falls through to the generic rule.
+  assert.equal(copy.explainError('scope_batch_failed'), copy.ERROR_MESSAGES.scope_repair_failed);
+});
+
+test('shared error copy: server and proof-of-work codes have plain options copy', function () {
+  const copy = bootOptions({}).sandbox.BGDQSErrors;
+  const cases = [
+    ['too_many_usernames', 'The server is limiting how many accounts it checks right now.'],
+    ['anubis_blocked', 'Backloggd is blocking checks right now.'],
+    ['retry_later', 'The sync server needs a moment before it can check again.'],
+    ['pow_already_spent', 'This check already spent its proof-of-work answer.'],
+    ['pow_not_issued', 'The server did not issue a proof-of-work challenge for this check.'],
+    ['anubis_not_required', 'Backloggd is not blocking the check right now.'],
+    ['device_limit_reached', 'This account has reached the limit of computers set up for sync.'],
+    ['username_taken', 'That username is already set up for sync.'],
+    ['device_conflict', 'This computer conflicts with one already set up for the account.'],
+    ['device_key_mismatch', 'This computer does not match the sync setup already saved for that username.'],
+    ['token_not_found', 'The server cannot find that code.'],
+    ['challenge_expired', 'This code has expired or was already used.'],
+  ];
+  for (const [code, headline] of cases) {
+    const ex = copy.explainError(code);
+    assert.ok(ex, code + ' has copy');
+    assert.equal(ex[0], headline, code);
+    assert.equal(typeof ex[1], 'string', code + ' has a next step');
+    assert.ok(ex[1].length > 0, code + ' next step is not empty');
+  }
 });

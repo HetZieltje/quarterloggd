@@ -1239,7 +1239,15 @@
         const sids = new Set();
         Object.keys(all).forEach(function (k) {
           const p = parseAccountKey(k);
-          if (p && p.family !== 'invalid_queue') sids.add(p.account);
+          if (!p || p.family === 'invalid_queue') return;
+          // A tombstoned capture key (apply(0) stores null) is not local
+          // data: an account whose only traces are tombstones must not keep a
+          // scope row, matching listAccountsWithData which counts only
+          // non-null stars. Without this a forgotten scope whose stars keys
+          // were tombstoned but not deleted still lists.
+          const ps = parseStarsKey(k);
+          if (ps && normalizeStoredStars(all[k]) === null) return;
+          sids.add(p.account);
         });
         return Array.from(sids).sort().map(function (sid) {
           let stars = 0;
@@ -1444,7 +1452,10 @@
         const accounts = new Set();
         Object.keys(all).forEach(function (k) {
           const ps = parseStarsKey(k);
-          if (ps) accounts.add(ps.account);
+          // A tombstoned capture key (null) is not local data, so an account
+          // whose only stars trace is a tombstone is not a wiped scope here;
+          // its queue/meta leftovers are still cleaned by the family sweep.
+          if (ps && normalizeStoredStars(all[k]) !== null) accounts.add(ps.account);
           const pl = parseLogKey(k);
           if (pl) accounts.add(pl.account);
         });
@@ -1734,6 +1745,9 @@
             if (!tm || !Number.isFinite(tm.updatedAt) || tm.updatedAt <= 0) continue;
             if (lwwSrcWins(tm, dstMetas[tg] || null)) {
               await apply(dstSid, tg, 0, { updatedAt: tm.updatedAt, deviceId: tm.deviceId || 'autojoin', syncedAt: null });
+              // apply(0) leaves a null tombstone; a merged-away destination
+              // rating should leave no key at all, matching the wipe path.
+              await remove(starsKey(dstSid, tg));
             }
           }
           var dstQNow = await getQueue(dstSid);

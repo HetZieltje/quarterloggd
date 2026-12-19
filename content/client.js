@@ -129,6 +129,9 @@
       selfUsernameCache = name;
       selfUsernameMissAt = 0;
       try { sessionStorage.setItem('bgd_qs_self', JSON.stringify({ name, at: Date.now() })); } catch (_) {}
+      // foreign.js skips a /u/<name> page while identity is unknown; announce
+      // the hydrated identity so its load() re-runs now that the verdict is knowable.
+      try { window.dispatchEvent(new CustomEvent('bgd-qs-self')); } catch (_) {}
       return name;
     }
     // v1.13.1: some pages render no identity marker at all; fall back to the last
@@ -148,6 +151,8 @@
       // v1.13.8: an entry without a timestamp is invalid too.
       if (!(at > 0) || Date.now() - at > 30 * 60 * 1000) { sessionStorage.removeItem('bgd_qs_self'); return miss(); }
       selfUsernameCache = cached;
+      // Same hydration announcement as the fresh-resolve path above.
+      try { window.dispatchEvent(new CustomEvent('bgd-qs-self')); } catch (_) {}
       return cached;
     } catch (_) { return miss(); }
   }
@@ -318,18 +323,27 @@
   // Turbo router: own-profile resets and rescans before the foreign surface
   // drops its maps and re-reads (the former per-file listener order); a
   // click reaches only the own-surface navigation bookkeeping.
-  document.addEventListener('turbo:load', () => {
-    if (ownModule && typeof ownModule.onTurboLoad === 'function') ownModule.onTurboLoad();
-    if (foreignModule && typeof foreignModule.onTurboLoad === 'function') foreignModule.onTurboLoad();
-  });
+  // One back/forward navigation emits both popstate and turbo:load, and each
+  // signal used to run the whole reset+scan sweep (the second scan then forced
+  // another full render pass). They share one dispatch per task: the first
+  // signal arms navPending and sweeps on a macrotask, the flag clears before
+  // the sweep, and a second signal arriving in the same task is dropped.
+  let navPending = false;
+  function dispatchTurboLoad() {
+    if (navPending) return;
+    navPending = true;
+    setTimeout(() => {
+      navPending = false;
+      if (ownModule && typeof ownModule.onTurboLoad === 'function') ownModule.onTurboLoad();
+      if (foreignModule && typeof foreignModule.onTurboLoad === 'function') foreignModule.onTurboLoad();
+    }, 0);
+  }
+  document.addEventListener('turbo:load', dispatchTurboLoad);
   document.addEventListener('turbo:click', ev => {
     if (ownModule && typeof ownModule.onTurboClick === 'function') ownModule.onTurboClick(ev);
     if (foreignModule && typeof foreignModule.onTurboClick === 'function') foreignModule.onTurboClick(ev);
   });
-  window.addEventListener('popstate', () => {
-    if (ownModule && typeof ownModule.onTurboLoad === 'function') ownModule.onTurboLoad();
-    if (foreignModule && typeof foreignModule.onTurboLoad === 'function') foreignModule.onTurboLoad();
-  });
+  window.addEventListener('popstate', dispatchTurboLoad);
 
   // Pixel clip widths go stale on resize / font swap — re-measure on both
   // surfaces (the former per-file listeners, dispatched own-first). The own

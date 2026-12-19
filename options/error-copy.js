@@ -91,14 +91,29 @@
     disconnect_revoke_failed: ['This computer could not be removed from the sync account on the server.', 'Check your connection, then turn off sync again. If it keeps failing, reload the extension.'],
     storage_quota_exceeded: ['This browser is out of storage space, so ratings cannot be saved until space is freed.', 'Remove old data in Quarterloggd, or free up space in your browser, then try again.'],
     local_cleanup_failed: ['The saved data could not be cleared after this computer was removed.', 'Some data may still sit on this computer. Reload the extension and try again.'],
-    device_already_revoked_rebind_to_delete_account: ['This computer was already removed from the sync account.', 'Set up sync on this computer again, or delete this account, before you can continue.']
+    device_already_revoked_rebind_to_delete_account: ['This computer was already removed from the sync account.', 'Set up sync on this computer again, or delete this account, before you can continue.'],
+    // Server and proof-of-work codes the connect/verify paths can return.
+    too_many_usernames: ['The server is limiting how many accounts it checks right now.', 'Wait a moment, then try again.'],
+    anubis_blocked: ['Backloggd is blocking checks right now.', 'Wait a few minutes, then try again.'],
+    retry_later: ['The sync server needs a moment before it can check again.', 'Wait about half a minute, then try again.'],
+    pow_already_spent: ['This check already spent its proof-of-work answer.', 'Run the check again to try once more.'],
+    pow_not_issued: ['The server did not issue a proof-of-work challenge for this check.', 'Run the check again.'],
+    anubis_not_required: ['Backloggd is not blocking the check right now.', 'Run the check again.'],
+    device_limit_reached: ['This account has reached the limit of computers set up for sync.', 'Remove a computer from the account, then try again.'],
+    username_taken: ['That username is already set up for sync.', 'Use the computer already set up for it, or set up sync for this computer as a new account.'],
+    device_conflict: ['This computer conflicts with one already set up for the account.', 'Remove the other computer, or set up sync again below.'],
+    device_key_mismatch: ['This computer does not match the sync setup already saved for that username.', 'Set up sync again, or use the computer already set up for it.'],
+    token_not_found: ['The server cannot find that code.', 'Check that the list is public and the title matches the code exactly, then try again.'],
+    challenge_expired: ['This code has expired or was already used.', 'Get a new code and try again.']
   };
   function explainError(error) {
     var code = String(error || '');
     if (code.indexOf('identity_') === 0 || code.indexOf('indexeddb_') === 0) return ERROR_MESSAGES.identity_storage_error;
     if (code.indexOf('push_rejected:') === 0) return ERROR_MESSAGES.push_rejected;
-    if (code.indexOf('scope_') === 0 && code.slice(-7) === '_failed') return ERROR_MESSAGES.scope_repair_failed;
     if (ERROR_MESSAGES[code]) return ERROR_MESSAGES[code];
+    // Generic scope repair wording, but only after the exact table lookup so a
+    // code with its own entry (scope_registry_failed) is never shadowed.
+    if (code.indexOf('scope_') === 0 && code.slice(-7) === '_failed') return ERROR_MESSAGES.scope_repair_failed;
     var flowText = friendly(code);
     if (flowText) return [flowText, ''];
     if (/failed to fetch|network error|fetch/i.test(code)) return ['Could not reach the sync server.', 'Check your internet connection, then choose "Check sync status" in Your ratings.'];
@@ -110,7 +125,7 @@
   function codeText(code, fallback) {
     var ex = explainError(code);
     if (ex) return ex[0];
-    if (fallback && fallback !== 'Something went wrong.') return fallback;
+    if (fallback) return fallback;
     return 'Something went wrong. Check the troubleshooting log for details.';
   }
 

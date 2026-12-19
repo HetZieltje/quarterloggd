@@ -14,6 +14,24 @@
  *     ratings: [{ gameId, title?, stars, updatedAt }]
  *   }
  *
+ *   version 2 (grouped; emitted by createExportGroups, accepted by validate):
+ *
+ *   {
+ *     format: 'bgd-qs-ratings',
+ *     version: 2,
+ *     exportedAt: <positive integer ms>,
+ *     exportedBy: <Backloggd username | null>,
+ *     extensionVersion: '<manifest version>',
+ *     accounts: [{ account: <username | null>, userId: <positive int | null>,
+ *                  publicId: <string | null>,
+ *                  ratings: [{ gameId, title?, stars, updatedAt }] }]
+ *   }
+ *
+ *   A v1 file is a single unscoped group. validate() normalizes EVERY file to an
+ *   `accounts` array (a v1 file becomes one group whose account/userId/publicId
+ *   are null) while keeping its original `version`, so callers always read the
+ *   groups from `accounts`.
+ *
  * Rules enforced here:
  *  - gameId is a string of 1-12 digits (the server's `^[0-9]{1,12}$` shape);
  *  - stars is a quarter step in [0.5, 5], or 0 on import (a tombstone clears
@@ -165,6 +183,7 @@
     var tombstones = 0;
     var seenUsers = Object.create(null);
     var seenPubs = Object.create(null);
+    var seenAccounts = Object.create(null);
     for (var g = 0; g < data.accounts.length; g++) {
       var raw = data.accounts[g];
       var where = 'accounts[' + g + ']';
@@ -172,6 +191,13 @@
       var account = raw.account === undefined ? null : raw.account;
       if (account !== null && (typeof account !== 'string' || account.length > MAX_EXPORTED_BY_LENGTH)) {
         return fail(where + ': account must be a string or null');
+      }
+      // Two groups wearing the same account label are ambiguous for the import
+      // picker and would merge into one target, so reject the duplicate rather
+      // than guess. Null (unscoped) groups may repeat; they carry no label.
+      if (account !== null) {
+        if (seenAccounts[account]) return fail(where + ': duplicate account ' + account + ' across groups');
+        seenAccounts[account] = true;
       }
       var userId = raw.userId === undefined ? null : raw.userId;
       if (userId !== null && !isPositiveInteger(userId)) {
@@ -186,6 +212,10 @@
       if (userId !== null) seenUsers[userId] = true;
       if (publicId !== null) seenPubs[publicId] = true;
       if (!Array.isArray(raw.ratings)) return fail(where + '.ratings must be an array');
+      // The worker imports an empty group as nothing, so this warns rather than
+      // rejects; createExportGroups never emits one, so it only reaches here
+      // from a hand-edited or older file.
+      if (!raw.ratings.length) warnings.push(where + ' has no ratings');
       total += raw.ratings.length;
       if (total > MAX_RATINGS) return fail('ratings exceeds the ' + MAX_RATINGS + ' entry cap');
       var checked = validateRatings(raw.ratings, where + '.ratings');
@@ -315,7 +345,12 @@
   /* Builds a grouped v2 export. Each group dedupes within itself only, so
    * the same game rated differently by two accounts survives. Groups:
    * [{ account, userId, publicId, records }] (records may be `ratings`).
-   * Empty groups are omitted. Throws on invalid input, like createExport. */
+   * Empty groups are omitted. Throws on invalid input, like createExport.
+   * No production caller yet: the options page exports through the worker's
+   * qs2_export, which returns a flat v1 file, so createExportGroups exists for
+   * multi-account grouped exports and the unit tests. Like merge(), it is a
+   * pure helper over validate(); the worker's importer stays the authority and
+   * is looser than this pre-check (see the file header). */
   function createExportGroups(groups, opts) {
     if (!Array.isArray(groups) || !groups.length) throw new TypeError('groups must be a non-empty array');
     opts = opts || {};

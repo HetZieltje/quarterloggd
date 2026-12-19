@@ -316,6 +316,11 @@
     if (!cols.length) return 0;
     const host = cols[0].parentElement;
     if (!host) return 0;
+    // Which surface owns this chart. The own-profile surface paints the same
+    // native host from local storage, so undo() must not tear its columns out
+    // when the foreign surface's show-others toggle flips off. A caller that
+    // passes no owner is the foreign surface (the only pre-existing caller).
+    host.__qsOwner = opts.owner === 'own' ? 'own' : 'foreign';
     // Idempotence: a re-treat (the done-guard resets on storage/scope changes
     // and on Turbo navigation back to the page) would otherwise capture the
     // native columns as the "originals" and build on top of them. The native
@@ -436,13 +441,20 @@
   // the host carries no saved originals (the columns were never treated, or a
   // Turbo restore lost the saved set) there is nothing to put back, so the
   // columns are left exactly as the site left them and only the axis legend is
-  // restored. axisRow is the caller's located legend row, or null/undefined to
-  // skip the axis restore.
+  // restored. A host stamped by the own-profile surface (owner 'own') is never
+  // touched, columns or legend. axisRow is the caller's located legend row, or
+  // null/undefined to skip the axis restore.
   function undo(axisRow) {
-    let hostEl = null;
+    let hostEl = null, ownHost = null;
     [document.getElementById('ratings-bars-height'),
      document.getElementById('ratings-bars-height-global')].forEach(h => {
-      if (h && h.__qsOriginalCols) hostEl = h;
+      if (!h || !h.__qsOriginalCols) return;
+      // Only a foreign-owned chart is the foreign surface's to undo: an
+      // own-profile chart (owner 'own') renders from local storage and survives
+      // a show-others flip. A host with no owner stamp (a saved column set from
+      // before the stamp existed) is treated as foreign.
+      if (h.__qsOwner && h.__qsOwner !== 'foreign') { ownHost = h; return; }
+      hostEl = h;
     });
     if (hostEl) {
       hideNativeTip(false);
@@ -450,6 +462,11 @@
       [...hostEl.children].forEach(c => { if (orig.indexOf(c) === -1) c.remove(); });
       orig.forEach(c => hostEl.appendChild(c));
       delete hostEl.__qsOriginalCols;
+      delete hostEl.__qsOwner;
+    } else if (ownHost) {
+      // The chart on this page is the own-profile surface's: its axis legend is
+      // part of that paint, so leave both alone.
+      return;
     }
     restoreAxis(axisRow);
   }

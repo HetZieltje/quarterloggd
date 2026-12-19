@@ -143,6 +143,7 @@ export async function redeemAndFetch(opts) {
   // (a) Target first: issues the fresh challenge AND self-mints the test
   // cookie the pass requires (presence-checked only).
   let first;
+  let firstBody;
   try {
     first = await fetchImpl(targetUrl, {
       method: 'GET',
@@ -151,10 +152,10 @@ export async function redeemAndFetch(opts) {
       cache: 'no-store',
       signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
+    firstBody = await readTextCapped(first);
   } catch {
     return { ok: false, reason: 'network' };
   }
-  const firstBody = await readTextCapped(first);
   const firstParsed = parseChallengePage(firstBody);
   if (!firstParsed) {
     // No challenge was served: the site is not fronting this URL with Anubis
@@ -212,6 +213,7 @@ export async function redeemAndFetch(opts) {
 
   // (c)+(d) Cleared fetch of the pinned target.
   let cleared;
+  let html;
   try {
     cleared = await fetchImpl(targetUrl, {
       method: 'GET',
@@ -220,10 +222,10 @@ export async function redeemAndFetch(opts) {
       cache: 'no-store',
       signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
+    html = await readTextCapped(cleared);
   } catch {
     return { ok: false, reason: 'network', anubisVersion: firstParsed.anubisVersion };
   }
-  const html = await readTextCapped(cleared);
 
   // (f) An Anubis page here means the clearance did not take: retryable,
   // and NEVER parsed as content.

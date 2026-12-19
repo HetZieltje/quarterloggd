@@ -2613,7 +2613,6 @@
       let starsTouched = false;
       for (const k of Object.keys(changes)) {
         if (!k.startsWith('bgd_qs_stars_')) continue;
-        starsTouched = true;
         // v2.8.51: a pull from another device lands here. Apply the new value
         // to the in-memory state and repaint the open widget so the page
         // follows the other device without a reload. The trailing numeric run
@@ -2621,6 +2620,14 @@
         const m = /_(\d+)$/.exec(k);
         if (!m) continue;
         const gid = m[1];
+        // Only the CURRENT account's exact key may touch state, caches or the
+        // paint. A prefix test alone also accepts another account's key
+        // (bgd_qs_stars_<other>_<gid>) and a name that merely starts with this
+        // account's (bgd_qs_stars_alice_bob_123); the one-time migration's
+        // removal of an unscoped key arrives with newValue undefined and must
+        // not zero an open widget either.
+        if (k !== starsKey(gid)) continue;
+        starsTouched = true;
         const s = state.get(gid);
         if (!s || s.busy) continue; // no widget here, or a local op owns the value
         const raw = changes[k].newValue;
@@ -3621,7 +3628,10 @@
         // The rebuild detaches the captured columns from the host, so the
         // host (and the axis row beside it) is captured before it.
         const host = cols[0] && cols[0].parentElement;
+        // owner 'own': this chart renders from local storage, so the foreign
+        // surface's show-others undo must leave it standing.
         hist.treatColumns(cols, qc, {
+          owner: 'own',
           onClickIntent: v => setFilterIntent(v),
         });
         // v1.11.9: the axis legend must match the columns - one quarter
@@ -3647,17 +3657,28 @@
   // overwritten and an unlinked computer stays unlinked. The storage.onChanged
   // listener re-renders the page once the seed lands. Gated by the SW's own
   // show-others flag (it returns an empty list when that flag is off).
-  let ownSeedDone = false;
+  // Keyed to the resolved account scope and latched only after a clean local
+  // read: a transient read error retries on the next scan instead of
+  // suppressing the seed for the whole document, and an in-document account
+  // switch seeds the new account rather than the previous one's latch.
+  let ownSeedScope = '';
+  let ownSeedPending = '';
   function seedOwnServerRatings() {
-    if (ownSeedDone) return;
     const self = selfUsername();
     if (!self) return;
-    ownSeedDone = true;
+    const scopeNow = accountKey();
+    if (ownSeedScope === scopeNow || ownSeedPending === scopeNow) return;
+    ownSeedPending = scopeNow;
     try {
       chrome.storage.local.get(null, items => {
-        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
-        const scope = accountKey();
-        const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+          if (ownSeedPending === scopeNow) ownSeedPending = '';
+          return; // read failed: the next scan retries
+        }
+        ownSeedPending = '';
+        ownSeedScope = scopeNow;
+        if (accountKey() !== scopeNow) return; // account switched mid-read: next scan re-seeds
+        const prefix = 'bgd_qs_stars_' + (scopeNow ? scopeNow + '_' : '');
         const localCount = Object.keys(items || {}).filter(k => k.startsWith(prefix)).length;
         if (localCount > 0) return; // already has local quarter ratings; nothing to seed
         chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username: self }, resp => {
@@ -3672,7 +3693,9 @@
           if (Object.keys(patch).length) chrome.storage.local.set(patch);
         });
       });
-    } catch (_) { /* dead context: no seed this page */ }
+    } catch (_) {
+      if (ownSeedPending === scopeNow) ownSeedPending = '';
+    }
   }
 
   // v1.10.6: the active-filter chip ("Rating: 3.5 x") is the site's own element.

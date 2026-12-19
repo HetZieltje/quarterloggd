@@ -122,8 +122,28 @@
     }
   }
 
-  function sleep(timers, ms) {
-    return new Promise(function (resolve) { timers.setTimeout(resolve, ms); });
+  // schedule(fn, ms) is a cancel-aware timer: cancel() fires the wrapped fn
+  // early so a sleeping run unwinds instead of holding tails[token] for the
+  // whole retry/poll wait.
+  function sleep(schedule, ms) {
+    return new Promise(function (resolve) { schedule(resolve, ms); });
+  }
+
+  // Transient PoW answers that a fresh begin can clear after a wait, matching
+  // background/connect.js (both are retried on completion; only rate_limited
+  // is retried on begin there).
+  function retryablePowError(code) {
+    return code === 'anubis_blocked' || code === 'rate_limited';
+  }
+
+  function retryWaitMs(res, floorMs) {
+    return res && res.retryAfterMs > 0 ? Math.max(res.retryAfterMs, floorMs) : floorMs;
+  }
+
+  function powFailure(code, retryAfterMs) {
+    var out = { ok: false, error: code };
+    if (retryAfterMs > 0) out.retryAfterSeconds = retryAfterMs / 1000;
+    return out;
   }
 
   /* Normalize any send() answer into a response object. */
@@ -168,6 +188,32 @@
     // challenge.
     var tails = Object.create(null);
     var confirmClaim = typeof d.confirmClaim === 'function' ? d.confirmClaim : null;
+
+    // Outstanding waits are tracked so cancel() (or a superseding run) can
+    // fire them now. The liveness check at schedule time alone leaves the
+    // real timer running and keeps tails[token] pending for the whole wait.
+    var nextTimerId = 1;
+    var pendingTimers = Object.create(null);
+    function schedule(fn, ms) {
+      var id = nextTimerId++;
+      var fired = false;
+      var realId = null;
+      function fire() {
+        if (fired) return;
+        fired = true;
+        timers.clearTimeout(realId);
+        delete pendingTimers[id];
+        fn();
+      }
+      pendingTimers[id] = fire;
+      realId = timers.setTimeout(fire, ms);
+      return realId;
+    }
+    function cancelWaits() {
+      var waits = pendingTimers;
+      pendingTimers = Object.create(null);
+      Object.keys(waits).forEach(function (id) { waits[id](); });
+    }
 
     // One explicit claim retry: only a 409 pubkey_mismatch, only after the
     // host page's confirm callback agrees, only once per run.
@@ -214,9 +260,9 @@
     }
 
     // The relayed read (connect.js Phase 2, carrier-parameterized): begin
-    // -> solve -> complete, re-beginning on anubis_blocked (retry-after 5s),
-    // at most attemptMax times. Every await is followed by an alive() check:
-    // a cancelled run stops before its next message.
+    // -> solve -> complete, re-beginning on anubis_blocked / rate_limited
+    // (retry-after floor), at most attemptMax times. Every await is followed
+    // by an alive() check: a cancelled run stops before its next message.
     async function relayLoop(my, token, carrier, claimState) {
       claimState = claimState || { claimUsed: false };
       for (var attempt = 1; attempt <= attemptMax; attempt++) {
@@ -226,16 +272,24 @@
         if (!alive(my)) return cancelled();
         if (!begun.ok) {
           var bErr = begun.error || 'pow_begin_failed';
+          if (bErr === 'rate_limited' && attempt < attemptMax) {
+            var beginWaitMs = retryWaitMs(begun, retryMinMs);
+            emit(my, 'pow_retry', { attempt: attempt, waitMs: beginWaitMs });
+            await sleep(schedule, beginWaitMs);
+            if (!alive(my)) return cancelled();
+            continue;
+          }
+          if (bErr === 'rate_limited') return powFailure(bErr, begun.retryAfterMs);
           if (bErr === 'anubis_not_required') {
             // No Anubis in front right now: the plain read is the right one -
             // take its verdict, whatever it is - keeping the list carrier
             // (the bio carrier is the message default, so it stays omitted).
-            var plainMsg = { type: 'qs2_verify', token: token };
+            var plainMsg = withClaim({ type: 'qs2_verify', token: token }, claimState.claimAgain);
             if (carrier === 'list_title') plainMsg.carrier = 'list_title';
             var plain = unwrap(await send(plainMsg));
             if (!alive(my)) return cancelled();
             plain = await claimRetry(claimState, plain, function () {
-              var retryMsg = { type: 'qs2_verify', token: token, claimNewAccount: true };
+              var retryMsg = withClaim({ type: 'qs2_verify', token: token, claimNewAccount: true }, claimState.claimAgain);
               if (carrier === 'list_title') retryMsg.carrier = 'list_title';
               return send(retryMsg);
             });
@@ -284,14 +338,14 @@
           if (!alive(my)) return cancelled();
           if (agreed && attempt < attemptMax) { claimState.claimAgain = true; continue; }
         }
-        if (cErr === 'anubis_blocked' && attempt < attemptMax) {
-          var waitMs = completed.retryAfterMs > 0
-            ? Math.max(completed.retryAfterMs, retryMinMs)
-            : retryMinMs;
+        if (retryablePowError(cErr) && attempt < attemptMax) {
+          var waitMs = retryWaitMs(completed, retryMinMs);
           emit(my, 'pow_retry', { attempt: attempt, waitMs: waitMs });
-          await sleep(timers, waitMs);
+          await sleep(schedule, waitMs);
+          if (!alive(my)) return cancelled();
           continue;
         }
+        if (retryablePowError(cErr)) return powFailure(cErr, completed.retryAfterMs);
         return { ok: false, error: cErr };
       }
       return { ok: false, error: 'anubis_blocked' };
@@ -348,7 +402,7 @@
           // (its sends are guarded above) and a takeover can start.
           setTimeout: function (fn, ms) {
             if (!alive(my)) { fn(); return 0; }
-            return timers.setTimeout(fn, ms);
+            return schedule(fn, ms);
           },
           clearTimeout: timers.clearTimeout,
         });
@@ -396,6 +450,7 @@
     // to life. The queue is per token so a takeover never overlaps.
     function startRun(token, runner, opts) {
       var my = ++seq;
+      cancelWaits(); // a superseded run must release its pending waits now
       return serialized(token, function () {
         if (!alive(my)) return cancelled();
         return runner(my, token, opts || {});
@@ -413,6 +468,7 @@
     function cancel() {
       seq++;
       active = false;
+      cancelWaits();
     }
 
     return {

@@ -98,8 +98,8 @@ State machine per device: `UNBOUND -> CHALLENGE_ISSUED -> VERIFYING -> BOUND (+ 
    15-minute TTL, single use, bound to `(username_key, pubkeyJwk)` at creation.
    - `username` must match `^[A-Za-z0-9_-]{1,32}$` before any URL interpolation, on both
      client and server.
-   - This is an unauthenticated endpoint: rate limit per IP (e.g. 10/hour) and per
-     username, and cap outstanding unused challenges per username (e.g. 3). Responses are
+   - This is an unauthenticated endpoint: rate limit per IP (30/hour) and per
+     username, and cap outstanding unused challenges per username (3). Responses are
      uniform in shape and timing whether or not the username exists (no registration
      oracle).
 3. The user pastes the token anywhere public on their profile (bio, status, or a public
@@ -299,9 +299,10 @@ are attached to `users.id`; a rename never moves or deletes rows.
     PATCH  /v1/me                         signed, owner-scoped { shareEnabled } -> { shareEnabled }
     GET    /v1/ratings?cursor=..&since=.. signed, owner-scoped
                                           -> { ratings: [{gameId, stars, updatedAt, deviceId}], cursor, more }
-    POST   /v1/ratings                    signed, owner-scoped { ratings: [...] } -> { accepted, rejected }
+    POST   /v1/ratings                    signed, owner-scoped { ratings: [...] } -> { accepted, rejected, stale, serverNow }
     DELETE /v1/ratings/{gameId}           signed, owner-scoped -> writes tombstone (stars = 0),
-                                          never removes the row (peers must see the clear)
+                                          never removes the row (peers must see the clear);
+                                          -> { ok, gameId, stars, tombstoneWon }
     DELETE /v1/devices/{deviceId}         signed, owner-scoped -> { ok }
     DELETE /v1/account                    signed, owner-scoped -> { ok }
     GET    /v1/users/{username}/ratings   READ TIER (see below)
@@ -318,11 +319,18 @@ Semantics:
 - Tombstones (`stars: 0`) flow through pull and push like any record and are retained at
   least 90 days; a device whose `lastPullAt` is older than tombstone retention ignores
   `since=` and does a full pull so it cannot miss deletes.
+- `DELETE /v1/ratings/{gameId}` is the manual/API surface for clears; the extension ships
+  deletes as tombstones through `POST /v1/ratings`. Its response carries `tombstoneWon`
+  so a tombstone that loses LWW never claims the row was cleared.
+- A `since=` watermark is overlapped backwards by 60s on the server so a push that
+  committed after the previous pull's SELECT but before its `serverNow` is re-delivered
+  instead of skipped forever; re-delivered rows are idempotent under LWW merge.
 - Read tier: allowed anonymously (CORS restricted to the extension origins and
-  backloggd.com; no credentials) with strict limits - e.g. 30 reads/hour and 10 distinct
-  usernames/hour per IP; signed devices get higher limits (120/hour, 30
-  usernames/hour). Returns 404-shaped emptiness when the target is unverified or has
-  sharing off. No list or search endpoint exists. Responses are cursor-paginated with a
+  backloggd.com; no credentials) with strict limits - 120 reads/hour and 30 distinct
+  usernames/hour per IP, the same ceiling for anonymous and signed devices so a normal
+  browsing minute never hits the cap. Returns 404-shaped emptiness when the target is
+  unverified or has sharing off. No list or search endpoint exists. Responses are
+  cursor-paginated with a
   500-rating page cap so a single request cannot dump a corpus. CORS restricts browsers
   only - it is not an abuse control; the rate counters are.
 - CORS: explicit origin allowlist only (extension origin, `https://backloggd.com`); no

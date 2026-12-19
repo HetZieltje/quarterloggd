@@ -157,6 +157,15 @@ export async function handleVerifyPowBegin(request, env, now) {
     return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
   }
 
+  // A redirect must never steer the challenge: the landed URL must be the
+  // pinned target's host and path (the same guard the relayed read applies),
+  // or a redirect could store a challenge minted by an arbitrary host.
+  const pinnedTarget = new URL(targetUrl);
+  const landed = new URL(res.url || targetUrl);
+  if (landed.host !== pinnedTarget.host || landed.pathname !== pinnedTarget.pathname) {
+    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+  }
+
   const parsed = parseChallengePage(html);
   if (!parsed) {
     if (ANUBIS_PAGE_RE.test(html)) {

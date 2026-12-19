@@ -27,7 +27,7 @@ export const VERIFY_PER_IP_PER_HOUR = 60; // cheap per-IP cap on /v1/verify atte
 export const SIGNED_PER_IP_PER_HOUR = 1200;
 // Per-IP budget for verifies that reach the profile fetch, charged once per
 // verify's outbound batch. Each verify is capped at fetcher.MAX_FETCHES_PER_VERIFY
-// (3) fetches, so this bounds outbound Backloggd fetches at 60/hour/IP.
+// (6) fetches, so this bounds outbound Backloggd fetches at 120/hour/IP.
 export const VERIFY_FETCH_BUDGET_PER_IP_PER_HOUR = 20;
 
 /** Start of the fixed window containing `now`. */

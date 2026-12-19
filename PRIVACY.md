@@ -52,8 +52,8 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
 ## What is shared and to whom
 
 - Read tier: `GET /v1/users/{username}/ratings`.
-  - Anonymous: 30 reads/hour and 10 distinct usernames/hour per IP.
-  - Signed device: 120 reads/hour and 30 distinct usernames/hour.
+  - Anonymous: 120 reads/hour and 30 distinct usernames/hour per IP.
+  - Signed device: 120 reads/hour and 30 distinct usernames/hour (the same ceiling).
   - CORS allows only extension origins and `https://backloggd.com`, with no
     credentials. Reads are per-username only, cursor-paginated, 500 ratings per page.
     There is no list or search endpoint.

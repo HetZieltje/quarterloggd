@@ -58,10 +58,11 @@
     if (!Object.keys(saved).length) delete el.__qsGeomSaved;
   }
   // The stylesheet-driven glyph pin (v2.8.61): a pinned row carries one marker
-  // class and ONE uniform star width as a row custom property, and
-  // content/quarter-stars.css sizes .stars-top and its .star spans from them —
-  // the native markup keeps no inline styles of its own. Per-span inline
-  // properties belong to the non-uniform fallback only.
+  // class and ONE layout-neutral custom property (--qs-star-w) on the row,
+  // consumed by content/quarter-stars.css to size .stars-top and its .star
+  // spans. That custom property is the only inline style the uniform path
+  // writes; the non-uniform fallback below is an explicit exception that
+  // writes per-span inline geometry, and restoreStaticRow cleans it up.
   const GLYPH_PIN_CLASS = 'qs-glyph-pinned';
   const PIN_PROPS = ['boxSizing', 'width', 'flexShrink'];
   function clearGlyphPin(rowEl) {
@@ -241,15 +242,48 @@
     const units = frac === 0.25 ? STAR_ELBOW_UNITS.left : STAR_ELBOW_UNITS.right;
     return cellWidth * units / STAR_ADVANCE_UNITS;
   }
+  // The measured landmark edges: .25 and .75 at the glyph's upper elbows (fixed
+  // fractions of the layout box) and .5 at its centre line. The landmark
+  // override is intentional — the elbows are where the star's highest pink
+  // point must sit exactly on the notch — and holds at every zoom and device
+  // scale without a raster measurement.
+  function landmarkEdge(lm, cellWidth) {
+    if (lm === 0.5) return cellWidth / 2;
+    return Math.max(0, Math.min(cellWidth, elbowOffsetForFrac(lm, cellWidth)));
+  }
+  // The landmarks sit slightly inside the area-curve edge (a fraction of a
+  // pixel), so a fraction beside a landmark painted an edge outside it and the
+  // fill receded on reaching the landmark. Hold the edge at the landmark it is
+  // moving toward (and past the last landmark, never inside it), so the painted
+  // edge is monotone non-decreasing for every input in (0,1).
+  function clampToLandmark(off, frac, cellWidth) {
+    if (frac < 0.25) return Math.min(off, landmarkEdge(0.25, cellWidth));
+    if (frac < 0.5) return Math.min(off, landmarkEdge(0.5, cellWidth));
+    if (frac < 0.75) return Math.min(off, landmarkEdge(0.75, cellWidth));
+    return Math.max(off, landmarkEdge(0.75, cellWidth));
+  }
+  // Without a measurable glyph the edge interpolates between the same landmark
+  // edges: a bare width fraction jumped up at .25/.75 and back down beside
+  // them, so it was neither continuous nor monotone there.
+  function landmarkOffsetForFrac(frac, cellWidth) {
+    let lo = 0, hi = 0.25;
+    if (frac > 0.25) { lo = 0.25; hi = 0.5; }
+    if (frac > 0.5) { lo = 0.5; hi = 0.75; }
+    if (frac > 0.75) { lo = 0.75; hi = 1; }
+    const loEdge = lo === 0 ? 0 : landmarkEdge(lo, cellWidth);
+    const hiEdge = hi === 1 ? cellWidth : landmarkEdge(hi, cellWidth);
+    return loEdge + (hiEdge - loEdge) * (frac - lo) / (hi - lo);
+  }
   // The page-exact fractional clip edge for the partial star (2.6.4), as a
   // page-x boundary: the canvas curve's ideal offset plus the measured page
-  // correction. clip-path antialiases this fractional edge, so unlike the old
-  // width-clip it needs no integer snapping. The .25/.75 quarter steps clip at
-  // the glyph's upper elbow and .5 at its centre line (fixed fractions of the
-  // layout box); other partial fractions use the area curve plus correction,
-  // where a whole-star boundary sits exactly on the star edge and needs none.
-  // starLeft is the partial star's glyph origin; its subpixel phase (frac of
-  // starLeft) drives the phase term for the area-curve path.
+  // correction, clamped to the landmark it approaches. clip-path antialiases
+  // this fractional edge, so unlike the old width-clip it needs no integer
+  // snapping. The .25/.75 quarter steps clip at the glyph's upper elbow and .5
+  // at its centre line (fixed fractions of the layout box); other partial
+  // fractions use the area curve plus correction, where a whole-star boundary
+  // sits exactly on the star edge and needs none. starLeft is the partial
+  // star's glyph origin; its subpixel phase (frac of starLeft) drives the phase
+  // term for the area-curve path.
   function pageEdgeForFrac(curve, frac, starLeft, cellWidth, size) {
     // The half step is the symmetric case and needs no area-curve clip: the
     // fill must end on the glyph's vertical centre line (the star's top
@@ -260,17 +294,16 @@
     if (frac === 0.5) return starLeft + cellWidth / 2;
     // The quarter steps stop at the star's upper elbow: .25 at the left elbow,
     // .75 at the mirrored right elbow, so the highest pink point sits exactly
-    // on the notch. The elbow is a fixed fraction of the layout box, so one
-    // rule covers every zoom and device scale without a raster measurement.
+    // on the notch.
     if (frac === 0.25 || frac === 0.75) {
-      const off = elbowOffsetForFrac(frac, cellWidth);
-      return starLeft + Math.max(0, Math.min(cellWidth, off));
+      return starLeft + landmarkEdge(frac, cellWidth);
     }
-    if (!curve) return starLeft + frac * cellWidth;
+    if (!curve) return starLeft + landmarkOffsetForFrac(frac, cellWidth);
     const ideal = clipOffsetForFrac(curve, frac, cellWidth);
     if (!(frac > 0 && frac < 1)) return starLeft + ideal;
     const phase = starLeft - Math.floor(starLeft);
-    return starLeft + ideal + edgeCorrectionForFrac(frac, phase, size);
+    const off = ideal + edgeCorrectionForFrac(frac, phase, size);
+    return starLeft + clampToLandmark(off, frac, cellWidth);
   }
   // Public entry for both paint paths (static rows and the interactive widget):
   // page-exact clip offset (layout-box landmarks for .25/.5/.75, area-corrected
@@ -327,11 +360,13 @@
     if (baseWidths.some(w => w <= 0)) return false;
     // Pin the pink spans to their gray twins' boxes. When every twin measured
     // one uniform width (within 0.01px; layout snaps widths to the 1/64px grid)
-    // the pin is a row marker class plus a single --qs-star-w custom property,
-    // and quarter-stars.css forces border-box, flex-shrink 0 and that width on
-    // .stars-top and its .star spans — no inline style on the native markup.
+    // the pin is a row marker class plus a single layout-neutral --qs-star-w
+    // custom property on the row, and quarter-stars.css forces border-box,
+    // flex-shrink 0 and that width on .stars-top and its .star spans — the
+    // native markup carries no inline geometry beyond that custom property.
     // Twins that genuinely differ (font fallback, mixed zoom) cannot share one
-    // width, so the whole row falls back to the per-span inline pin below.
+    // width, so the whole row falls back to the explicit per-span inline pin
+    // below, which restoreStaticRow removes again.
     const maxBaseW = Math.max(...baseWidths);
     const minBaseW = Math.min(...baseWidths);
     if (maxBaseW - minBaseW <= 0.01) {

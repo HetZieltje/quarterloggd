@@ -94,9 +94,11 @@ test('listAccountsWithData enumerates bound, local-only and fork accounts', asyn
   list.forEach(function (e) { byAccount[e.account] = e; });
   assert.deepEqual(byAccount['Alice'], {
     account: 'Alice', name: 'Alice', ratings: 1, queued: 1, bound: true,
+    lastUpdated: 500,
   });
   assert.deepEqual(byAccount['Bob'], {
     account: 'Bob', name: 'Bob', ratings: 1, queued: 0, bound: false,
+    lastUpdated: 600,
   });
   assert.equal(byAccount['u:abc123'].ratings, 1);
   assert.equal(byAccount['u:abc123'].bound, false);
@@ -179,9 +181,11 @@ test('router delete ops wipe browser-only and stay extension-sender only', async
   assert.deepEqual(
     await router.handle({ type: 'qs2_deleteAccountRatings', account: '' }),
     { ok: false, error: 'invalid_account' });
+  // The router validates the sid itself now, so a malformed account is
+  // invalid_account here rather than a store throw wrapped as internal_error.
   assert.deepEqual(
     await router.handle({ type: 'qs2_deleteAccountRatings', account: 'a/b' }),
-    { ok: false, error: 'internal_error' });
+    { ok: false, error: 'invalid_account' });
 
   // A content-script sender must never reach the wipe ops.
   assert.deepEqual(

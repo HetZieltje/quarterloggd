@@ -35,8 +35,10 @@ const DEFAULT_TIMEOUT_MS = 3_000;
 
 // Hard budget on outbound fetches per verify attempt: the ladder may retry
 // and try alternate surfaces, but an unauthenticated caller must never be
-// able to amplify one verify into a fetch storm.
-export const MAX_FETCHES_PER_VERIFY = 3;
+// able to amplify one verify into a fetch storm. Six leaves room for one
+// backoff retry round (round 1) after the three surfaces are tried once, so
+// the retry ladder is live in the default configuration instead of dead.
+export const MAX_FETCHES_PER_VERIFY = 6;
 
 // Read A (list_title carrier) hits the Anubis-free turbo search endpoint:
 // one request, retried once on a network-level failure. Never more.
@@ -118,13 +120,52 @@ export function extractCanonicalUsername(html) {
 
 // Owner-authored regions of a profile page: the bio, the status, and review
 // cards. Everything else (comments, other users' reviews, page chrome) is
-// authored by other people.
-const OWNER_TEXT_RE =
-  /<(?:div|p|span)[^>]*class=["'][^"']*\b(?:bio|status)\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|p|span)>/gi;
-const REVIEW_CARD_RE =
-  /<(?:div|article)[^>]*class=["'][^"']*\breview(?:-card)?\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|article)>/gi;
+// authored by other people. The class match is an exact whitespace-separated
+// token allowlist, not a substring: a wrapper whose class merely contains
+// "bio"/"status" inside a longer token (status-comment, comment-status,
+// bio-reply) is not the owner's container and must not satisfy the challenge.
+const OWNER_OPEN_RE = /<(div|p|span)\b[^>]*class=["']([^"']*)["'][^>]*>/gi;
+const OWNER_CLASS_TOKENS = new Set([
+  'bio',
+  'status',
+  'user-bio',
+  'user-status',
+  'profile-bio',
+  'profile-status',
+]);
+const REVIEW_OPEN_RE = /<(div|article)\b[^>]*class=["']([^"']*)["'][^>]*>/gi;
+const REVIEW_CLASS_TOKENS = new Set(['review', 'review-card']);
 const REVIEW_AUTHOR_RE =
   /class=["'][^"']*\breview-author\b[^"']*["'][^>]*>([^<]*)</i;
+
+/** True when any whitespace-separated class token is in the allowlist. */
+function classHasToken(classValue, allowlist) {
+  return classValue.split(/\s+/).some((t) => allowlist.has(t));
+}
+
+/**
+ * Inner markup of the container opened before `openEnd`, scanning to the
+ * matching closing tag of `tagName` with depth counting so a nested
+ * same-name element does not truncate the capture at its first close. Falls
+ * back to the lazy first-close slice when the page is truncated mid-container
+ * (no matching close exists), so a malformed page still yields its leading
+ * owned text instead of nothing.
+ */
+function balancedInner(html, openEnd, tagName) {
+  const tagRe = new RegExp(`<(/)?${tagName}(?=[\\s>])[^>]*>`, 'gi');
+  tagRe.lastIndex = openEnd;
+  let depth = 1;
+  let m;
+  while ((m = tagRe.exec(html))) {
+    if (m[1]) depth--;
+    else depth++;
+    if (depth === 0) return html.slice(openEnd, m.index);
+  }
+  const rest = html.slice(openEnd);
+  const lazy = rest.match(/[\s\S]*?<\/(?:div|p|span)>/i);
+  if (!lazy) return rest;
+  return lazy[0].slice(0, lazy[0].lastIndexOf('</'));
+}
 
 /** Visible text of a markup fragment (tags stripped, whitespace collapsed). */
 function visibleText(fragment) {
@@ -145,11 +186,20 @@ function visibleText(fragment) {
 export function extractOwnedText(html, username) {
   if (typeof html !== 'string') return '';
   const owned = [];
-  for (const match of html.matchAll(OWNER_TEXT_RE)) owned.push(visibleText(match[1]));
+
+  let m;
+  OWNER_OPEN_RE.lastIndex = 0;
+  while ((m = OWNER_OPEN_RE.exec(html))) {
+    if (classHasToken(m[2], OWNER_CLASS_TOKENS)) {
+      owned.push(visibleText(balancedInner(html, m.index + m[0].length, m[1])));
+    }
+  }
 
   const usernameKey = String(username || '').toLowerCase();
-  for (const match of html.matchAll(REVIEW_CARD_RE)) {
-    const block = match[1];
+  REVIEW_OPEN_RE.lastIndex = 0;
+  while ((m = REVIEW_OPEN_RE.exec(html))) {
+    if (!classHasToken(m[2], REVIEW_CLASS_TOKENS)) continue;
+    const block = balancedInner(html, m.index + m[0].length, m[1]);
     const author = block.match(REVIEW_AUTHOR_RE);
     if (author && author[1].trim().toLowerCase() === usernameKey) {
       owned.push(visibleText(block));
@@ -195,12 +245,18 @@ export async function fetchProfileForToken(opts) {
   let lastStatus = null;
   let networkAttempts = 0;
   let fetches = 0;
+  // Surfaces that already answered cleanly (200 token-absent, or a 404 on an
+  // alternate surface): retry rounds skip them so the backoff ladder only
+  // spends fetches on surfaces that failed or were blocked, and a clean miss
+  // costs nothing extra.
+  const settled = new Set();
 
   // Round-robin over the surfaces, at most MAX_FETCHES_PER_VERIFY requests in
   // total: a blocked profile still gets the alternate surfaces tried, while
   // the hard budget bounds what one unauthenticated verify can amplify into.
   outer: for (let round = 0; round < attempts; round++) {
     for (const [surfaceIndex, template] of templates.entries()) {
+      if (round > 0 && settled.has(surfaceIndex)) continue;
       if (fetches >= MAX_FETCHES_PER_VERIFY) break outer;
       fetches++;
       if (round > 0) {
@@ -236,15 +292,24 @@ export async function fetchProfileForToken(opts) {
       }
 
       if (res.status === 200) {
-        const canonicalUsername = extractCanonicalUsername(html);
         // Only owner-authored text counts: a token in a comment or another
         // user's review on this page must not satisfy the challenge.
         if (extractOwnedText(html, username).includes(token)) {
+          // The canonical display case is only trusted from the profile page
+          // itself (surface 0). The status/reviews subpages carry page chrome
+          // in their og:title/h1, so their extract is not the account name;
+          // returning null lets finalizeBinding fall back to the stored case
+          // instead of falsely reporting a rename.
+          const canonicalUsername = surfaceIndex === 0
+            ? extractCanonicalUsername(html)
+            : null;
           return { found: true, canonicalUsername: canonicalUsername || null };
         }
         // Surface answered but the token is not here: move to the next
-        // surface without burning more fetches on this one.
+        // surface without burning more fetches on this one, and settle it so
+        // retry rounds do not re-fetch a surface that answered cleanly.
         lastStatus = 'token-absent';
+        settled.add(surfaceIndex);
         continue;
       }
 
@@ -259,6 +324,7 @@ export async function fetchProfileForToken(opts) {
           return { found: false, notFound: true };
         }
         lastStatus = 'surface-404';
+        settled.add(surfaceIndex);
         continue;
       }
 

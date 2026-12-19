@@ -24,6 +24,11 @@ export const BATCH_CAP = 500;
 export const PAGE_CAP = 500;
 export const USER_RATINGS_CAP = 100_000;
 
+// Overlap applied backwards to a since= watermark so a push that committed
+// after the previous pull's SELECT but before its serverNow is re-delivered
+// instead of skipped forever (see handleGetRatings).
+export const SINCE_OVERLAP_MS = 60_000;
+
 /** Row shape returned to clients. */
 function ratingRow(r) {
   return {
@@ -67,9 +72,14 @@ export async function handleGetRatings(request, env, now, auth, query) {
   }
   if (since != null) {
     // Server receive time, not the client-stamped updated_at: a peer with a
-    // skewed clock cannot push a row outside the since window.
+    // skewed clock cannot push a row outside the since window. The window is
+    // overlapped backwards by SINCE_OVERLAP_MS: a push that started before
+    // this pull's SELECT but committed after it lands with received_at below
+    // the serverNow the client anchors its next since= on, and without the
+    // overlap that row is skipped forever. Re-delivered rows are idempotent
+    // under the client's LWW merge.
     where.push('received_at >= ?');
-    params.push(since);
+    params.push(Math.max(0, since - SINCE_OVERLAP_MS));
   }
 
   const rows = await env.DB
@@ -181,13 +191,11 @@ export async function handlePostRatings(request, env, now, auth) {
   let stale = 0;
   let newRows = 0;
 
-  // Per-user cap accounting: count existing rows once, then track inserts.
-  const countRow = await env.DB
-    .prepare('SELECT COUNT(*) AS n FROM ratings WHERE user_id = ?')
-    .bind(userId)
-    .first();
-  let existingCount = countRow ? countRow.n : 0;
-
+  // Validate the whole batch first so the existence lookup below can be one
+  // chunked query per 100 ids instead of one SELECT per record: a full
+  // 500-record push would otherwise issue ~1000 D1 queries in one invocation,
+  // against a per-invocation ceiling and a very long round-trip chain.
+  const valid = [];
   for (const record of ratings) {
     if (record == null || typeof record !== 'object' || Array.isArray(record)) {
       rejected.push({ gameId: null, reason: 'invalid_record' });
@@ -219,21 +227,47 @@ export async function handlePostRatings(request, env, now, auth) {
       rejected.push({ gameId, reason: 'invalid_updated_at' });
       continue;
     }
+    valid.push({ gameId, stars, updatedAt });
+  }
 
+  // One chunked existence lookup for the batch's game ids (D1's bound-parameter
+  // limit is 100), replacing the per-record SELECT.
+  const existingIds = new Set();
+  // 99 game ids plus the user id keeps each chunk at D1's 100 bound-parameter
+  // ceiling exactly.
+  for (let i = 0; i < valid.length; i += 99) {
+    const chunk = valid.slice(i, i + 99);
+    const rows = await env.DB
+      .prepare(
+        `SELECT game_id FROM ratings WHERE user_id = ? AND game_id IN (${chunk
+          .map(() => '?')
+          .join(', ')})`,
+      )
+      .bind(userId, ...chunk.map((r) => r.gameId))
+      .all();
+    for (const row of rows.results) existingIds.add(row.game_id);
+  }
+
+  // Per-user cap accounting: count existing rows once, then track inserts.
+  const countRow = await env.DB
+    .prepare('SELECT COUNT(*) AS n FROM ratings WHERE user_id = ?')
+    .bind(userId)
+    .first();
+  let existingCount = countRow ? countRow.n : 0;
+
+  const seen = new Set();
+  for (const { gameId, stars, updatedAt } of valid) {
     // Clamp to server receive time: a stolen device cannot stamp the future.
     const clamped = clampUpdatedAt(updatedAt, now);
 
-    const existing = await env.DB
-      .prepare('SELECT updated_at FROM ratings WHERE user_id = ? AND game_id = ?')
-      .bind(userId, gameId)
-      .first();
-    if (!existing) {
+    if (!existingIds.has(gameId) && !seen.has(gameId)) {
       if (existingCount + newRows >= USER_RATINGS_CAP) {
         rejected.push({ gameId, reason: 'user_cap' });
         continue;
       }
       newRows++;
     }
+    seen.add(gameId);
 
     const applied = await applyRecord(
       env.DB,
@@ -250,7 +284,10 @@ export async function handlePostRatings(request, env, now, auth) {
     accepted++;
   }
 
-  return json({ accepted, rejected, stale }, request, env, 200);
+  // serverNow lets the client anchor its push clock reconciliation on the
+  // server's exact receive time instead of falling back to the one-second HTTP
+  // Date header (background/sync.js pushServerClock prefers this field).
+  return json({ accepted, rejected, stale, serverNow: now }, request, env, 200);
 }
 
 export async function handleDeleteRating(request, env, now, auth, params) {
@@ -297,5 +334,14 @@ export async function handleDeleteRating(request, env, now, auth, params) {
   const applied = await applyRecord(env.DB, userId, gameId, 0, clamped, deviceId, now);
   const stars = applied.outcome === 'written' ? 0 : (applied.stars ?? null);
 
-  return json({ ok: true, gameId, stars }, request, env, 200);
+  // tombstoneWon tells the caller whether the delete actually took: a tombstone
+  // that loses LWW (or lands behind a newer row) leaves the surviving value in
+  // `stars` and reports false here, so the response never claims a clear that
+  // did not stick.
+  return json(
+    { ok: true, gameId, stars, tombstoneWon: applied.outcome === 'written' },
+    request,
+    env,
+    200,
+  );
 }

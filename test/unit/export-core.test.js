@@ -436,3 +436,29 @@ test('v1 file normalizes to a single-group wrapper keeping version 1', () => {
   assert.equal(r.value.accounts[0].account, null);
   assert.equal(r.value.accounts[0].ratings.length, 1);
 });
+
+test('v2: an empty group warns instead of passing silently', () => {
+  const r = core.validate(grouped({ accounts: [
+    { account: 'Alice', userId: 1, publicId: null, ratings: [rating({ gameId: '1' })] },
+    { account: 'Bob', userId: 2, publicId: null, ratings: [] }
+  ] }));
+  assert.equal(r.ok, true);
+  assert.ok(r.warnings.some((w) => /accounts\[1\] has no ratings/.test(w)), JSON.stringify(r.warnings));
+});
+
+test('v2: a duplicate non-null account label hard-fails', () => {
+  const r = core.validate(grouped({ accounts: [
+    { account: 'Alice', userId: 1, publicId: null, ratings: [rating({ gameId: '1' })] },
+    { account: 'Alice', userId: 2, publicId: null, ratings: [rating({ gameId: '2' })] }
+  ] }));
+  assert.equal(r.ok, false);
+  assert.match(r.error, /duplicate account Alice/);
+});
+
+test('v2: repeated null (unscoped) account labels are allowed', () => {
+  const r = core.validate(grouped({ accounts: [
+    { account: null, userId: 1, publicId: null, ratings: [rating({ gameId: '1' })] },
+    { account: null, userId: 2, publicId: null, ratings: [rating({ gameId: '2' })] }
+  ] }));
+  assert.equal(r.ok, true);
+});

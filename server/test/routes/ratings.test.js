@@ -12,6 +12,7 @@ import {
   adminReset,
   resetRateCounters,
 } from './helpers/client.js';
+import { lwwWins } from '../../src/lww.js';
 
 beforeEach(async () => {
   await adminReset();
@@ -277,7 +278,12 @@ describe('tombstones', () => {
       keyPair: bound.keyPair,
     });
     expect(del.status).toBe(200);
-    expect(await del.json()).toEqual({ ok: true, gameId: '801', stars: 0 });
+    expect(await del.json()).toEqual({
+      ok: true,
+      gameId: '801',
+      stars: 0,
+      tombstoneWon: true,
+    });
 
     // The row still exists, with stars 0.
     const row = await storedRow(bound.userId, '801');
@@ -319,16 +325,86 @@ describe('tombstones', () => {
   });
 });
 
+describe('SQL LWW agrees with lwwWins', () => {
+  // The production decision lives in the conditional upsert's WHERE; lwwWins
+  // is the reference implementation the units exercise. These cases assert the
+  // two agree on older/newer/tie/equal-pair so a change to one cannot split
+  // the decision from the write (server audit F1).
+  it('newer wins, older loses, tie goes to the greater device id', async () => {
+    const username = nextUsername('ratings');
+    const bound = await bindDevice({ username });
+    expect(bound.verifyResponse.status).toBe(200);
+    const second = await bindDevice({ username });
+    expect(second.verifyResponse.status).toBe(200);
+
+    const base = Date.now() - 10_000;
+    await pushRatings(bound, [{ gameId: '950', stars: 2, updatedAt: base }]);
+
+    const devices = [bound.deviceId, second.deviceId].sort();
+    const hi = devices[1];
+    const hiBound = hi === bound.deviceId ? bound : second;
+    const loBound = hi === bound.deviceId ? second : bound;
+
+    // Older loses.
+    let before = await storedRow(bound.userId, '950');
+    let expected = lwwWins(
+      { updatedAt: base - 5000, deviceId: loBound.deviceId },
+      { updatedAt: before.updated_at, deviceId: before.device_id },
+    );
+    await pushRatings(loBound, [{ gameId: '950', stars: 1, updatedAt: base - 5000 }]);
+    let after = await storedRow(bound.userId, '950');
+    expect(expected).toBe(false);
+    expect(after.device_id).toBe(before.device_id);
+    expect(after.updated_at).toBe(before.updated_at);
+
+    // Newer wins.
+    before = after;
+    expected = lwwWins(
+      { updatedAt: base + 5000, deviceId: hiBound.deviceId },
+      { updatedAt: before.updated_at, deviceId: before.device_id },
+    );
+    await pushRatings(hiBound, [{ gameId: '950', stars: 3, updatedAt: base + 5000 }]);
+    after = await storedRow(bound.userId, '950');
+    expect(expected).toBe(true);
+    expect(after.device_id).toBe(hiBound.deviceId);
+    expect(after.updated_at).toBe(base + 5000);
+
+    // Tie: the lexicographically greater device id wins.
+    before = after;
+    expected = lwwWins(
+      { updatedAt: before.updated_at, deviceId: loBound.deviceId },
+      { updatedAt: before.updated_at, deviceId: before.device_id },
+    );
+    await pushRatings(loBound, [{ gameId: '950', stars: 4, updatedAt: before.updated_at }]);
+    after = await storedRow(bound.userId, '950');
+    expect(expected).toBe(false);
+    expect(after.device_id).toBe(hiBound.deviceId);
+
+    // Equal pair (same device, same stamp) is a no-op.
+    before = after;
+    expected = lwwWins(
+      { updatedAt: before.updated_at, deviceId: hiBound.deviceId },
+      { updatedAt: before.updated_at, deviceId: before.device_id },
+    );
+    await pushRatings(hiBound, [{ gameId: '950', stars: 5, updatedAt: before.updated_at }]);
+    after = await storedRow(bound.userId, '950');
+    expect(expected).toBe(false);
+    expect(after.device_id).toBe(hiBound.deviceId);
+    expect(after.updated_at).toBe(before.updated_at);
+  });
+});
+
 describe('pull semantics: since, cursor, caps', () => {
   it('since= filters on server receive time, so a skewed peer clock cannot hide a row', async () => {
     const bound = await makeUser();
     const now = Date.now();
-    // Two rows with extreme client stamps but known server receive times.
+    // Two rows with extreme client stamps but known server receive times, plus
+    // one inside the since-overlap window.
     await testEnv.DB.prepare(
       `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
        VALUES (?, '901', 1, ?, ?, 'seed')`,
     )
-      .bind(bound.userId, now + 86_400_000, now - 5000) // future stamp, received before the window
+      .bind(bound.userId, now + 86_400_000, now - 70_000) // future stamp, received before the overlap window
       .run();
     await testEnv.DB.prepare(
       `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
@@ -336,15 +412,22 @@ describe('pull semantics: since, cursor, caps', () => {
     )
       .bind(bound.userId, now - 86_400_000, now - 500) // old stamp, received inside the window
       .run();
+    await testEnv.DB.prepare(
+      `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
+       VALUES (?, '904', 4, ?, ?, 'seed')`,
+    )
+      .bind(bound.userId, now - 60_000, now - 30_000) // received before since but inside the overlap window
+      .run();
     await pushRatings(bound, [{ gameId: '903', stars: 3, updatedAt: now - 1000 }]);
 
     const mid = now - 1500;
     const res = await pullRatings(bound, `?since=${mid}`);
     const data = await res.json();
-    // 901 is excluded (received before since) even though its updated_at is
-    // newer; 902 is included (received after since) even though its
-    // updated_at is older.
-    expect(data.ratings.map((r) => r.gameId)).toEqual(['902', '903']);
+    // 901 is excluded (received before the overlap window) even though its
+    // updated_at is newer; 902 is included (received after since) even though
+    // its updated_at is older; 904 is included because the overlap window
+    // re-delivers rows received just before since (concurrent-push race).
+    expect(data.ratings.map((r) => r.gameId)).toEqual(['902', '903', '904']);
     // serverNow lets the client anchor the next since= on server time.
     expect(data.serverNow).toBeGreaterThanOrEqual(now);
     expect(data.serverNow).toBeLessThanOrEqual(Date.now());
