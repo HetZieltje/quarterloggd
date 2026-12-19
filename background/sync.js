@@ -694,9 +694,12 @@
       // Provenance is stamped in EVERY mode: local-mode edits must push
       // correctly when the user later enables sync. The shared per-account
       // lock keeps this meta write + queue upsert atomic against a pull-apply.
-      // In sync mode the queue upsert runs BEFORE the meta stamp: on
-      // queue_full nothing is stamped, so a later migration/retry re-queues
-      // the game instead of skipping it forever.
+      // In sync mode the queue upsert runs BEFORE the meta stamp, but the meta
+      // stamp still lands on queue_full: the meta carries syncedAt null, which
+      // is exactly the signal requeueUnpushed uses to retry the game once the
+      // queue has room. Skipping the stamp there would strand an already-synced
+      // game (its old meta still has syncedAt > 0) so requeueUnpushed skips it
+      // forever and the older server copy wins the next pull.
       const queued = await store.withAccountLock(account, async function () {
         const settings = await store.getSettings();
         if (settings.storageMode !== 'sync') {
@@ -710,7 +713,9 @@
         }, QUEUE_CAP);
         if (!res.ok) {
           // Block-never-drop: the queue keeps its live entries; new edits are
-          // refused until a drain succeeds.
+          // refused until a drain succeeds. Stamp the meta anyway (syncedAt
+          // null) so the re-queue sweep retries this game when room frees up.
+          await store.setMeta(account, gameId, meta);
           await recordSubsystemError('queue_full', 'push');
           return false;
         }
@@ -1034,9 +1039,15 @@
               currentError !== 'queue_full' && currentError !== 'device_revoked') {
             await clearSubsystemError('pull');
           }
-          attempts.pull = 0;
         }
         if (pullFailure) await fail(pullFailure.res, pullFailure.fallback, 'pull');
+        // Reset the pull backoff only when the whole run was clean. A single
+        // successful device must not wipe the counter another device's failure
+        // is about to escalate: in legacy multi-device mode a failed device
+        // keeps pulling instead of returning inline, so the old per-device
+        // reset landed before this post-loop fail() and pinned the delay at
+        // the base interval.
+        if (!pullFailure && !pullFailed && !pullErrorRaised && !revokedAny) attempts.pull = 0;
         if (revokedAny) await refreshState();
         else if (pullFailed || pullErrorRaised) setState('error');
         else setState('idle');
@@ -1293,6 +1304,7 @@
             }
           }
           let pushedAny = false;
+          let iterRejections = false;
           for (const dev of devices) {
             if (revokedAccounts.has(dev.account)) continue;
             const q = await store.getQueue(dev.account);
@@ -1421,9 +1433,15 @@
                 }
               }
             }
-            if (!reasons.size) attempts.push = 0;
+            if (reasons.size) iterRejections = true;
             if (removed.removed > 0) pushedAny = true;
           }
+          // Reset the push backoff only when the whole iteration was clean. A
+          // single successful device must not wipe the counter another device's
+          // whole-batch failure is about to escalate (that failure returns
+          // inline after fail(), so the old per-device reset landed before it
+          // and pinned the delay at the base interval).
+          if (!iterRejections) attempts.push = 0;
           if (!pushedAny) break;
           // Dirty-flag re-drain: edits that arrived while pushing are queued.
           let remaining = false;

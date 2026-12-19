@@ -386,8 +386,10 @@ pushing -> idle | error(backoff)`.
   2 s debounce, push.
 - When local accounts resolve to the same server account, they join silently in the
   background; the newer rating wins.
-- Pull on SW start, on focus, and on a `chrome.alarms` timer every 5 min while in sync
-  mode (MV3 workers cannot hold timers; the `alarms` permission is declared);
+- Pull on SW start, on focus, and on a `chrome.alarms` timer every 1 min while in sync
+  mode (MV3 workers cannot hold timers; the `alarms` permission is declared). The
+  periodic alarm is tab-scoped (v2.8.44): armed only while a Backloggd tab is open,
+  disarmed when the last one closes, and a pull fires immediately on the first open.
   `since=lastPullAt`, full pull when retention may have expired tombstones.
 - Merge is clamped LWW on `(updatedAt, deviceId)` per 7.
 - Backoff 1 s .. 5 min with jitter; honors `Retry-After` on 429.

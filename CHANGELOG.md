@@ -2,6 +2,18 @@
 
 ### Changed
 
+- (2.8.87) Audit fixes for the sync engine. An edit you make while the sync
+  queue is full is no longer lost: the queue-full path used to skip the
+  provenance stamp, so the re-queue sweep treated the game as already pushed
+  and skipped it forever, and the next pull overwrote your new value with the
+  older server copy. Turning off "show other users" now also stops your
+  signed-in username from leaving the browser for the session-proof refresh,
+  which obeys the same consent gate as the other-user profile read. "Check
+  sync status again" now pushes the edits it re-queues instead of waiting for
+  the next alarm, and a Backloggd tab open on the www host re-reports its
+  session after an extension update. Sync backoff now escalates when one
+  device fails while another succeeds, and a storage read behind the options
+  status surfaces instead of reading as "no devices bound".
 - (2.8.86) Quarter bars now carry their quarter in the URL on every page. The
   generated quarter columns linked to the floored half-star rating view and only
   the own page re-added the quarter parameter after landing, so pressing the

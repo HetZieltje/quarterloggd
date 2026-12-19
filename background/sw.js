@@ -376,14 +376,22 @@
   async function getStatus() {
     const status = await engine.status();
     // Accounts holding local rating capture (bound or local-only) for the
-    // options delete list; additive, so older pages ignore it.
+    // options delete list; additive, so older pages ignore it. A storage read
+    // failure is recorded on the status instead of being swallowed into an
+    // empty list that reads as "no devices bound".
+    let storageError = null;
     try {
       status.accountsWithData = await store.listAccountsWithData();
-    } catch (_) {
+    } catch (err) {
       status.accountsWithData = [];
+      storageError = 'listAccountsWithData: ' + (err && err.message || err);
     }
     try { status.scopes = typeof store.listScopes === 'function' ? await store.listScopes() : []; }
-    catch (_) { status.scopes = []; }
+    catch (err) {
+      status.scopes = [];
+      storageError = 'listScopes: ' + (err && err.message || err);
+    }
+    if (storageError) status.storageError = storageError;
     return { ok: true, status: status };
   }
 
@@ -393,6 +401,10 @@
     // unbound all skip safely), so "Last synced" and the ratings reflect the
     // server; then return the fresh status exactly like qs2_getStatus does.
     try { await engine.pull(); } catch (_) { /* pull failures surface via status.lastError */ }
+    // The pull can re-queue local-newer edits without scheduling a push
+    // (mergeRecord queues them under the account lock only); kick the drain so
+    // those edits actually go out, matching what bgd_qs2_pullnow does.
+    engine.scheduleDrain(0);
     return await getStatus();
   }
 
@@ -1221,6 +1233,10 @@
     if (!username || !SESSION_USERNAME_RE.test(username)) return;
     try {
       const settings = await store.getSettings();
+      // The proof refresh is the same anonymous profile read getProfileRatings
+      // issues, so it obeys the same consent gate: with showOthers off the
+      // username must not leave the browser here either.
+      if (!settings.showOthers) return;
       const res = await http(settings.serverUrl, '/v1/users/' + encodeURIComponent(username) + '/ratings', { method: 'GET' });
       if (!res || res.status === 404 || !res.ok) return;
       const userId = res.json && Number(res.json.userId);
@@ -1475,7 +1491,9 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
   async function refreshSessionFromOpenTabs() {
     if (!chrome.tabs || !chrome.scripting) return;
     let tabs = [];
-    try { tabs = await chrome.tabs.query({ url: 'https://backloggd.com/*' }); }
+    // Both apex and www serve the site; querying only the apex would miss a
+    // www tab's orphaned content script after an extension update.
+    try { tabs = await chrome.tabs.query({ url: ['https://backloggd.com/*', 'https://www.backloggd.com/*'] }); }
     catch (_) { return; }
     for (const tab of tabs) {
       if (typeof tab.id !== 'number') continue;
