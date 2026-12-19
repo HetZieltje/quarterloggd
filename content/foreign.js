@@ -405,6 +405,30 @@
       }
     }, 50);
   }
+
+  // A re-rate writes a new self value to chrome.storage.local while this
+  // document is open, but the tri-state self cache would keep serving the old
+  // value until a navigation clears it. Watch the stars keys and drop the
+  // changed game from the cache so the next review pass re-reads it and the
+  // bounded retry repaints the row at once. The own-profile surface already
+  // refreshes its own rows from the same event; this closes the review path.
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+        let dropped = false;
+        for (const key of Object.keys(changes || {})) {
+          if (key.indexOf('bgd_qs_stars_') !== 0) continue;
+          const gid = key.split('_').pop();
+          if (!GAME_ID_RE.test(gid)) continue;
+          reviewSelfCache.delete(gid);
+          reviewSelfPending.delete(gid);
+          dropped = true;
+        }
+        if (dropped) scheduleReviewRetry(true);
+      });
+    }
+  } catch (_) { /* dead context: no storage listener this page */ }
   function renderRows() {
     cancelScheduledRender();
     doRenderRows(RENDER_ALL);

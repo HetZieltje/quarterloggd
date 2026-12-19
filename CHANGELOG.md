@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.78) Re-rating a game while sitting on its page now repaints the review
+  card at once instead of staying stale until you navigate away and back. The
+  tri-state self cache served the old value after a re-rate wrote a new one to
+  local storage, because the review path never watched storage changes. The
+  review path now subscribes to chrome.storage.onChanged, drops the changed
+  game from the self cache and re-runs the bounded review retry, so the row
+  repaints from the new value immediately.
 - (2.8.77) The review quarter-star implementation was reimplemented so the
   signed-in user's own review card shows the exact quarter fill on the game
   page in every case. The shared mutation classifiers early-returned on a game
