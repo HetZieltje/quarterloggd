@@ -7,9 +7,13 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-const BG = [32, 34, 45];
-const STAR = [224, 92, 92];
-const DIM_RATIO = 0.16;
+const BG = [32, 34, 45];      // rounded-square navy
+const FILL = [233, 30, 99];   // the quarter fill pink
+const DIM = [61, 66, 81];     // the unfilled star slate
+// The quarter fill stops exactly on the star's upper elbow, the same constant
+// the extension's clip-path uses (geometry.js STAR_ELBOW_UNITS.left over
+// STAR_ADVANCE_UNITS), so the logo's proportions match the product's fill.
+const ELBOW_FRAC = 558 / 1664;
 
 const crcTable = (() => {
   const t = new Uint32Array(256);
@@ -72,11 +76,10 @@ function inRoundRect(x, y, size, r) {
   const cy = Math.min(Math.max(y, r), size - r);
   return (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
 }
-function draw(size) {
+function draw(size, round) {
   const SS = size <= 16 ? 8 : 4;
   const margin = size * 0.12;
   const box = size - 2 * margin;
-  const dim = size <= 16 ? 0.40 : DIM_RATIO;
   const rr = size * 0.19;
   const out = Buffer.alloc(size * size * 4);
   for (let y = 0; y < size; y++) {
@@ -86,19 +89,16 @@ function draw(size) {
         for (let sx = 0; sx < SS; sx++) {
           const px = x + (sx + 0.5) / SS;
           const py = y + (sy + 0.5) / SS;
-          if (!inRoundRect(px, py, size, rr)) continue;
+          if (round && !inRoundRect(px, py, size, rr)) continue;
           let cr = BG[0], cg = BG[1], cb = BG[2];
           const u = (px - margin) / box;
           const v = (py - margin) / box;
           const cov = (u >= 0 && u <= 1 && v >= 0 && v <= 1) ? maskAt(u, v) : 0;
           if (cov > 0) {
-            const k = u < 0.25 ? 1 : dim;
-            const sr = BG[0] * (1 - k) + STAR[0] * k;
-            const sg = BG[1] * (1 - k) + STAR[1] * k;
-            const sb = BG[2] * (1 - k) + STAR[2] * k;
-            cr = cr * (1 - cov) + sr * cov;
-            cg = cg * (1 - cov) + sg * cov;
-            cb = cb * (1 - cov) + sb * cov;
+            const base = u < ELBOW_FRAC ? FILL : DIM;
+            cr = cr * (1 - cov) + base[0] * cov;
+            cg = cg * (1 - cov) + base[1] * cov;
+            cb = cb * (1 - cov) + base[2] * cov;
           }
           r += cr; g += cg; b += cb; a += 255;
         }
@@ -137,7 +137,12 @@ iconSizes.sort((a, b) => a - b);
 const dest = path.join(__dirname, '..', 'icons');
 fs.mkdirSync(dest, { recursive: true });
 for (const size of iconSizes) {
-  const png = draw(size);
+  const png = draw(size, true);
   fs.writeFileSync(path.join(dest, `icon${size}.png`), png);
   console.log(`icons/icon${size}.png  ${png.length} bytes`);
 }
+// Full-bleed square logo (the store / social asset), same proportions as the
+// icons but without the rounded-corner mask.
+const logoPng = draw(512, false);
+fs.writeFileSync(path.join(__dirname, 'quarterloggd-logo-512.png'), logoPng);
+console.log(`dev/quarterloggd-logo-512.png  ${logoPng.length} bytes`);

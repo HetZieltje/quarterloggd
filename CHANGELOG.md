@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.79) New logo. The icons and the store logo now clip the quarter fill at
+  the star's upper elbow (558/1664 of the star box, the same constant the
+  extension's clip-path uses) in the pink/slate/navy palette, instead of the
+  old wedge at a flat 25% boundary, so the logo's proportions match the
+  product's actual quarter fill. A full-bleed 512px logo is added for the
+  store and social assets.
 - (2.8.78) Re-rating a game while sitting on its page now repaints the review
   card at once instead of staying stale until you navigate away and back. The
   tri-state self cache served the old value after a re-rate wrote a new one to
