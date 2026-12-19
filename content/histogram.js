@@ -73,7 +73,15 @@
   function quarterHref(href, qi) {
     const v = qi / 4;
     const bin = Math.max(1, Math.min(10, Math.floor(v * 2)));
-    return href.replace(/rating:\d+/, 'rating:' + bin);
+    let out = href.replace(/rating:\d+/, 'rating:' + bin);
+    // A quarter that is not a half star carries its exact value in the URL, so
+    // the rating view it lands on narrows to that quarter: both filter refines
+    // read ?qs, and the foreign columns navigate through this href because
+    // renderGraph passes no click intent. Without it the foreign quarter bar
+    // landed on the floored half bin with no quarter parameter (user report:
+    // pressing the 4.75 bar on a friend's page added nothing to the URL).
+    if (qi % 2 === 1) out += (out.indexOf('?') >= 0 ? '&' : '?') + 'qs=' + v;
+    return out;
   }
 
   // Native-column tooltip. The site attaches one tippy instance per ORIGINAL

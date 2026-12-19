@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.86) Quarter bars now carry their quarter in the URL on every page. The
+  generated quarter columns linked to the floored half-star rating view and only
+  the own page re-added the quarter parameter after landing, so pressing the
+  4.75 bar on a friend's page dropped you in the 4.5 view with nothing in the
+  address bar. A quarter column that is not a half star now appends ?qs to its
+  link, so any click lands on the exact quarter view and the foreign collection
+  narrows to the games really sitting at that quarter.
 - (2.8.85) The personal ratings histogram now counts your own ratings even
   when the site's chart lags behind. The site caches its histogram server-side,
   so minutes after rating a second game at 5 stars its column still showed the
