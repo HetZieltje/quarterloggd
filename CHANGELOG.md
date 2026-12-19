@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.83) The connect flow now remembers where you left it. Reopening the
+  popup mid-setup (after clicking off to create the public list) resumes the
+  code step instead of snapping back to the storage-mode page, and switching
+  to Local and back to Cloud no longer discards the code and restarts the
+  flow. Only "Use a different account" discards a code.
 - (2.8.82) A profile read the worker did not answer is retried instead of giving
   up on the first failure. An MV3 worker is killed mid-read or is still
   cold-starting often enough that the first round trip frequently comes back

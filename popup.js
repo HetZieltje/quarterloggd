@@ -101,9 +101,10 @@
     // any status refresh has reported the stored challenge.
     pendingExpiresAt: 0,
     // True while the user is in the connect wizard in this popup lifetime
-    // (an explicit Cloud click). A stored pending challenge does NOT reopen
-    // the wizard: the popup opens on the selected mode, and clicking Cloud
-    // resumes the stored challenge. An explicit Local click clears it.
+    // (an explicit Cloud click). A stored pending challenge still reopens the
+    // wizard on a reopened popup: render falls through to showWizard for a
+    // signed-in unbound Cloud session, so the flow resumes where it left off
+    // instead of snapping back to the storage-mode page.
     wizardOpen: false,
     // Tokens the user explicitly discarded (Use a different account): a later
     // status refresh must not adopt the stored-but-abandoned challenge back.
@@ -752,13 +753,6 @@
         els.statusSub.classList.add('hidden');
       }
       els.disconnect.classList.remove('hidden');
-    } else if (mode === 'cloud' && namedUnboundSession() &&
-        state.pendingToken && !isDiscarded(state.pendingToken) && !state.wizardOpen) {
-      els.main.classList.remove('hidden');
-      els.wizard.classList.add('hidden');
-      els.status.textContent = 'Not syncing yet.';
-      if (els.statusSub) { els.statusSub.textContent = ''; els.statusSub.classList.add('hidden'); }
-      els.disconnect.classList.add('hidden');
     } else if (mode === 'local' && !state.wizardOpen) {
       els.main.classList.remove('hidden');
       els.wizard.classList.add('hidden');
@@ -897,11 +891,12 @@
       return;
     }
     if (mode === 'local') {
-      // An explicit Local click abandons the connect attempt: discard the
-      // token so a later Cloud click (or status refresh) cannot resume it,
-      // and paint the Local surface before the settings round-trip.
+      // An explicit Local click paints the Local surface before the settings
+      // round-trip. It deliberately does NOT discard the stored challenge: the
+      // code lives in the service worker until it verifies, expires, or is
+      // replaced, so switching back to Cloud resumes the same code instead of
+      // restarting the flow. Only "Use a different account" discards one.
       state.wizardOpen = false;
-      if (state.pendingToken) state.discarded[state.pendingToken] = true;
       state.pendingToken = null;
       state.pendingUsername = null;
       state.pendingExpiresAt = 0;
