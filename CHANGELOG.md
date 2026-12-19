@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.82) A profile read the worker did not answer is retried instead of giving
+  up on the first failure. An MV3 worker is killed mid-read or is still
+  cold-starting often enough that the first round trip frequently comes back
+  empty, and the page logged "profile read failed ... null" and kept the native
+  render. requestRatings now retries the round trip up to twice, waking the
+  worker so the read lands and the quarter stars render.
 - (2.8.81) Browsing no longer reads itself into a throttle. The service worker's
   profile cache and username-to-id hints now mirror into chrome.storage.session,
   so an MV3 worker restart answers from the cache instead of re-issuing a network

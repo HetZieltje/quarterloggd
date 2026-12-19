@@ -183,8 +183,13 @@
   }
 
   // One SW round trip. Every failure mode (no worker, lastError, malformed
-  // response) resolves to null so the caller can leave the page at the native render.
-  function requestRatings(username) {
+  // response) resolves to null so the caller can leave the page at the native
+  // render. An MV3 worker is killed mid-read or is still cold-starting often
+  // enough that a dead port or a slow first answer is the norm, not the
+  // exception, so a failure is retried before the page gives up: each retry is
+  // a fresh round trip that wakes the worker and lets it answer.
+  function requestRatings(username, attempt) {
+    attempt = attempt || 0;
     return new Promise(resolve => {
       let settled = false;
       let timeout = null;
@@ -194,13 +199,24 @@
         if (timeout) clearTimeout(timeout);
         resolve(v);
       };
-      timeout = setTimeout(() => done(null), 8000);
+      const fail = () => {
+        if (settled) return;
+        if (timeout) clearTimeout(timeout);
+        if (attempt >= 2) { done(null); return; }
+        // Short beat so a worker that was just killed can restart before the
+        // next round trip lands.
+        timeout = setTimeout(() => {
+          requestRatings(username, attempt + 1).then(done);
+        }, 250);
+      };
+      timeout = setTimeout(fail, 8000);
       try {
         chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username }, resp => {
-          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { done(null); return; }
+          if (settled) return;
+          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { fail(); return; }
           done(resp && typeof resp === 'object' ? resp : null);
         });
-      } catch (_) { done(null); }
+      } catch (_) { fail(); }
     });
   }
 
