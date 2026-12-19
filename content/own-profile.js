@@ -280,16 +280,29 @@
       if (cs.fontFamily) fontFamily = cs.fontFamily;
       if (cs.fontSize) fontSize = cs.fontSize;
     }
-    // Unchecked (base) color: computed color of an unchecked label. The modal's
-    // radios carry no star-radio class, so match any radio in the field (both
-    // callers only ever pass a confirmed rating widget).
+    // Unchecked (base) color: the field's own computed color IS the site's
+    // unchecked tone (.star-rating-field { color: var(--back-interact) }),
+    // independent of which radio is checked. The old unchecked-label read was
+    // poisoned at 5 stars: the site's `.star-rating-field input:checked ~
+    // label` rule paints EVERY label after the checked radio pink, and with
+    // the value-10 radio checked (5 stars) that radio is first in the markup,
+    // so every unchecked label read the fill pink. The clone's base glyph then
+    // rendered as full pink stars and hid the quarter clip entirely (user-
+    // reported: lowering from 5 stars never showed until a refresh, and the
+    // stale paint only cleared when the base finally read gray on a fresh
+    // load). The label read stays as a fallback for fields without the site
+    // rule.
+    if (field) {
+      const fieldColor = getComputedStyle(field).color;
+      if (fieldColor) baseColor = fieldColor;
+    }
     const fieldRadios = field ? [...field.querySelectorAll('input[type="radio"]')] : [];
     // v1.3.19 (race N1): exact attribute matching instead of interpolating ids
     // into CSS selectors (radio ids are site-controlled but the pattern is the
     // same injection class).
     const labelFor = r => r ? [...field.querySelectorAll('label')].find(l => l.htmlFor === r.id) : null;
     const unchecked = fieldRadios.find(r => !r.checked);
-    if (unchecked) {
+    if (!baseColor && unchecked) {
       const lab = labelFor(unchecked) || unchecked.nextElementSibling;
       const target = lab || label;
       if (target) baseColor = getComputedStyle(target).color;

@@ -2,6 +2,14 @@
 
 ### Changed
 
+- (2.8.84) Lowering a rating from 5 stars now shows at once. The site's own
+  stylesheet paints every star label pink from the checked radio onwards, and
+  at 5 stars the checked radio is the first one in the markup, so the color the
+  clone mirrored for empty stars came out as the fill pink. Empty stars then
+  rendered as full pink stars and hid the quarter clip, leaving the picker
+  looking stuck at 5 stars until you refreshed. The empty color is now mirrored
+  from the rating field itself, which holds the site's unchecked tone no matter
+  which star is checked.
 - (2.8.83) The connect flow now remembers where you left it. Reopening the
   popup mid-setup (after clicking off to create the public list) resumes the
   code step instead of snapping back to the storage-mode page, and switching
