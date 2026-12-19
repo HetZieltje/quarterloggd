@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.81) Browsing no longer reads itself into a throttle. The service worker's
+  profile cache and username-to-id hints now mirror into chrome.storage.session,
+  so an MV3 worker restart answers from the cache instead of re-issuing a network
+  read for every username on the page (the re-read storm that burned the
+  anonymous read budget in under a minute). The server's anonymous read tier also
+  rises to 120 reads/hour and 30 distinct usernames/hour per IP, matching the
+  signed tier, so a normal browsing minute never hits the cap.
 - (2.8.80) A throttled profile read no longer hammers the network. When the read
   tier answers 429 too_many_reads the service worker now negative-caches the
   read for the server's retry-after window and answers from cache inside it, so

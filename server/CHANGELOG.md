@@ -3,6 +3,12 @@
 Releases of the `qs-sync-server` package in this directory. The root
 `CHANGELOG.md` covers the extension and cross-cutting releases.
 
+## 2.8.1
+
+- Raise the anonymous read tier to 120 reads/hour and 30 distinct usernames/hour
+  per IP, matching the signed tier, so normal browsing never hits the cap. The
+  per-IP key remains the abuse control.
+
 ## 2.8.0
 
 - Include retry wait times in rate-limit error bodies as well as the

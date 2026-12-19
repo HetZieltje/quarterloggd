@@ -2,9 +2,10 @@
 // (ARCHITECTURE.md sections 5.4, 7).
 //
 // The service-worker fetch is covered by host permissions; CORS governs
-// direct browser callers. No credentials. Strict limits: 30 reads/hour and 10
-// distinct usernames/hour per IP; signed devices get higher limits (120/hour,
-// 30 usernames/hour). Returns 404-shaped emptiness when the target is
+// direct browser callers. No credentials. Limits: 120 reads/hour and 30
+// distinct usernames/hour per IP for anonymous callers, the same budget a
+// signed device gets, so normal browsing never hits the cap. Returns
+// 404-shaped emptiness when the target is
 // unverified or has sharing off - the same shape for every denial reason so
 // nothing leaks whether a user exists unregistered or has sharing off. The
 // owner's own devices always see the full corpus regardless of share flag.

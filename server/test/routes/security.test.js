@@ -434,7 +434,7 @@ describe('security cases (section 11)', () => {
     expect(oldRow.stars).toBe(4);
   });
 
-  it('13. anonymous rate limits: 30 reads/hour and 10 distinct usernames/hour per IP', async () => {
+  it('13. anonymous rate limits: 120 reads/hour and 30 distinct usernames/hour per IP', async () => {
     const bound = await makeUser();
     const ip = '9.9.9.9';
     const now = Date.now();

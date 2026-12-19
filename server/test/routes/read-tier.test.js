@@ -175,7 +175,7 @@ describe('read tier semantics', () => {
 });
 
 describe('read tier rate limits', () => {
-  it('anonymous IPs get 30 reads/hour', async () => {
+  it('anonymous IPs get 120 reads/hour', async () => {
     const bound = await sharerWithRating();
     const ip = '6.6.6.6';
     const now = Date.now();
@@ -192,7 +192,7 @@ describe('read tier rate limits', () => {
     const atLimit = await anonRead(bound.username.toLowerCase(), '', {
       'cf-connecting-ip': ip,
     });
-    expect(atLimit.status).toBe(200); // the 30th read still passes
+    expect(atLimit.status).toBe(200); // the limit-th read still passes
 
     const over = await anonRead(bound.username.toLowerCase(), '', {
       'cf-connecting-ip': ip,
@@ -203,7 +203,7 @@ describe('read tier rate limits', () => {
     expect(data.retryAfterSeconds).toBe(Number(over.headers.get('retry-after')));
   });
 
-  it('anonymous IPs get 10 distinct usernames/hour; repeats are free', async () => {
+  it('anonymous IPs get 30 distinct usernames/hour; repeats are free', async () => {
     const bound = await sharerWithRating();
     const ip = '6.6.6.7';
     const now = Date.now();

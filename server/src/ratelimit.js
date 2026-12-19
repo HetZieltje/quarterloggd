@@ -11,8 +11,12 @@ export const HOUR_MS = 60 * 60 * 1000;
 export const CHALLENGE_PER_IP_PER_HOUR = 30;
 export const CHALLENGE_PER_USERNAME_PER_HOUR = 20; // retry cycles must not lock a real user out
 export const CHALLENGE_OUTSTANDING_CAP = 3; // outstanding unused challenges per username
-export const READ_ANON_PER_HOUR = 30;
-export const READ_ANON_USERNAMES_PER_HOUR = 10;
+// The anonymous read tier matches the signed tier: a normal browsing minute (a
+// few pages, each showing a dozen distinct reviewers) must never hit the cap,
+// or the extension reads itself into a 429 throttle. Per-IP bounding is the
+// abuse control, not a tight per-hour ceiling.
+export const READ_ANON_PER_HOUR = 120;
+export const READ_ANON_USERNAMES_PER_HOUR = 30;
 export const READ_SIGNED_PER_HOUR = 120;
 export const READ_SIGNED_USERNAMES_PER_HOUR = 30;
 export const DEVICE_REQUESTS_PER_HOUR = 600; // section 5.2 "per-device rate limits"

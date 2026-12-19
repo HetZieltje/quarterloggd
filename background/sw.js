@@ -145,33 +145,109 @@
 
   const PROFILE_CACHE_POSITIVE_MS = 5 * 60 * 1000;
   const PROFILE_CACHE_NEGATIVE_MS = 60 * 1000;
-  // MV3 workers are routinely killed; these caches are deliberately
-  // memory-only, bounded, and rebuilt from requests after each wake.
+  // Bounded in-memory caches, mirrored into chrome.storage.session below so a
+  // killed MV3 worker restarts warm instead of re-reading every page username.
   const PROFILE_CACHE_MAX = 200;
   const QUEUE_CAP = 5000;
   const profileCache = new Map();
 
+  // chrome.storage.session mirror. MV3 workers are killed and restarted often
+  // and the in-memory Maps above die with each restart; without a mirror every
+  // restart forces a full network re-read of every username on the page, which
+  // is what burned the anonymous read budget in under a minute. Session storage
+  // is cleared when the browser closes (the right lifetime for a cache) and the
+  // FIFO caps bound what is mirrored.
+  const PROFILE_SESSION_PREFIX = 'qs2_pcache_';
+  const PROFILE_IDS_SESSION_PREFIX = 'qs2_pids_';
+  let profileCacheHydrated = null;
+  let profileIdsHydrated = null;
+
+  function sessionAvailable() {
+    return typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session;
+  }
+
+  function sessionSet(prefix, key, value) {
+    if (!sessionAvailable()) return;
+    try {
+      const obj = {};
+      obj[prefix + key] = value;
+      const p = chrome.storage.session.set(obj);
+      if (p && p.catch) p.catch(function () {});
+    } catch (_) { /* best-effort mirror */ }
+  }
+
+  function sessionRemove(prefix, key) {
+    if (!sessionAvailable()) return;
+    try {
+      const p = chrome.storage.session.remove(prefix + key);
+      if (p && p.catch) p.catch(function () {});
+    } catch (_) { /* best-effort mirror */ }
+  }
+
+  // Read the mirrored ratings cache back into the in-memory Map once per worker
+  // lifetime. Expired entries are dropped; a key a live read already populated
+  // this lifetime is left untouched so the fresher value wins. Oldest-first so
+  // the FIFO cap evicts the oldest.
+  function hydrateProfileCache() {
+    if (profileCacheHydrated) return profileCacheHydrated;
+    profileCacheHydrated = (async function () {
+      if (!sessionAvailable()) return;
+      try {
+        const all = await chrome.storage.session.get(null);
+        const t = now();
+        const entries = [];
+        for (const k in all) {
+          if (k.indexOf(PROFILE_SESSION_PREFIX) !== 0) continue;
+          const v = all[k];
+          if (!v || typeof v !== 'object') continue;
+          if (!(t - v.at < v.ttl)) continue;
+          entries.push([k.slice(PROFILE_SESSION_PREFIX.length), v]);
+        }
+        entries.sort(function (a, b) { return a[1].at - b[1].at; });
+        for (let i = 0; i < entries.length; i++) {
+          const key = entries[i][0];
+          if (profileCache.has(key)) continue;
+          profileCache.set(key, entries[i][1]);
+          if (profileCache.size > PROFILE_CACHE_MAX) {
+            profileCache.delete(profileCache.keys().next().value);
+          }
+        }
+      } catch (_) { /* best-effort hydrate */ }
+    })();
+    return profileCacheHydrated;
+  }
+
   // FIFO-capped insert: Map iteration is insertion order, so the oldest
   // entry (cached or touched earliest) is evicted first. Re-setting an
   // existing key keeps its position - acceptable for a 5-minute TTL cache.
+  // Every insert is mirrored to session storage and every eviction un-mirrors,
+  // so a restarted worker finds the cache instead of re-reading the page.
   function cachePut(key, value) {
     profileCache.set(key, value);
+    sessionSet(PROFILE_SESSION_PREFIX, key, value);
     if (profileCache.size > PROFILE_CACHE_MAX) {
       const oldest = profileCache.keys().next().value;
       profileCache.delete(oldest);
+      sessionRemove(PROFILE_SESSION_PREFIX, oldest);
     }
   }
-  // Username-to-ID hints are memory-only and revalidated by a real request.
-  // Capped and short-lived:
-  // a renamed user frees the name for a new owner, so the mapping is only
+  // Username-to-ID hints are revalidated by a real request and mirrored to
+  // session storage so a restarted worker keeps resolving a known username to
+  // its user id (the ratings cache is keyed on that id, so losing the hint
+  // would miss the cache and force a re-read). Capped and short-lived: a
+  // renamed user frees the name for a new owner, so the mapping is only
   // trusted briefly before it is revalidated by a real request.
   const PROFILE_IDS_MAX = PROFILE_CACHE_MAX;
   const PROFILE_ID_TTL_MS = 60 * 1000;
   const profileIds = new Map();
   function rememberProfileId(key, id) {
-    profileIds.set(key, { id: id, at: now() });
+    const entry = { id: id, at: now() };
+    profileIds.set(key, entry);
+    sessionSet(PROFILE_IDS_SESSION_PREFIX, key, entry);
     if (profileIds.size > PROFILE_IDS_MAX) {
-      profileIds.delete(profileIds.keys().next().value);
+      const oldest = profileIds.keys().next().value;
+      profileIds.delete(oldest);
+      sessionRemove(PROFILE_IDS_SESSION_PREFIX, oldest);
     }
   }
   function trustedProfileId(key) {
@@ -179,6 +255,37 @@
     if (!entry || now() - entry.at >= PROFILE_ID_TTL_MS) return null;
     return entry.id;
   }
+
+  // Read the mirrored username-to-id hints back into the in-memory Map once per
+  // worker lifetime, dropping expired hints.
+  function hydrateProfileIds() {
+    if (profileIdsHydrated) return profileIdsHydrated;
+    profileIdsHydrated = (async function () {
+      if (!sessionAvailable()) return;
+      try {
+        const all = await chrome.storage.session.get(null);
+        const t = now();
+        for (const k in all) {
+          if (k.indexOf(PROFILE_IDS_SESSION_PREFIX) !== 0) continue;
+          const v = all[k];
+          if (!v || typeof v !== 'object') continue;
+          if (!(t - v.at < PROFILE_ID_TTL_MS)) continue;
+          const key = k.slice(PROFILE_IDS_SESSION_PREFIX.length);
+          if (profileIds.has(key)) continue;
+          profileIds.set(key, { id: v.id, at: v.at });
+          if (profileIds.size > PROFILE_IDS_MAX) {
+            profileIds.delete(profileIds.keys().next().value);
+          }
+        }
+      } catch (_) { /* best-effort hydrate */ }
+    })();
+    return profileIdsHydrated;
+  }
+
+  // Kick both hydrations off as early as the worker wake allows; the profile
+  // read awaits the same memoized promises before consulting the cache.
+  hydrateProfileCache();
+  hydrateProfileIds();
 
   function http(serverUrl, path, opts) {
     return taggedFetchJson(serverUrl, path, Object.assign({ fetchImpl: fetchImpl }, opts || {}));
@@ -1015,6 +1122,10 @@
     // renamed/reused username cannot inherit somebody else's cached ratings.
     // The id mapping is only trusted briefly (PROFILE_ID_TTL_MS) because a
     // rename can hand the name to a new owner.
+    // A restarted worker hydrates its caches from session storage first, so a
+    // read answers from the cache instead of re-issuing a network round trip.
+    await hydrateProfileIds();
+    await hydrateProfileCache();
     const knownId = trustedProfileId(usernameKey);
     const lookupKey = knownId ? 'user:' + knownId : 'username:' + usernameKey;
     const cached = profileCache.get(lookupKey);
