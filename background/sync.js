@@ -968,12 +968,21 @@
           setState('pulling');
           const startedAt = now();
           const lastPull = await store.getLastPullMeta(dev.account);
+          // An empty local capture means this browser never received the batch,
+          // so ignore the watermark and pull everything the server holds; the
+          // incremental window would otherwise keep returning nothing forever.
+          let localCount = 0;
+          try {
+            const st = typeof store.listStars === 'function' ? await store.listStars(dev.account) : null;
+            localCount = st ? Object.keys(st).length : 0;
+          } catch (_) { localCount = 0; }
           // Retention compares elapsed client wall time only. `since` anchors
           // on the SERVER clock (serverNow from the previous pull): a client
           // clock ahead of the server must not advance the watermark past
           // records the server still has to deliver (the S1 bug).
           const retentionGap = !lastPull.serverAt ||
-            startedAt - lastPull.wallAt > TOMBSTONE_RETENTION_MS;
+            startedAt - lastPull.wallAt > TOMBSTONE_RETENTION_MS ||
+            localCount === 0;
           const since = retentionGap ? null : Math.max(0, lastPull.serverAt - CLOCK_SKEW_MS);
           const page = await fetchAllRatings(dev, since, epoch);
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };

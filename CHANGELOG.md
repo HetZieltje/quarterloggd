@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.101) When a bound account has an empty local capture, the pull now
+  ignores the incremental watermark and fetches everything the server holds,
+  so a browser that never received a batch stops staying empty forever. The
+  watermark still applies once the browser has ratings.
 - (2.8.100) The sync pull now covers every account bound on the browser, not
   only the one the Backloggd session is signed in as. A second account bound on
   the same browser previously never received the server's ratings because the
