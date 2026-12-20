@@ -206,7 +206,14 @@ function createFakeFetch(handler) {
   const calls = [];
   const fn = async function (url, opts) {
     const o = opts || {};
-    const call = { url: url, method: o.method || 'GET', headers: o.headers || {}, body: o.body };
+    const call = {
+      url: url,
+      method: o.method || 'GET',
+      headers: o.headers || {},
+      body: o.body,
+      credentials: o.credentials,
+      cache: o.cache,
+    };
     calls.push(call);
     const result = (await handler(call)) || {};
     const status = result.status === undefined ? 200 : result.status;

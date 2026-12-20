@@ -100,8 +100,9 @@
     ? engine.signedRequest.bind(engine)
     : null;
   function signedRequestTagged() {
+    const args = arguments;
     return Promise.resolve()
-      .then(function () { return rawSignedRequest.apply(null, arguments); })
+      .then(function () { return rawSignedRequest.apply(null, args); })
       .catch(function (err) {
         if (err && typeof err === 'object') {
           try { err.qsFetchError = true; } catch (_) {}
@@ -138,8 +139,10 @@
     return Promise.resolve(p).catch(function () { return null; });
   }
 
-  // The Backloggd origin the pre-poll reads. Anubis-free surface, no
-  // credentials: the browser cookie jar is never involved.
+  // The Backloggd origin used by the verify homepage scrape and the pre-poll
+  // reads. The pre-poll stays anonymous; the verify scrape sends the browser's
+  // backloggd.com cookies to the site itself (host_permissions) and only the
+  // page's public numeric user id is ever parsed out and sent to the sync server.
   const BACKLOGGD_ORIGIN = 'https://backloggd.com';
   const TOKEN_RE = /^BQDQS-[0-9A-HJKMNP-TV-Z]{8}$/;
 
@@ -483,20 +486,81 @@
     return { pending: pending };
   }
 
+  // Backloggd homepage scrape (verify flow): while signed in, the widget-bar
+  // button #quick-access-toggle carries the account's numeric site user id in
+  // a plain HTML user_id attribute (e.g. user_id="1121379"). The fetch runs in
+  // the worker with the browser's backloggd.com cookies (host_permissions) and
+  // only the numeric public id is ever sent to the sync server - never a cookie
+  // or session value. Signed out or button missing -> null, never a guess.
+  function validSiteUserId(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+      ? value : null;
+  }
+  function parseSiteUserIdFromHome(html) {
+    if (typeof html !== 'string' || !html) return null;
+    const tags = html.match(/<[a-z][^>]*>/gi) || [];
+    for (let i = 0; i < tags.length; i++) {
+      const tag = tags[i];
+      if (!/(?:^|\s)id\s*=\s*(?:"quick-access-toggle"|'quick-access-toggle'|quick-access-toggle(?=[\s/>]))/i.test(tag)) {
+        continue;
+      }
+      const m = /(?:^|\s)user_id\s*=\s*(?:"([^"]*)"|'([^']*)'|([0-9]+))/i.exec(tag);
+      if (!m) continue;
+      const raw = m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]);
+      if (!/^[1-9]\d{0,15}$/.test(raw)) continue;
+      const n = Number(raw);
+      if (Number.isSafeInteger(n)) return n;
+    }
+    return null;
+  }
+  // Returns {value, unavailable}: unavailable distinguishes a fetch/HTTP
+  // failure (an existing account may reuse its persisted id) from a loaded
+  // homepage whose button is absent (signed out -> field omitted).
+  async function scrapeSiteUserId() {
+    if (!fetchImpl) return { value: null, unavailable: true };
+    try {
+      const res = await fetchImpl(BACKLOGGD_ORIGIN + '/', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+      });
+      if (!res || !res.ok) return { value: null, unavailable: true };
+      const html = await res.text();
+      return { value: parseSiteUserIdFromHome(html), unavailable: false };
+    } catch (_) {
+      return { value: null, unavailable: true };
+    }
+  }
+  async function accountForUsername(username) {
+    if (!username || !store.getScopeByName) return null;
+    try {
+      const entry = await store.getScopeByName(username);
+      return entry && typeof entry.sid === 'string' && entry.sid ? entry.sid : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // The verify canonical is signed with the CHALLENGE keypair - the same
-  // proof for /v1/verify and the /v1/verify-pow pair (release 2.3.0).
-  async function signVerifyBody(token, pending) {
+  // proof for /v1/verify and the /v1/verify-pow pair (release 2.3.0). The
+  // optional siteUserId line is included only when the scrape supplied one;
+  // the PoW pair calls this without it, keeping their four-line canonical.
+  async function signVerifyBody(token, pending, siteUserId) {
     const kp = await identity.getKeypair();
     const settings = await store.getSettings();
     const serverUrl = pending.serverUrl || settings.serverUrl;
-    const canonical = identity.canonicalVerify({
+    const normalizedSiteUserId = validSiteUserId(siteUserId);
+    const canonical = identity.canonicalVerify(Object.assign({
       token: token,
       deviceId: pending.deviceId,
       serverOrigin: serverUrl,
-    });
+    }, normalizedSiteUserId !== null ? { siteUserId: normalizedSiteUserId } : {}));
     const signature = await identity.signCanonical(kp.privateKey, canonical);
+    const base = { token: token, deviceId: pending.deviceId, signature: signature };
+    if (normalizedSiteUserId !== null) base.siteUserId = normalizedSiteUserId;
     return {
-      base: { token: token, deviceId: pending.deviceId, signature: signature },
+      base: base,
       serverUrl: serverUrl,
       settings: settings,
     };
@@ -504,7 +568,7 @@
 
   // Post-bind housekeeping shared by every successful verify path: commit the
   // registry bind batch, apply the sharing preference, and arm sync.
-  async function adoptBinding(verified, pending, settings) {
+  async function adoptBinding(verified, pending, settings, siteUserId) {
     const username = verified.username;
     const userId = verified.userId;
     const publicId = verified.publicId === undefined ? null : verified.publicId;
@@ -544,6 +608,12 @@
     });
     if (claimed.error) return { ok: false, error: claimed.error };
     const account = claimed.sid;
+    const normalizedSiteUserId = validSiteUserId(siteUserId);
+    if (normalizedSiteUserId !== null) {
+      // Per-account anchor metadata: best-effort so a storage hiccup can never
+      // turn a consumed one-time verify into an apparent failure.
+      try { await store.setSiteUserId(account, normalizedSiteUserId); } catch (_) {}
+    }
     // Apply this install's sharing preference at bind time: the server
     // defaults to shared, and a user who turned sharing off before
     // connecting must not be shared until they say so. Best-effort - a
@@ -570,7 +640,18 @@
     const pending = gated.pending;
     // carrier: 'bio' (default) or 'list_title' (release 2.3.0 Read A).
     const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : undefined;
-    const signed = await signVerifyBody(token, pending);
+    // Scrape the signed-in homepage for the numeric Backloggd site user id
+    // before signing. A loaded page without the button (signed out) omits the
+    // field; only a failed fetch/HTTP read reuses an existing account's stored
+    // id, never a guess.
+    const knownAccount = await accountForUsername(pending.username);
+    const scrape = await scrapeSiteUserId();
+    let siteUserId = scrape.value;
+    if (siteUserId === null && scrape.unavailable && knownAccount) {
+      try { siteUserId = await store.getSiteUserId(knownAccount); } catch (_) { siteUserId = null; }
+    }
+    const normalizedSiteUserId = validSiteUserId(siteUserId);
+    const signed = await signVerifyBody(token, pending, normalizedSiteUserId);
     // claimNewAccount forks a genuinely fresh account server-side; forward the
     // explicit flag on every carrier that can bind so the claim retry works.
     const body = Object.assign({}, signed.base,
@@ -590,7 +671,7 @@
     };
     const username = res.json && res.json.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
-    return adoptBinding(res.json, pending, signed.settings);
+    return adoptBinding(res.json, pending, signed.settings, normalizedSiteUserId);
   }
 
   // Relayed Read B, step 1 (release 2.3.0): fetch the pinned target page,

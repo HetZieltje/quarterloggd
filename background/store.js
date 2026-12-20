@@ -29,7 +29,7 @@
     ECHO_TTL_MS, DEFAULT_SETTINGS, isLoopbackHost, isAllowedServerUrl,
     serverOriginOf, normalizeServerUrl, normalizeSettings, starsKey,
     logKey, metaKey, queueKey, invalidQueueKey, devKey,
-    migratedKey, applyKey, lastPullKey, parseStarsKey,
+    migratedKey, applyKey, lastPullKey, siteUserIdKey, parseStarsKey,
     REGISTRY_V, REUSE_MAX_AGE_MS, PROOF_READ_TTL_MS, PROOF_DEVICE_TTL_MS,
     COMBINE_GC_MS, ACTIVE_SCOPE_KEY, SCOPE_BOOT_KEY, COMBINE_PLAN_KEY,
     SCOPE_PREFIX, UID_PREFIX, PUB_PREFIX, PROOF_PREFIX,
@@ -262,6 +262,28 @@
       await set({ [devKey(account)]: record });
       return record;
     }
+    // Per-account Backloggd numeric site user id: scraped from the signed-in
+    // homepage's widget-bar button (plain public DOM id, never session
+    // material). Stored beside the other per-account identity fields; it
+    // survives rating wipes so a later verify can resend the anchor.
+    async function getSiteUserId(account) {
+      if (!account) return null;
+      const k = siteUserIdKey(account);
+      const items = await get(k);
+      return validUserId(items[k]);
+    }
+    async function setSiteUserId(account, value) {
+      if (!account) return null;
+      const v = validUserId(value);
+      if (!v) return null;
+      await set({ [siteUserIdKey(account)]: v });
+      return v;
+    }
+    function clearSiteUserId(account) {
+      if (!account) return Promise.resolve();
+      return remove(siteUserIdKey(account));
+    }
+
     // User-chosen name for the current computer's device record. Empty clears
     // it so display falls back to the account name. Current account resolves
     // via the active scope, falling back to the legacy active account.
@@ -1366,7 +1388,7 @@
         wiped = await wipeCaptureForAccount(all, account);
         // The apply marker counts as an account key for scope listing, so a
         // forgotten scope must drop it too or the row never leaves the list.
-        const removals = [lastPullKey(account), migratedKey(account), applyKey(account)];
+        const removals = [lastPullKey(account), migratedKey(account), applyKey(account), siteUserIdKey(account)];
         Object.keys(all).forEach(function (k) {
           if (k.indexOf(SCOPE_PREFIX) === 0) {
             const a = normalizeAliasEntry(all[k]);
@@ -1768,6 +1790,10 @@
             }
           });
           if (fresh[ACTIVE_SCOPE_KEY] === srcSid) batch[ACTIVE_SCOPE_KEY] = dstSid;
+          var srcSiteUserId = validUserId(fresh[siteUserIdKey(srcSid)]);
+          if (srcSiteUserId && !validUserId(fresh[siteUserIdKey(dstSid)])) {
+            batch[siteUserIdKey(dstSid)] = srcSiteUserId;
+          }
           await set(batch);
           // Copy finished: drop the source scope (re-run safe if interrupted before this).
           var removals = [queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid), devKey(srcSid)];
@@ -2098,6 +2124,9 @@
       setSharePushPending: setSharePushPending,
       getDevice: getDevice,
       setDevice: setDevice,
+      getSiteUserId: getSiteUserId,
+      setSiteUserId: setSiteUserId,
+      clearSiteUserId: clearSiteUserId,
       setDeviceName: setDeviceName,
       clearDevice: clearDevice,
       listDevices: listDevices,
@@ -2177,6 +2206,7 @@
     migratedKey: migratedKey,
     applyKey: applyKey,
     lastPullKey: lastPullKey,
+    siteUserIdKey: siteUserIdKey,
     parseStarsKey: parseStarsKey,
     REGISTRY_V: REGISTRY_V,
     REUSE_MAX_AGE_MS: REUSE_MAX_AGE_MS,

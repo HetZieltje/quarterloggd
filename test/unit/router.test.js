@@ -142,6 +142,140 @@ test('challenge -> verify binds the device record', async function () {
   );
 });
 
+async function verifyWithSiteSignature(rig, canonical, signature) {
+  const kp = await rig.identity.getKeypair();
+  const publicKey = await globalThis.crypto.subtle.importKey(
+    'jwk', kp.publicJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  return rig.QS2Identity.verifyCanonical(globalThis.crypto, publicKey, canonical, signature);
+}
+
+function postedJsonAt(rig, url) {
+  const call = rig.fetchFn.calls.find(function (c) { return c.url === url; });
+  assert.ok(call, 'expected a fetch to ' + url);
+  return JSON.parse(call.body);
+}
+
+const BACKLOGGD_HOME = 'https://backloggd.com/';
+
+test('verify scrapes the signed-in homepage and signs, sends and stores siteUserId', async function () {
+  let rig = null;
+  rig = createRig({
+    fetch: async function (call) {
+      if (call.url === BACKLOGGD_HOME) {
+        return { status: 200, body: '<!doctype html><html><body><button id="quick-access-toggle" type="button" user_id="1121379">Account</button></body></html>' };
+      }
+      if (call.url.indexOf('/v1/challenge') >= 0) {
+        return { status: 200, body: { token: 'BQDQS-TEST1234', expiresAt: rig.clock.now + 900000 } };
+      }
+      if (call.url.indexOf('/v1/verify') >= 0) {
+        return { status: 200, body: { userId: 7, username: 'TestUser', siteUserId: 1121379 } };
+      }
+      return { status: 200, body: { ratings: [], accepted: 0, rejected: 0 } };
+    },
+  });
+  const router = makeRouter(rig);
+  const challenge = await router.handle({ type: 'qs2_startChallenge', username: 'TestUser' });
+  assert.equal(challenge.ok, true);
+  const pending = await rig.store.getPending();
+  const verified = await router.handle({ type: 'qs2_verify', token: 'BQDQS-TEST1234' });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.username, 'TestUser');
+
+  const homeIdx = rig.fetchFn.calls.findIndex(function (c) { return c.url === BACKLOGGD_HOME; });
+  const verifyIdx = rig.fetchFn.calls.findIndex(function (c) { return c.url.indexOf('/v1/verify') >= 0; });
+  assert.ok(homeIdx >= 0 && verifyIdx > homeIdx, 'homepage scraped before /v1/verify');
+  const scrape = rig.fetchFn.calls[homeIdx];
+  assert.equal(scrape.method, 'GET');
+  assert.equal(scrape.credentials, 'include');
+  assert.equal(scrape.headers.accept.indexOf('text/html'), 0);
+
+  const body = postedJsonAt(rig, rig.fetchFn.calls[verifyIdx].url);
+  assert.equal(body.token, 'BQDQS-TEST1234');
+  assert.equal(body.deviceId, pending.deviceId);
+  assert.equal(body.siteUserId, 1121379);
+  const origin = rig.QS2Identity.normalizeOrigin(pending.serverUrl);
+  assert.equal(
+    await verifyWithSiteSignature(rig,
+      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n1121379\n' + origin,
+      body.signature),
+    true,
+    'signature covers the five-line canonical including siteUserId');
+  assert.equal(
+    await verifyWithSiteSignature(rig,
+      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n' + origin,
+      body.signature),
+    false,
+    'signature does not verify over the four-line form');
+  assert.equal(await rig.store.getSiteUserId(await rig.store.getActiveAccount()), 1121379);
+});
+
+test('verify omits siteUserId when the loaded homepage has no signed-in button', async function () {
+  let rig = null;
+  rig = createRig({
+    fetch: async function (call) {
+      if (call.url === BACKLOGGD_HOME) {
+        return { status: 200, body: '<html><body data-authenticated="false"><a href="/login">Sign in</a></body></html>' };
+      }
+      if (call.url.indexOf('/v1/challenge') >= 0) {
+        return { status: 200, body: { token: 'BQDQS-TEST1234', expiresAt: rig.clock.now + 900000 } };
+      }
+      if (call.url.indexOf('/v1/verify') >= 0) {
+        return { status: 200, body: { userId: 7, username: 'TestUser' } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  // A previously stored id must not be resent when the fresh page load says signed out.
+  const resolved = await rig.store.resolveScope('TestUser', { create: true });
+  await rig.store.setSiteUserId(resolved.sid, 1121379);
+  const router = makeRouter(rig);
+  const challenge = await router.handle({ type: 'qs2_startChallenge', username: 'TestUser' });
+  assert.equal(challenge.ok, true);
+  const pending = await rig.store.getPending();
+  const verified = await router.handle({ type: 'qs2_verify', token: 'BQDQS-TEST1234' });
+  assert.equal(verified.ok, true);
+
+  const body = postedJsonAt(rig, rig.fetchFn.calls.find(function (c) { return c.url.indexOf('/v1/verify') >= 0; }).url);
+  assert.equal(Object.prototype.hasOwnProperty.call(body, 'siteUserId'), false);
+  assert.equal(
+    await verifyWithSiteSignature(rig,
+      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n' +
+        rig.QS2Identity.normalizeOrigin(pending.serverUrl),
+      body.signature),
+    true);
+});
+
+test('verify reuses the stored siteUserId only when the homepage fetch fails', async function () {
+  let homeDown = false;
+  let rig = null;
+  rig = createRig({
+    fetch: async function (call) {
+      if (call.url === BACKLOGGD_HOME) {
+        if (homeDown) return { status: 503, body: 'down' };
+        return { status: 200, body: '<button id="quick-access-toggle" user_id="1121379">' };
+      }
+      if (call.url.indexOf('/v1/challenge') >= 0) {
+        return { status: 200, body: { token: 'BQDQS-TEST1234', expiresAt: rig.clock.now + 900000 } };
+      }
+      if (call.url.indexOf('/v1/verify') >= 0) {
+        return { status: 200, body: { userId: 7, username: 'TestUser', siteUserId: 1121379 } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  const router = makeRouter(rig);
+  await router.handle({ type: 'qs2_startChallenge', username: 'TestUser' });
+  const first = await router.handle({ type: 'qs2_verify', token: 'BQDQS-TEST1234' });
+  assert.equal(first.ok, true);
+  const before = rig.fetchFn.calls.filter(function (c) { return c.url.indexOf('/v1/verify') >= 0; }).length;
+  homeDown = true;
+  await router.handle({ type: 'qs2_startChallenge', username: 'TestUser' });
+  const second = await router.handle({ type: 'qs2_verify', token: 'BQDQS-TEST1234' });
+  assert.equal(second.ok, true);
+  const verifyCall = rig.fetchFn.calls.filter(function (c) { return c.url.indexOf('/v1/verify') >= 0; })[before];
+  assert.equal(JSON.parse(verifyCall.body).siteUserId, 1121379);
+});
+
 test('challenge expiry defaults to 15 minutes and verify preserves retry-after', async function () {
   const rig = createRig();
   rig.setFetch(function (call) {

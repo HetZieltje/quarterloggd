@@ -133,16 +133,30 @@
     return lines.join('\n');
   }
 
+  // A Backloggd numeric site user id: an optional positive safe integer read
+  // from the signed-in widget-bar button's user_id attribute. Anything else
+  // (missing, zero, negative, fractional, string) is treated as absent.
+  function validSiteUserId(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+      ? value
+      : null;
+  }
+
   // Verify canonical (section 5.1 step 4):
-  //   "QS-VERIFY" \n token \n deviceId \n serverOrigin
+  //   "QS-VERIFY" \n token \n deviceId \n [siteUserId \n] serverOrigin
+  // siteUserId is omitted entirely when absent so the four-line form stays
+  // byte-identical for signed-out scrapes and every caller that has none.
   function canonicalVerify(parts) {
     const p = parts || {};
-    return [
+    const lines = [
       'QS-VERIFY',
       String(p.token),
       String(p.deviceId),
-      normalizeOrigin(p.serverOrigin),
-    ].join('\n');
+    ];
+    const siteUserId = validSiteUserId(p.siteUserId);
+    if (siteUserId !== null) lines.push(String(siteUserId));
+    lines.push(normalizeOrigin(p.serverOrigin));
+    return lines.join('\n');
   }
 
   // WebCrypto ECDSA-P256-SHA256; returns base64 of the raw r||s signature.
@@ -523,6 +537,7 @@
       getKeypair: getKeypair,
       exportJwk: exportJwk,
       getKeyStorageKind: getKeyStorageKind,
+      validSiteUserId: validSiteUserId,
       canonicalRequest: function (parts) { return canonicalRequest(cryptoApi, parts); },
       canonicalVerify: canonicalVerify,
       signCanonical: function (privateKey, canonical) {
@@ -543,6 +558,7 @@
     FALLBACK_JWK_KEY: FALLBACK_JWK_KEY,
     validateUsername: validateUsername,
     normalizeOrigin: normalizeOrigin,
+    validSiteUserId: validSiteUserId,
     sha256hex: sha256hex,
     canonicalRequest: canonicalRequest,
     canonicalVerify: canonicalVerify,

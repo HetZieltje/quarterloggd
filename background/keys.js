@@ -112,6 +112,7 @@
   function migratedKey(account) { return PREFIX + 'migrated_' + account; }
   function applyKey(account) { return PREFIX + 'apply_' + account; }
   function lastPullKey(account) { return PREFIX + 'lastpull_' + account; }
+  function siteUserIdKey(account) { return PREFIX + 'siteuid_' + account; }
 
   function parseStarsKey(key) {
     if (typeof key !== 'string' || key.indexOf('bgd_qs_stars_') !== 0) return null;
@@ -252,6 +253,7 @@
       [PREFIX + 'migrated_', 'migrated'],
       [PREFIX + 'apply_', 'apply'],
       [PREFIX + 'lastpull_', 'lastpull'],
+      [PREFIX + 'siteuid_', 'siteuid'],
     ];
     for (let i = 0; i < whole.length; i++) {
       rest = restOf(whole[i][0]);
@@ -286,6 +288,7 @@
     migratedKey: migratedKey,
     applyKey: applyKey,
     lastPullKey: lastPullKey,
+    siteUserIdKey: siteUserIdKey,
     parseStarsKey: parseStarsKey,
     REGISTRY_V: REGISTRY_V,
     REUSE_MAX_AGE_MS: REUSE_MAX_AGE_MS,

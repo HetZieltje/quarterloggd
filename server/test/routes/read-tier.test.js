@@ -63,6 +63,31 @@ describe('read tier semantics', () => {
     expect(data.ratings[0]).not.toHaveProperty('deviceId');
   });
 
+  it('returns siteUserId alongside userId and publicId only when set', async () => {
+    const siteUserId = 8_877_6655;
+    const anchored = await bindDevice({ username: nextUsername('anchored'), siteUserId });
+    expect(anchored.verifyResponse.status).toBe(200);
+    const anchoredRes = await anonRead(anchored.username.toLowerCase(), '', {
+      'cf-connecting-ip': '5.5.5.61',
+    });
+    expect(anchoredRes.status).toBe(200);
+    const anchoredData = await anchoredRes.json();
+    expect(anchoredData.userId).toBe(anchored.userId);
+    expect(anchoredData.publicId).toBe(anchored.publicId);
+    expect(anchoredData.siteUserId).toBe(siteUserId);
+
+    const plain = await bindDevice({ username: nextUsername('unanchored') });
+    expect(plain.verifyResponse.status).toBe(200);
+    const plainRes = await anonRead(plain.username.toLowerCase(), '', {
+      'cf-connecting-ip': '5.5.5.62',
+    });
+    expect(plainRes.status).toBe(200);
+    const plainData = await plainRes.json();
+    expect(plainData.userId).toBe(plain.userId);
+    expect(plainData.publicId).toBe(plain.publicId);
+    expect(plainData).not.toHaveProperty('siteUserId');
+  });
+
   it('unregistered, unverified and share-off all return the same 404-shaped emptiness', async () => {
     const unregistered = nextUsername('nobody');
     const resUnregistered = await anonRead(unregistered, '', {

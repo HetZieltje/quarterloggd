@@ -110,12 +110,12 @@ export async function handleVerifyPowBegin(request, env, now) {
   const db = env.DB;
   const gate = await gateRelayed(request, env, now);
   if (gate.error) return gate.error;
-  const { ip, carrier, token, deviceId, challenge, pubkeyJwk } = gate;
+  const { ip, carrier, token, deviceId, challenge, pubkeyJwk, siteUserId } = gate;
   const usernameKey = challenge.username_key;
 
   // Device conflict pre-check before the outbound fetch (same rules, same
   // order as /v1/verify).
-  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId);
   if (!pre.ok) {
     return jsonError(pre.response.code, request, env, pre.response.status);
   }
@@ -228,7 +228,7 @@ export async function handleVerifyPowComplete(request, env, now) {
   const db = env.DB;
   const gate = await gateRelayed(request, env, now);
   if (gate.error) return gate.error;
-  const { ip, carrier, token, deviceId, challenge, pubkeyJwk, body } = gate;
+  const { ip, carrier, token, deviceId, challenge, pubkeyJwk, body, siteUserId } = gate;
   const usernameKey = challenge.username_key;
 
   // The solution to redeem.
@@ -279,7 +279,7 @@ export async function handleVerifyPowComplete(request, env, now) {
   }
 
   // Device conflict pre-check before the outbound fetches.
-  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId);
   if (!pre.ok) {
     return jsonError(pre.response.code, request, env, pre.response.status);
   }
@@ -412,5 +412,6 @@ export async function handleVerifyPowComplete(request, env, now) {
     deviceUser: pre.deviceUser,
     pubkeyJwk,
     claimNewAccount: body && body.claimNewAccount === true,
+    siteUserId,
   });
 }

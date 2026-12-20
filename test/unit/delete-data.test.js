@@ -46,7 +46,7 @@ const KEPT_PREFIXES = [
   'bgd_qs2_dev_', 'bgd_qs2_scope_', 'bgd_qs2_uid_', 'bgd_qs2_pub_',
   'bgd_qs2_proof_', 'bgd_qs2_retired_', 'bgd_qs2_merge_', 'bgd_qs2_active_scope',
   'bgd_qs2_active_account', 'bgd_qs2_session', 'bgd_qs2_pending_challenge',
-  'bgd_qs2_settings', 'bgd_qs2_lastpull_', 'bgd_qs2_migrated_',
+  'bgd_qs2_settings', 'bgd_qs2_lastpull_', 'bgd_qs2_migrated_', 'bgd_qs2_siteuid_',
   'bgd_qs2_combine_plan', 'bgd_qs2_share_push_pending',
 ];
 
@@ -75,6 +75,7 @@ async function seedKeptState(rig) {
   await rig.store.setLastError('keep_me');
   await rig.store.setLastPullMeta('Alice', 1700000000000, rig.clock.now);
   await rig.store.setMigrated('Alice');
+  await rig.store.setSiteUserId('Alice', 1121379);
 }
 
 test('listAccountsWithData enumerates bound, local-only and fork accounts', async function () {

@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.90) Each account is now anchored on its numeric Backloggd user id, so
+  one account under two names stays one account. The extension reads that id
+  from the signed-in home page and sends it when a device verifies; the server
+  keeps it as the stable identity and tracks usernames on top, so a rename
+  under the same id re-attaches the new name to the same account instead of
+  creating a second one, and two accounts can no longer claim the same id.
+  Signed requests were also dropping their arguments, which kept the share
+  toggle and signed profile lookups from reaching the server as intended; they
+  now send what they mean to send.
 - (2.8.89) The personal ratings histogram bars now show the count their filter
   returns. The site counts a rating at the half star it floors to, so the 2.5
   column held every 2.75 game too, and the histogram moved your local ratings

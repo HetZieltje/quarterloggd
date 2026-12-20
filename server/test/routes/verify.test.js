@@ -954,6 +954,164 @@ describe('POST /v1/verify', () => {
     expect((await streamed.json()).error).toBe('body_too_large');
   });
 });
+
+describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => {
+  let siteCounter = 9_000_000;
+  const nextSiteUserId = () => ++siteCounter;
+
+  it('re-attaches a new nickname to the same user row when siteUserId matches', async () => {
+    const oldName = nextUsername('anchorOld');
+    const siteUserId = nextSiteUserId();
+    const first = await bindDevice({ username: oldName, canonical: oldName, siteUserId });
+    expect(first.verifyResponse.status).toBe(200);
+    const oldRow = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(first.userId)
+      .first();
+    expect(oldRow.site_user_id).toBe(siteUserId);
+
+    const pushed = await signedFetch({
+      method: 'POST',
+      pathAndQuery: '/v1/ratings',
+      body: { ratings: [{ gameId: '9101', stars: 4.25, updatedAt: Date.now() }] },
+      deviceId: first.deviceId,
+      keyPair: first.keyPair,
+    });
+    expect(pushed.status).toBe(200);
+
+    // A different device presents the new nickname with the same site id.
+    const newName = nextUsername('anchorNew');
+    const renamed = await bindDevice({ username: newName, canonical: newName, siteUserId });
+    expect(renamed.verifyResponse.status).toBe(200);
+    expect(renamed.userId).toBe(first.userId);
+    expect(renamed.publicId).toBe(first.publicId);
+    expect(renamed.verifyData.username).toBe(newName);
+
+    const row = await testEnv.DB
+      .prepare('SELECT username, username_key, site_user_id FROM users WHERE id = ?')
+      .bind(first.userId)
+      .first();
+    expect(row.username).toBe(newName);
+    expect(row.username_key).toBe(newName.toLowerCase());
+    expect(row.site_user_id).toBe(siteUserId);
+
+    // One anchored row, no second user, old name freed, ratings preserved.
+    const anchored = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
+      .bind(siteUserId)
+      .first();
+    expect(anchored.n).toBe(1);
+    const oldHolder = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE username_key = ?')
+      .bind(oldName.toLowerCase())
+      .first();
+    expect(oldHolder.n).toBe(0);
+    const ratings = await testEnv.DB
+      .prepare('SELECT game_id FROM ratings WHERE user_id = ?')
+      .bind(first.userId)
+      .all();
+    expect(ratings.results.map((r) => r.game_id)).toEqual(['9101']);
+  });
+
+  it('re-attaches a rename even when the pinned name resolves to the new canonical', async () => {
+    const oldName = nextUsername('anchorCanonOld');
+    const siteUserId = nextSiteUserId();
+    const first = await bindDevice({ username: oldName, canonical: oldName, siteUserId });
+    expect(first.verifyResponse.status).toBe(200);
+
+    const newCanonical = nextUsername('anchorCanonNew');
+    const renamed = await bindDevice({
+      username: oldName,
+      canonical: newCanonical,
+      tokenOn: { username: oldName, canonical: newCanonical },
+      siteUserId,
+    });
+    expect(renamed.verifyResponse.status).toBe(200);
+    expect(renamed.userId).toBe(first.userId);
+    expect(renamed.verifyData.username).toBe(newCanonical);
+    const row = await testEnv.DB
+      .prepare('SELECT username, username_key FROM users WHERE id = ?')
+      .bind(first.userId)
+      .first();
+    expect(row.username).toBe(newCanonical);
+    expect(row.username_key).toBe(newCanonical.toLowerCase());
+  });
+
+  it('creates a new user row carrying a new siteUserId', async () => {
+    const username = nextUsername('anchorFresh');
+    const siteUserId = nextSiteUserId();
+    const bound = await bindDevice({ username, canonical: username, siteUserId });
+    expect(bound.verifyResponse.status).toBe(200);
+    const row = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(bound.userId)
+      .first();
+    expect(row.site_user_id).toBe(siteUserId);
+  });
+
+  it('verify without siteUserId behaves as before and leaves site_user_id NULL', async () => {
+    const username = nextUsername('anchorAbsent');
+    const bound = await bindDevice({ username, canonical: username });
+    expect(bound.verifyResponse.status).toBe(200);
+    const row = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(bound.userId)
+      .first();
+    expect(row.site_user_id).toBeNull();
+    // A same-name second device still attaches via the username-key path.
+    const second = await bindDevice({ username, canonical: username });
+    expect(second.verifyResponse.status).toBe(200);
+    expect(second.userId).toBe(bound.userId);
+  });
+
+  it('rejects a non-positive-integer siteUserId with 400 before consuming the token', async () => {
+    const badValues = [0, -1, 1.5, '1121379', null, true, 9007199254740992];
+    for (const bad of badValues) {
+      const seeded = await seedChallenge(nextUsername('anchorBad'));
+      const signed = await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair);
+      const res = await postJson('/v1/verify', { ...signed, siteUserId: bad });
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe('invalid_site_user_id');
+      const challenge = await testEnv.DB
+        .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+        .bind(seeded.token)
+        .first();
+      expect(challenge.used_at).toBeNull();
+    }
+  });
+
+  it('prevents two users from holding the same site_user_id', async () => {
+    const first = await bindDevice({ username: nextUsername('anchorUniqueA'), siteUserId: nextSiteUserId() });
+    expect(first.verifyResponse.status).toBe(200);
+    const siteUserId = (
+      await testEnv.DB.prepare('SELECT site_user_id FROM users WHERE id = ?').bind(first.userId).first()
+    ).site_user_id;
+
+    let insertErr = null;
+    try {
+      await testEnv.DB
+        .prepare(
+          'INSERT INTO users (username, username_key, public_id, site_user_id, share_enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)',
+        )
+        .bind(nextUsername('anchorUniqueB'), nextUsername('anchorUniqueBKey'), 'f'.repeat(32), siteUserId, Date.now())
+        .run();
+    } catch (err) {
+      insertErr = err;
+    }
+    expect(String(insertErr && insertErr.message)).toMatch(/UNIQUE/i);
+
+    // A verify presenting the same site id re-attaches the anchored row
+    // instead of creating a second claimant.
+    const attach = await bindDevice({ username: nextUsername('anchorUniqueC'), siteUserId });
+    expect(attach.verifyResponse.status).toBe(200);
+    expect(attach.userId).toBe(first.userId);
+    const count = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
+      .bind(siteUserId)
+      .first();
+    expect(count.n).toBe(1);
+  });
+});
 // Release 2.3.0 "two-reader verify": the list_title carrier (Read A). The
 // Anubis-free turbo list search proves ownership through a PUBLIC list titled
 // exactly the token; the href carries the owner's canonical display case.

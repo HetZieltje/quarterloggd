@@ -26,6 +26,15 @@ export function isValidDeviceId(deviceId) {
   return typeof deviceId === 'string' && DEVICE_ID_RE.test(deviceId);
 }
 
+/**
+ * Optional Backloggd numeric site user id: positive safe integer, matching the
+ * extension's validSiteUserId (background/identity.js). Absent/anything else
+ * is not a valid id; the verify gate rejects a present-but-invalid value.
+ */
+export function isValidSiteUserId(siteUserId) {
+  return typeof siteUserId === 'number' && Number.isSafeInteger(siteUserId) && siteUserId > 0;
+}
+
 export function isValidNonce(nonce) {
   return typeof nonce === 'string' && NONCE_RE.test(nonce);
 }

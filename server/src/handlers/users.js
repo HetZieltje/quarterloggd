@@ -68,7 +68,7 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
   // Target lookup by username_key. Unverified users have username_key NULL
   // and therefore never match here.
   let target = await env.DB
-    .prepare('SELECT id, public_id, share_enabled FROM users WHERE username_key = ?')
+    .prepare('SELECT id, public_id, site_user_id, share_enabled FROM users WHERE username_key = ?')
     .bind(usernameKey)
     .first();
 
@@ -79,7 +79,7 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
   // device's own row when they address themselves by a name they still carry.
   if (!target && signed) {
     const own = await env.DB
-      .prepare('SELECT id, public_id, username, username_key, share_enabled FROM users WHERE id = ?')
+      .prepare('SELECT id, public_id, site_user_id, username, username_key, share_enabled FROM users WHERE id = ?')
       .bind(auth.device.user_id)
       .first();
     if (
@@ -124,12 +124,15 @@ export async function handleUserRatings(request, env, now, auth, params, query) 
   // userId + publicId let the extension key its profile cache on the
   // resolved identity, so a renamed or reused username (including SQLite
   // rowid reuse after account deletion) cannot inherit another id's
-  // cached ratings. Deliberately absent from empty404: that shape must
-  // not leak whether a hidden/unknown user exists.
+  // cached ratings. siteUserId is included only when set so older clients
+  // and unanchored users keep the previous response shape. Deliberately
+  // absent from empty404: that shape must not leak whether a hidden/unknown
+  // user exists.
   return json(
     {
       userId: target.id,
       publicId: target.public_id || null,
+      ...(target.site_user_id != null ? { siteUserId: target.site_user_id } : {}),
       ratings: page.map((r) => ({
         gameId: r.game_id,
         stars: r.stars,

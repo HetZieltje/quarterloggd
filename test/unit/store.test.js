@@ -198,6 +198,10 @@ test('v2-keys exports the same constants and key strings the store re-exports', 
   assert.equal(QS2Keys.PENDING_KEY, QS2Store.PENDING_KEY);
   assert.equal(QS2Keys.metaKey('acct', '111'), 'bgd_qs2_meta_acct_111');
   assert.equal(QS2Keys.devKey('acct'), 'bgd_qs2_dev_acct');
+  assert.equal(QS2Keys.siteUserIdKey('acct'), 'bgd_qs2_siteuid_acct');
+  assert.equal(QS2Store.siteUserIdKey('acct'), 'bgd_qs2_siteuid_acct');
+  assert.deepEqual(QS2Keys.parseAccountKey('bgd_qs2_siteuid_acct'),
+    { family: 'siteuid', account: 'acct' });
   assert.equal(QS2Keys.invalidQueueKey('acct'), 'bgd_qs2_invalid_queue_acct');
   assert.equal(QS2Keys.retiredKey('dev1'), 'bgd_qs2_retired_dev1');
   assert.deepEqual(QS2Keys.parseAccountKey('bgd_qs2_queue_acct'),
@@ -286,6 +290,33 @@ test('pending challenge records are validated and capped at fifteen minutes', as
   await rig.seed({ [QS2Store.PENDING_KEY]: { token: 'bad', expiresAt: rig.clock.now + 1000 } });
   assert.equal(await rig.store.getPending(), null);
   assert.equal((await rig.store.get(null))[QS2Store.PENDING_KEY], undefined);
+});
+
+test('site user id is stored per account, validated, kept on wipe and dropped on forgetScope', async function () {
+  const rig = createRig();
+  assert.equal(await rig.store.getSiteUserId('Alice'), null);
+  assert.equal(await rig.store.setSiteUserId('Alice', 1121379), 1121379);
+  assert.equal(await rig.store.setSiteUserId('Bob', '42'), 42);
+  assert.equal(await rig.store.setSiteUserId('Bad', 0), null);
+  assert.equal(await rig.store.setSiteUserId('Bad', 'nope'), null);
+  assert.equal(await rig.store.setSiteUserId('', 5), null);
+  assert.equal(await rig.store.getSiteUserId('Alice'), 1121379);
+  assert.equal(await rig.store.getSiteUserId('Bad'), null);
+  assert.equal(rig.chrome.storage.local._dump()['bgd_qs2_siteuid_Alice'], 1121379);
+
+  await rig.seed({
+    'bgd_qs_stars_Alice_111': 4.5,
+    [QS2Store.lastPullKey('Alice')]: { serverAt: 900, wallAt: 800 },
+  });
+  await rig.bind('Alice', { username: 'Alice' });
+  await rig.store.deleteRatingsForAccount('Alice');
+  assert.equal(await rig.store.getSiteUserId('Alice'), 1121379, 'rating wipe keeps the identity anchor');
+
+  await rig.store.forgetScope('Alice');
+  assert.equal(await rig.store.getSiteUserId('Alice'), null, 'forgetScope drops the anchor');
+  assert.equal(await rig.store.getSiteUserId('Bob'), 42, 'other account untouched');
+  await rig.store.clearSiteUserId('Bob');
+  assert.equal(await rig.store.getSiteUserId('Bob'), null);
 });
 
 test('queue reads quarantine invalid values and return only normalized entries', async function () {

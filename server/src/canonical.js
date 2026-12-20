@@ -4,6 +4,8 @@
 // Pure logic only: WebCrypto + string handling, no worker-only APIs, so the
 // same module runs under node:test and inside workerd.
 
+import { isValidSiteUserId } from './validation.js';
+
 const encoder = new TextEncoder();
 
 /** Hex-encode a Uint8Array. */
@@ -100,15 +102,24 @@ export async function buildRequestCanonical(parts) {
 /**
  * Build the verify-signing canonical string (section 5.1 step 4):
  *
- *   verifyCanonical = "QS-VERIFY" \n token \n deviceId \n serverOrigin
+ *   verifyCanonical = "QS-VERIFY" \n token \n deviceId
+ *                     [\n siteUserId] \n serverOrigin
+ *
+ * siteUserId is the optional Backloggd numeric user id (positive safe
+ * integer). It is omitted entirely when absent or invalid, keeping the
+ * four-line form byte-identical to the original canonical and to
+ * background/identity.js canonicalVerify.
  *
  * @returns {string}
  */
-export function buildVerifyCanonical(token, deviceId, serverOrigin) {
+export function buildVerifyCanonical(token, deviceId, serverOrigin, siteUserId) {
   // Normalized like the request canonical: the client signs
   // normalizeOrigin(serverUrl), so a path-carrying QS_SERVER_ORIGIN must
   // reduce to its bare origin here too or every verify fails.
-  return ['QS-VERIFY', token, deviceId, normalizeOrigin(serverOrigin)].join('\n');
+  const lines = ['QS-VERIFY', String(token), String(deviceId)];
+  if (isValidSiteUserId(siteUserId)) lines.push(String(siteUserId));
+  lines.push(normalizeOrigin(serverOrigin));
+  return lines.join('\n');
 }
 
 function base64ToBytes(b64) {

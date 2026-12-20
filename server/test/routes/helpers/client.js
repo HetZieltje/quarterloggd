@@ -179,6 +179,8 @@ export async function signedFetch({
  *              token on a fake profile beforehand, or wants it absent)
  *   keyPair    reuse a keypair (e.g. to test wrong-key verification)
  *   claimNewAccount  send the explicit claim flag on verify (fork a new user)
+ *   siteUserId  optional Backloggd numeric site id (signed in the canonical
+ *               and sent on the body when present)
  *   expiresAt  override for seeded challenges (expiry tests)
  *   usedAt     override for seeded challenges (used-token tests)
  */
@@ -192,6 +194,7 @@ export async function bindDevice(opts) {
     token,
     keyPair,
     claimNewAccount,
+    siteUserId,
     expiresAt,
     usedAt,
   } = opts;
@@ -236,12 +239,13 @@ export async function bindDevice(opts) {
     });
   }
 
-  const verifyCanonical = buildVerifyCanonical(challengeToken, deviceId, WORKER_BASE);
+  const verifyCanonical = buildVerifyCanonical(challengeToken, deviceId, WORKER_BASE, siteUserId);
   const signature = await signCanonical(kp.privateKey, verifyCanonical);
   const verifyRes = await postJson('/v1/verify', {
     token: challengeToken,
     deviceId,
     signature,
+    ...(siteUserId != null ? { siteUserId } : {}),
     ...(claimNewAccount ? { claimNewAccount: true } : {}),
   });
   // Clone before reading so callers can still inspect the original response.
@@ -286,12 +290,14 @@ export async function seedChallenge(username, opts = {}) {
 }
 
 /** The verify-shaped signed body shared by /v1/verify and /v1/verify-pow/*. */
-export async function signVerifyBody(token, deviceId, keyPair) {
+export async function signVerifyBody(token, deviceId, keyPair, siteUserId) {
   const signature = await signCanonical(
     keyPair.privateKey,
-    buildVerifyCanonical(token, deviceId, WORKER_BASE),
+    buildVerifyCanonical(token, deviceId, WORKER_BASE, siteUserId),
   );
-  return { token, deviceId, signature };
+  const body = { token, deviceId, signature };
+  if (siteUserId != null) body.siteUserId = siteUserId;
+  return body;
 }
 
 // ---- Fake Backloggd admin API (from workerd over real HTTP) ----

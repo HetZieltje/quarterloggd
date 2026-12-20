@@ -1,11 +1,12 @@
 // POST /v1/verify (ARCHITECTURE.md section 5.1 steps 3-5, section 7).
 //
-//   { token, deviceId, signature, carrier?, claimNewAccount? }
+//   { token, deviceId, signature, carrier?, claimNewAccount?, siteUserId? }
 //     -> { userId, publicId, username }
 //
 // signature = base64(ECDSA-P256-SHA256(verifyCanonical)) where
-//   verifyCanonical = "QS-VERIFY" \n token \n deviceId \n serverOrigin
-// signed by the challenge's keypair.
+//   verifyCanonical = "QS-VERIFY" \n token \n deviceId [\n siteUserId] \n serverOrigin
+// signed by the challenge's keypair. siteUserId is the optional Backloggd
+// numeric user id; its canonical line is present only when the field is.
 //
 // carrier selects where the token is read from (release 2.3.0, "two-reader
 // verify"):
@@ -37,7 +38,7 @@
 import { json, jsonError, clientIp, MAX_UNAUTH_BODY_BYTES } from '../http.js';
 import { readJsonBody } from '../auth.js';
 import { isValidToken } from '../token.js';
-import { isValidDeviceId, isValidUsername } from '../validation.js';
+import { isValidDeviceId, isValidSiteUserId, isValidUsername } from '../validation.js';
 import { buildVerifyCanonical, bytesToHex, verifySignature } from '../canonical.js';
 import { fetchProfileForToken, fetchTurboListMatches } from '../fetcher.js';
 import {
@@ -107,16 +108,30 @@ export function deviceKeyMatches(storedPubkeyJson, challengePubkeyJwk) {
  * exception is rename recovery: the device's user is unverified (username_key
  * NULL) and the challenge name is free, so it is re-attached after the token
  * check in finalizeBinding. Runs BEFORE any outbound fetch.
+ *
+ * When a valid siteUserId is present and matches a user row, that row is the
+ * stable anchor: any device may present it and the name is re-attached to it,
+ * unless the challenge name is currently held by a DIFFERENT active user
+ * (squat guard -> username_taken). A new siteUserId keeps the existing
+ * precheck rules and additionally rejects an active holder with a different
+ * site_user_id.
  */
-export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
+export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId) {
+  const siteId = siteUserId == null ? null : siteUserId;
   const existingDevice = await db
     .prepare('SELECT id, user_id, pubkey_jwk, revoked_at FROM devices WHERE device_id = ?')
     .bind(deviceId)
     .first();
   const existingUser = await db
-    .prepare('SELECT id, username, username_key, public_id FROM users WHERE username_key = ?')
+    .prepare('SELECT id, username, username_key, public_id, site_user_id FROM users WHERE username_key = ?')
     .bind(usernameKey)
     .first();
+  const siteUser = siteId == null
+    ? null
+    : await db
+        .prepare('SELECT id, username, username_key, public_id, site_user_id FROM users WHERE site_user_id = ?')
+        .bind(siteId)
+        .first();
   let deviceUser = null;
   if (existingDevice) {
     // device_id is not a secret (the read tier exposes it as provenance), so
@@ -130,9 +145,21 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
       return { ok: false, response: { code: 'device_key_mismatch', status: 403 } };
     }
     deviceUser = await db
-      .prepare('SELECT id, username, username_key, public_id FROM users WHERE id = ?')
+      .prepare('SELECT id, username, username_key, public_id, site_user_id FROM users WHERE id = ?')
       .bind(existingDevice.user_id)
       .first();
+  }
+
+  if (siteUser) {
+    // Matching siteUserId: re-attach to this row regardless of which device
+    // presents it. A name held by another active user stays a squat.
+    if (existingUser && existingUser.id !== siteUser.id) {
+      return { ok: false, response: { code: 'username_taken', status: 409 } };
+    }
+    return { ok: true, existingUser: siteUser, existingDevice, deviceUser, siteUser };
+  }
+
+  if (existingDevice) {
     if (existingUser) {
       if (existingDevice.user_id !== existingUser.id) {
         // A name held by another active user is a squat for an unverified
@@ -143,11 +170,23 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk) {
             : 'device_conflict';
         return { ok: false, response: { code: error, status: 409 } };
       }
+      // Same user re-verifying with a siteUserId that is already anchored to
+      // a different site id is not an upgrade.
+      if (siteId != null && existingUser.site_user_id != null && existingUser.site_user_id !== siteId) {
+        return { ok: false, response: { code: 'username_taken', status: 409 } };
+      }
     } else if (!deviceUser || deviceUser.username_key != null) {
       return { ok: false, response: { code: 'device_conflict', status: 409 } };
     }
+  } else if (
+    existingUser &&
+    siteId != null &&
+    existingUser.site_user_id != null &&
+    existingUser.site_user_id !== siteId
+  ) {
+    return { ok: false, response: { code: 'username_taken', status: 409 } };
   }
-  return { ok: true, existingUser, existingDevice, deviceUser };
+  return { ok: true, existingUser, existingDevice, deviceUser, siteUser: null };
 }
 
 /** Fresh opaque public_id: 128-bit random, 32 lowercase hex (matches 0005 backfill). */
@@ -194,10 +233,65 @@ async function recoverDeviceUser(db, request, env, usernameKey, canonicalUsernam
 }
 
 /**
+ * Re-attach a site-user row to the presenting canonical username (a rename).
+ * Guards the username_key UNIQUE constraint: a name currently held by another
+ * active row stays a 409 username_taken instead of an unhandled UNIQUE 500.
+ */
+async function renameUserRow(db, request, env, userId, canonicalUsername, newUsernameKey) {
+  const holder = await db
+    .prepare('SELECT id FROM users WHERE username_key = ?')
+    .bind(newUsernameKey)
+    .first();
+  if (holder && holder.id !== userId) {
+    return jsonError('username_taken', request, env, 409);
+  }
+  try {
+    await db
+      .prepare('UPDATE users SET username = ?, username_key = ? WHERE id = ?')
+      .bind(canonicalUsername, newUsernameKey, userId)
+      .run();
+  } catch (err) {
+    if (/UNIQUE/i.test(String(err && err.message))) {
+      return jsonError('username_taken', request, env, 409);
+    }
+    throw err;
+  }
+  return null;
+}
+
+/**
+ * Claim a site_user_id for an existing unanchored row (legacy row with NULL
+ * site_user_id). Returns false when another row already holds the id.
+ */
+async function adoptSiteUserId(db, userId, siteUserId) {
+  try {
+    const updated = await db
+      .prepare('UPDATE users SET site_user_id = ? WHERE id = ? AND site_user_id IS NULL')
+      .bind(siteUserId, userId)
+      .run();
+    if (updated.meta && updated.meta.changes > 0) return true;
+    const row = await db
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(userId)
+      .first();
+    return Boolean(row && row.site_user_id === siteUserId);
+  } catch (err) {
+    if (/UNIQUE/i.test(String(err && err.message))) return false;
+    throw err;
+  }
+}
+
+/**
  * Verdict tail (shared with verify-pow): takes a POSITIVE verdict
  * (canonicalUsername from the fetched page) and performs the username_changed
  * check, atomic single-use consumption, rename recovery, user upsert and
  * device upsert - exactly the semantics of the original inline verify tail.
+ *
+ * siteUserId (optional, validated positive integer) is the stable Backloggd
+ * account anchor: a matching users.site_user_id re-attaches that row under the
+ * presenting canonical username (rename) from any device; a new one is stored
+ * on the newly created (or unanchored legacy) row; when absent the original
+ * username-key/device logic applies unchanged.
  */
 export async function finalizeBinding(opts) {
   const { request, env, now, db, token, usernameKey, challenge, deviceId, pubkeyJwk } = opts;
@@ -207,6 +301,7 @@ export async function finalizeBinding(opts) {
   let { existingUser, existingDevice, deviceUser } = opts;
   let { canonicalUsername } = opts;
   const claimNewAccount = opts.claimNewAccount === true;
+  const siteUserId = opts.siteUserId == null ? null : opts.siteUserId;
 
   // A canonical that is not a valid username is extractor chrome (a page
   // title mis-read as the account name), not a real rename signal: treat it
@@ -215,14 +310,35 @@ export async function finalizeBinding(opts) {
   if (canonicalUsername && !isValidUsername(canonicalUsername)) {
     canonicalUsername = null;
   }
-  // Token found. Canonical display case comes from the fetched page.
+  // Token found. Canonical display case comes from the fetched page. Only a
+  // stored user under the SAME pinned name supplies the fallback case; a
+  // siteUserId-matched row with a different current name must not turn a new
+  // nickname into a fallback to the old one.
+  const sameNameUser =
+    existingUser && existingUser.username_key === usernameKey ? existingUser : null;
   canonicalUsername =
     canonicalUsername ||
-    (existingUser && existingUser.username) ||
+    (sameNameUser && sameNameUser.username) ||
     usernameKey;
+
+  // Site-id anchor lookup: authoritative when present.
+  let siteUser = null;
+  if (siteUserId != null) {
+    siteUser = await db
+      .prepare('SELECT id, username, username_key, public_id, site_user_id FROM users WHERE site_user_id = ?')
+      .bind(siteUserId)
+      .first();
+    if (siteUser && existingUser && existingUser.id !== siteUser.id) {
+      // The pinned name belongs to another active user: squat stays a 409.
+      return jsonError('username_taken', request, env, 409);
+    }
+    if (siteUser) existingUser = siteUser;
+  }
 
   // "Resolves to a different profile": the page's canonical username differs
   // from the pinned username_key -> unverify and ask for re-verification.
+  // With a matching siteUserId the canonical name is the user's rename and is
+  // re-attached below instead of unverifying.
   const nameChanged = canonicalUsername.toLowerCase() !== usernameKey;
 
   // Atomic single-use consumption BEFORE any destructive write: consuming
@@ -242,11 +358,28 @@ export async function finalizeBinding(opts) {
   // canonical mismatch is the authoritative rename signal (the pinned URL
   // resolved to a different profile). Heuristic carriers must never pass a
   // search-hit owner here.
-  if (nameChanged) {
+  if (nameChanged && !siteUser) {
     await unverifyUsernameKey(db, usernameKey);
     return jsonError('username_changed', request, env, 409, {
       canonicalUsername,
     });
+  }
+
+  // Matching siteUserId: re-attach the anchored row under the presenting
+  // canonical username, updating username + username_key (rename), from any
+  // device. A name held by another active row stays a 409.
+  if (siteUser) {
+    const newUsernameKey = canonicalUsername.toLowerCase();
+    const renameErr = await renameUserRow(
+      db,
+      request,
+      env,
+      siteUser.id,
+      canonicalUsername,
+      newUsernameKey,
+    );
+    if (renameErr) return renameErr;
+    existingUser = { ...siteUser, username: canonicalUsername, username_key: newUsernameKey };
   }
 
   // Token proof alone attaches a brand-new device to an active user. The
@@ -260,7 +393,8 @@ export async function finalizeBinding(opts) {
   // Only an explicit
   // claimNewAccount forks a genuinely fresh account: unverify the old row
   // (its devices and corpus stay) and fall through to the new-user insert.
-  if (existingUser && !existingDevice && claimNewAccount) {
+  // A matching siteUserId always re-attaches to the anchored row instead.
+  if (!siteUser && existingUser && !existingDevice && claimNewAccount) {
     await db
       .prepare('UPDATE users SET username_key = NULL WHERE id = ? AND username_key = ?')
       .bind(existingUser.id, usernameKey)
@@ -268,13 +402,30 @@ export async function finalizeBinding(opts) {
     existingUser = null;
   }
 
+  // A new siteUserId on an existing unanchored legacy row anchors that row
+  // instead of colliding on username_key; an already-anchored row with a
+  // different site id was rejected in precheck.
+  if (siteUserId != null && !siteUser && existingUser) {
+    const adopted = await adoptSiteUserId(db, existingUser.id, siteUserId);
+    if (!adopted) return jsonError('username_taken', request, env, 409);
+    existingUser = { ...existingUser, site_user_id: siteUserId };
+  }
+
   // Rename recovery (section 5.1): the challenge name has no current holder
   // and the presenting device belongs to an unverified user (username_key
   // NULL after rename detection). Re-attach that user to the new name. The
   // conditional update loses to a concurrent squat: zero rows changed means
   // another active user took the name first -> 409 (token already consumed).
+  // Only the absent-siteUserId path uses device-based recovery; a present
+  // siteUserId groups by the site id instead.
   let recoveredUserId = null;
-  if (!existingUser && existingDevice && deviceUser && deviceUser.username_key == null) {
+  if (
+    siteUserId == null &&
+    !existingUser &&
+    existingDevice &&
+    deviceUser &&
+    deviceUser.username_key == null
+  ) {
     const rec = await recoverDeviceUser(db, request, env, usernameKey, canonicalUsername, existingDevice, deviceUser);
     if (!rec.ok) return rec.response;
     recoveredUserId = rec.userId;
@@ -297,17 +448,21 @@ export async function finalizeBinding(opts) {
     publicId = (deviceUser && deviceUser.public_id) || null;
   } else {
     publicId = newPublicId();
+    const insertUserSql =
+      siteUserId != null
+        ? 'INSERT INTO users (username, username_key, public_id, site_user_id, share_enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)'
+        : 'INSERT INTO users (username, username_key, public_id, share_enabled, created_at) VALUES (?, ?, ?, 1, ?)';
+    const insertUserParams =
+      siteUserId != null
+        ? [canonicalUsername, usernameKey, publicId, siteUserId, now]
+        : [canonicalUsername, usernameKey, publicId, now];
     try {
       if (!existingDevice) {
         // Batch user + device so a 0-device user row cannot be stranded
         // by a crash between the two inserts. The device row selects the
         // just-inserted user by public_id inside the same batch.
         const results = await db.batch([
-          db
-            .prepare(
-              'INSERT INTO users (username, username_key, public_id, share_enabled, created_at) VALUES (?, ?, ?, 1, ?)',
-            )
-            .bind(canonicalUsername, usernameKey, publicId, now),
+          db.prepare(insertUserSql).bind(...insertUserParams),
           db
             .prepare(
               'INSERT INTO devices (user_id, device_id, pubkey_jwk, name, created_at, last_seen_at, revoked_at) SELECT id, ?, ?, NULL, ?, ?, NULL FROM users WHERE public_id = ?',
@@ -327,37 +482,63 @@ export async function finalizeBinding(opts) {
         deviceInserted = true;
       } else {
         const inserted = await db
-          .prepare(
-            'INSERT INTO users (username, username_key, public_id, share_enabled, created_at) VALUES (?, ?, ?, 1, ?)',
-          )
-          .bind(canonicalUsername, usernameKey, publicId, now)
+          .prepare(insertUserSql)
+          .bind(...insertUserParams)
           .run();
         userId = inserted.meta.last_row_id;
       }
     } catch (err) {
-      // UNIQUE here is either the username_key race (the loser attaches to
-      // the winner unconditionally - token proof alone, the same policy as a
+      // UNIQUE here is either the username_key/site_user_id race (the loser
+      // attaches to the winner - token proof alone, the same policy as a
       // fresh device on an active user) or a concurrent verify that committed
       // the same device_id first: device_id is globally unique but not
       // secret, so two verifies can present the same fresh id. Re-read the
       // binding state instead of guessing which constraint fired; the batch
       // rolled back, so no user row was stranded.
       if (!/UNIQUE/i.test(String(err && err.message))) throw err;
-      const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+      const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId);
       if (!fresh.ok) {
         return jsonError(fresh.response.code, request, env, fresh.response.status);
       }
-      if (fresh.existingDevice && fresh.existingUser) {
+      if (fresh.siteUser) {
+        // A concurrent verify created/claimed the same site_user_id: the
+        // anchored row wins; re-attach it under the presenting canonical name.
+        const newUsernameKey = canonicalUsername.toLowerCase();
+        if (
+          fresh.siteUser.username_key !== newUsernameKey ||
+          fresh.siteUser.username !== canonicalUsername
+        ) {
+          const renameErr = await renameUserRow(
+            db,
+            request,
+            env,
+            fresh.siteUser.id,
+            canonicalUsername,
+            newUsernameKey,
+          );
+          if (renameErr) return renameErr;
+        }
+        userId = fresh.siteUser.id;
+        publicId = fresh.siteUser.public_id || null;
+        existingDevice = fresh.existingDevice;
+        deviceUser = fresh.deviceUser;
+        deviceInserted = false;
+      } else if (fresh.existingDevice && fresh.existingUser) {
         // Same account re-verified concurrently presenting the same
         // device_id: precheckBinding only returns ok here when the device
         // already belongs to that user, so refresh the binding like the
         // UPDATE branch below.
+        if (siteUserId != null && fresh.existingUser.site_user_id == null) {
+          const adopted = await adoptSiteUserId(db, fresh.existingUser.id, siteUserId);
+          if (!adopted) return jsonError('username_taken', request, env, 409);
+        }
         userId = fresh.existingUser.id;
         publicId = fresh.existingUser.public_id || null;
         existingDevice = fresh.existingDevice;
         deviceUser = fresh.deviceUser;
         deviceInserted = false;
       } else if (fresh.existingDevice) {
+        if (siteUserId != null) return jsonError('verify_failed', request, env, 500);
         // The device row won the race and its owner is unverified with the
         // name free - the rename-recovery state, surfaced late.
         const rec = await recoverDeviceUser(db, request, env, usernameKey, canonicalUsername, fresh.existingDevice, fresh.deviceUser);
@@ -371,10 +552,18 @@ export async function finalizeBinding(opts) {
         const winner =
           fresh.existingUser ||
           (await db
-            .prepare('SELECT id, public_id FROM users WHERE username_key = ?')
+            .prepare('SELECT id, public_id, site_user_id FROM users WHERE username_key = ?')
             .bind(usernameKey)
             .first());
         if (!winner) return jsonError('verify_failed', request, env, 500);
+        if (siteUserId != null) {
+          if (winner.site_user_id == null) {
+            const adopted = await adoptSiteUserId(db, winner.id, siteUserId);
+            if (!adopted) return jsonError('username_taken', request, env, 409);
+          } else if (winner.site_user_id !== siteUserId) {
+            return jsonError('username_taken', request, env, 409);
+          }
+        }
         userId = winner.id;
         publicId = winner.public_id || null;
         existingDevice = null;
@@ -424,6 +613,7 @@ export async function finalizeBinding(opts) {
           userId,
           publicId,
           canonicalUsername,
+          siteUserId,
         });
       }
     }
@@ -440,8 +630,8 @@ export async function finalizeBinding(opts) {
  * error after the token was consumed.
  */
 async function resolveDeviceInsertMiss(opts) {
-  const { request, env, now, db, usernameKey, deviceId, challenge, pubkeyJwk, userId, publicId, canonicalUsername } = opts;
-  const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  const { request, env, now, db, usernameKey, deviceId, challenge, pubkeyJwk, userId, publicId, canonicalUsername, siteUserId } = opts;
+  const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId);
   if (!fresh.ok) {
     return jsonError(fresh.response.code, request, env, fresh.response.status);
   }
@@ -488,6 +678,14 @@ export async function gateVerify(request, env, now, body) {
     // invalid signature is an authentication failure (401) below.
     return { error: jsonError('invalid_signature', request, env, 400) };
   }
+  // Optional siteUserId: when the field is present it must be a positive safe
+  // integer (injection guard), and its canonical line is then part of the
+  // signed string. Absent keeps the four-line canonical.
+  const hasSiteUserId = body.siteUserId !== undefined;
+  if (hasSiteUserId && !isValidSiteUserId(body.siteUserId)) {
+    return { error: jsonError('invalid_site_user_id', request, env, 400) };
+  }
+  const siteUserId = hasSiteUserId ? body.siteUserId : null;
 
   // Load the challenge row.
   const loaded = await loadFreshChallenge(db, token, now);
@@ -511,13 +709,14 @@ export async function gateVerify(request, env, now, body) {
     token,
     deviceId,
     serverOriginOf(request, env),
+    siteUserId,
   );
   const signatureOk = await verifySignature(pubkeyJwk, verifyCanonical, signature);
   if (!signatureOk) {
     return { error: jsonError('invalid_signature', request, env, 401) };
   }
 
-  return { token, deviceId, challenge, pubkeyJwk };
+  return { token, deviceId, challenge, pubkeyJwk, siteUserId };
 }
 
 /** Per-IP attempt counter, shared by both carriers and the relayed routes. */
@@ -600,12 +799,12 @@ export async function handleVerify(request, env, now) {
 
   const gated = await gateVerify(request, env, now, body);
   if (gated.error) return gated.error;
-  const { token, deviceId, challenge, pubkeyJwk } = gated;
+  const { token, deviceId, challenge, pubkeyJwk, siteUserId } = gated;
   const usernameKey = challenge.username_key;
 
   // Device conflict pre-check (before consuming the token or fetching):
   // identical rules for both carriers.
-  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk);
+  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId);
   if (!pre.ok) {
     return jsonError(pre.response.code, request, env, pre.response.status);
   }
@@ -633,6 +832,7 @@ export async function handleVerify(request, env, now) {
       deviceUser,
       pubkeyJwk,
       claimNewAccount,
+      siteUserId,
     });
   }
 
@@ -683,6 +883,7 @@ export async function handleVerify(request, env, now) {
     deviceUser,
     pubkeyJwk,
     claimNewAccount,
+    siteUserId,
   });
 }
 
@@ -696,7 +897,7 @@ export async function handleVerify(request, env, now) {
  * relayed Read B.
  */
 async function verifyListTitleCarrier(opts) {
-  const { request, env, now, db, token, deviceId, challenge, usernameKey, existingUser, existingDevice, deviceUser, pubkeyJwk, claimNewAccount } = opts;
+  const { request, env, now, db, token, deviceId, challenge, usernameKey, existingUser, existingDevice, deviceUser, pubkeyJwk, claimNewAccount, siteUserId } = opts;
 
   const read = await fetchTurboListMatches({ env, token });
 
@@ -755,5 +956,6 @@ async function verifyListTitleCarrier(opts) {
     deviceUser,
     pubkeyJwk,
     claimNewAccount,
+    siteUserId,
   });
 }

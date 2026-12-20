@@ -43,6 +43,26 @@ test('verify canonical: QS-VERIFY\\ntoken\\ndeviceId\\nserverOrigin', function (
   assert.equal(canonical, 'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nhttp://localhost:8787');
 });
 
+test('verify canonical: siteUserId adds one line before serverOrigin only when valid', function () {
+  const base = {
+    token: 'BQDQS-ABCDEFGH',
+    deviceId: 'device-1',
+    serverOrigin: 'http://localhost:8787/',
+  };
+  assert.equal(
+    QS2Identity.canonicalVerify(Object.assign({ siteUserId: 1121379 }, base)),
+    'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\n1121379\nhttp://localhost:8787',
+  );
+  // Absent / non-positive-integer values leave the four-line canonical intact.
+  [undefined, null, 0, -1, 1.5, '1121379', 'abc', NaN, Infinity].forEach(function (bad) {
+    assert.equal(
+      QS2Identity.canonicalVerify(Object.assign({ siteUserId: bad }, base)),
+      'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nhttp://localhost:8787',
+      'siteUserId=' + String(bad),
+    );
+  });
+});
+
 test('sign/verify roundtrip with ECDSA P-256', async function () {
   const pair = await QS2Identity.generateKeypair(crypto, false);
   const canonical = 'QS-VERIFY\ntoken\ndev\nhttp://localhost:8787';

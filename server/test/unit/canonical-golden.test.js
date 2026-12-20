@@ -122,3 +122,41 @@ test('verify canonical golden vectors: identical both sides for every origin sha
     assert.equal(server, golden, `server: ${label}`);
   }
 });
+
+test('verify canonical with siteUserId: one extra line before serverOrigin, identical both sides', () => {
+  const golden = [
+    'QS-VERIFY',
+    'BQDQS-TESTTOKEN',
+    'device-42',
+    '1121379',
+    'https://sync.example.com',
+  ].join('\n');
+  const client = QS2Identity.canonicalVerify({
+    token: 'BQDQS-TESTTOKEN',
+    deviceId: 'device-42',
+    siteUserId: 1121379,
+    serverOrigin: 'https://sync.example.com/path',
+  });
+  const server = buildVerifyCanonical(
+    'BQDQS-TESTTOKEN',
+    'device-42',
+    'https://sync.example.com/path',
+    1121379,
+  );
+  assert.equal(client, golden);
+  assert.equal(server, golden);
+
+  // Invalid/absent siteUserId omits the line entirely (four-line form).
+  for (const bad of [undefined, null, 0, -1, 1.5, '1121379']) {
+    const four = ['QS-VERIFY', 'BQDQS-TESTTOKEN', 'device-42', 'https://sync.example.com'].join('\n');
+    const c = QS2Identity.canonicalVerify({
+      token: 'BQDQS-TESTTOKEN',
+      deviceId: 'device-42',
+      ...(bad === undefined ? {} : { siteUserId: bad }),
+      serverOrigin: 'https://sync.example.com',
+    });
+    const s = buildVerifyCanonical('BQDQS-TESTTOKEN', 'device-42', 'https://sync.example.com', bad);
+    assert.equal(c, four, `client omits siteUserId=${String(bad)}`);
+    assert.equal(s, four, `server omits siteUserId=${String(bad)}`);
+  }
+});
