@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.98) The Computers list now asks the server for its device list inside
+  the same status call the page already uses, so the merged rows no longer
+  depend on a second message that can fail silently. A one-line summary under
+  the list says what the lookup found and how many rows were added, or the
+  error when the lookup fails. Remove on a row for another computer now works:
+  the request is signed with a local device of the same account and the local
+  binding is left alone, so removing a remote row no longer does nothing.
 - (2.8.97) The Computers list now really shows the other synced computers.
   The server lookup added in 2.8.96 read the device rows with the wrong
   field names, so every row the server returned was dropped and the list

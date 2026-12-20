@@ -64,9 +64,9 @@
  }
  function focusKey(container){var active=document.activeElement;if(!container||!active||!container.contains(active))return null;while(active&&active!==container){if(active.getAttribute&&active.getAttribute('data-focus-key'))return active.getAttribute('data-focus-key');active=active.parentNode;}return null;}
  function restoreListFocus(container,key){if(!key)return;var nodes=container.querySelectorAll('[data-focus-key]');for(var i=0;i<nodes.length;i++){if(nodes[i].getAttribute('data-focus-key')===key){nodes[i].focus();return;}}container.focus();}
- function renderDevices(devices){
-   if(!els.deviceList)return;var status=state.status||{};var signature=JSON.stringify({devices:devices,current:status.deviceId||(status.device&&status.device.deviceId)||null});if(signature===deviceListSignature)return;var focused=focusKey(els.deviceList);deviceListSignature=signature;els.deviceList.textContent='';
-   if(!devices.length){var e=document.createElement('li');e.className='muted';e.textContent='No computers set up for sync yet.';els.deviceList.appendChild(e);restoreListFocus(els.deviceList,focused);return;}
+ function renderDevices(devices,note){
+   if(!els.deviceList)return;var status=state.status||{};var signature=JSON.stringify({devices:devices,note:note||'',current:status.deviceId||(status.device&&status.device.deviceId)||null});if(signature===deviceListSignature)return;var focused=focusKey(els.deviceList);deviceListSignature=signature;els.deviceList.textContent='';
+   if(!devices.length){var e=document.createElement('li');e.className='muted';e.textContent='No computers set up for sync yet.';els.deviceList.appendChild(e);if(note){var n0=document.createElement('li');n0.className='muted';n0.textContent=note;els.deviceList.appendChild(n0);}restoreListFocus(els.deviceList,focused);return;}
    var cur=status.deviceId||(status.device&&status.device.deviceId)||null;
    devices.forEach(function(dev){
      var li=document.createElement('li');li.className='device';var info=document.createElement('div');info.className='device-info';var isCur=Boolean(dev.current||dev.currentDevice||(cur&&dev.deviceId===cur));
@@ -75,7 +75,7 @@
      info.appendChild(nm);info.appendChild(meta);li.appendChild(info);
      var btn=document.createElement('button');btn.type='button';btn.className='danger small';btn.textContent='Remove';btn.setAttribute('data-tip',isCur?'Stops this computer syncing this account. Its saved ratings stay on this computer. Try again if the server could not be reached.':'Stops that computer syncing this account. Its saved ratings stay on that computer. Try again if the server could not be reached.');btn.setAttribute('data-tip-align','right');btn.setAttribute('aria-label',(isCur?'Remove this computer from sync for ':'Remove other computer from sync for ')+acct);btn.setAttribute('data-focus-key','device:'+String(dev.deviceId||dev.id||acct));
      btn.addEventListener('click',function(){revokeDevice(dev,isCur);});li.appendChild(btn);els.deviceList.appendChild(li);
-   });restoreListFocus(els.deviceList,focused);
+   });if(note){var nl=document.createElement('li');nl.className='muted';nl.textContent=note;els.deviceList.appendChild(nl);}restoreListFocus(els.deviceList,focused);
  }
  function revokeDevice(device,isCurrent){
    if(!window.confirm(isCurrent?'Stop this computer syncing this account? Its saved ratings stay on this computer.':'Stop that computer syncing this account? Its saved ratings stay on that computer.'))return;
@@ -118,10 +118,10 @@
    send({type:'qs2_forgetScope',account:entry.sid||entry.account}).then(function(r){if(!r.ok){attentionShow(codeText(r.error,'That account could not be removed from this computer.'));return;}attentionShow('');return loadStatus();});
  }
  function loadStatus(msgType){
-   var g=++statusGen;return send({type:msgType||'qs2_getStatus'}).then(function(r){
+   var g=++statusGen;var m={type:msgType||'qs2_getStatus'};if(!msgType||msgType==='qs2_getStatus')m.withServerDevices=true;return send(m).then(function(r){
      if(g!==statusGen)return {ok:false,stale:true};
      if(!r.ok){state.status=null;state.connected=false;if(els.statusUser)els.statusUser.textContent='Not set up for sync';if(els.statusPull)els.statusPull.textContent='-';if(els.statusError)els.statusError.textContent=explainError(r.error)?explainError(r.error)[0]:'Unavailable';if(els.statusQueue)els.statusQueue.textContent='-';if(els.statusConnected)els.statusConnected.textContent='Sync status is unavailable right now.';if(els.statusSynced)els.statusSynced.textContent='';attentionShow('');retractPendingChallenge();renderDevices([]);renderAccounts();renderVisibility();return r;}
-     var status=r.status||r;state.status=status;renderStatus(status);var localDevs=Array.isArray(status.devices)?status.devices:[];send({type:'qs2_listServerDevices'}).then(function(sr){var merged=localDevs.slice();if(sr&&sr.ok&&Array.isArray(sr.devices)){sr.devices.forEach(function(sd){var have=merged.some(function(ld){return ld.deviceId===sd.deviceId;});if(!have)merged.push(sd);});}renderDevices(merged);},function(){renderDevices(localDevs);});renderAccounts();loadExportScopes();
+     var status=r.status||r;state.status=status;renderStatus(status);var localDevs=Array.isArray(status.devices)?status.devices:[];var merged=localDevs.slice();var note='';var sdev=Array.isArray(status.serverDevices)?status.serverDevices:null;if(sdev){var added=0;sdev.forEach(function(sd){var have=merged.some(function(ld){return ld.deviceId===sd.deviceId;});if(!have){merged.push(sd);added++;}});note='Server lookup found '+sdev.length+' device'+(sdev.length===1?'':'s')+' for the accounts on this computer'+(added?', '+added+' added here.':', none to add here.');if(Array.isArray(status.serverLookupErrors)&&status.serverLookupErrors.length)note+=' Some accounts said: '+status.serverLookupErrors.join('; ')+'.';}else if(status.serverLookup&&status.serverLookup!=='ok'){note='Server lookup failed: '+status.serverLookup+'.';}renderDevices(merged,note);renderAccounts();loadExportScopes();
      if(status.pending&&status.pending.token)adoptPendingChallenge(status);else retractPendingChallenge();
      return r;
    });

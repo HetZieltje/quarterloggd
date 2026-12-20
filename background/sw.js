@@ -376,8 +376,23 @@
     return { ok: true, settings: settings };
   }
 
-  async function getStatus() {
+  async function getStatus(msg) {
     const status = await engine.status();
+    // The options page can ride the status call for the server device list so
+    // the Computers list never depends on a second round trip that can fail
+    // silently. Off by default; only the options page asks for it.
+    if (msg && msg.withServerDevices) {
+      try {
+        const sr = await listServerDevices();
+        status.serverDevices = sr && sr.ok ? sr.devices : [];
+        status.serverLookup = sr && sr.ok ? 'ok' : ((sr && sr.error) || 'failed');
+        status.serverLookupErrors = sr && sr.ok ? (sr.errors || []) : [];
+      } catch (_) {
+        status.serverDevices = [];
+        status.serverLookup = 'failed';
+        status.serverLookupErrors = [];
+      }
+    }
     // Accounts holding local rating capture (bound or local-only) for the
     // options delete list; additive, so older pages ignore it. A storage read
     // failure is recorded on the status instead of being swallowed into an
@@ -1398,15 +1413,19 @@
   async function listServerDevices() {
     const devices = await store.listDevices();
     const byAccount = {};
-    devices.forEach(function (d) { if (d.account && !byAccount[d.account]) byAccount[d.account] = d; });
+    devices.forEach(function (d) { const k = d.account || d.username; if (k && !byAccount[k]) byAccount[k] = d; });
     const out = [];
     const seen = {};
+    const errors = [];
     const accounts = Object.keys(byAccount);
     for (let i = 0; i < accounts.length; i++) {
       const acct = accounts[i];
       let res = null;
       try { res = await engine.signedRequest(byAccount[acct], 'GET', '/v1/me'); } catch (_) { res = null; }
-      if (!(res && res.ok && res.json && Array.isArray(res.json.devices))) continue;
+      if (!(res && res.ok && res.json && Array.isArray(res.json.devices))) {
+        errors.push(acct + ': ' + ((res && res.json && res.json.error) || (res && res.status) || 'no_response'));
+        continue;
+      }
       // The worker returns camelCase device rows (see server/src/handlers/me.js):
       // deviceId, name, createdAt, lastSeenAt, revokedAt.
       res.json.devices.forEach(function (sd) {
@@ -1423,7 +1442,7 @@
         });
       });
     }
-    return { ok: true, devices: out };
+    return { ok: true, devices: out, accounts: accounts, errors: errors };
   }
   async function deleteCloudAccount(msg) {
     return devices && devices.deleteCloudAccount ? devices.deleteCloudAccount(msg) : { ok: false, error: 'not_bound' };
@@ -1478,7 +1497,7 @@
       switch (type) {
         case 'qs2_getSettings': return await getSettings();
         case 'qs2_setSettings': return await setSettings(msg);
-        case 'qs2_getStatus': return await getStatus();
+        case 'qs2_getStatus': return await getStatus(msg);
         case 'qs2_checkSync': return await checkSync();
         case 'bgd_qs2_session': return await sessionReport(msg, sender);
         // v2.8.51: a Backloggd page just loaded (or refreshed) and wants the

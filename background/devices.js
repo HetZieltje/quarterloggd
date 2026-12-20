@@ -115,26 +115,34 @@
       var deviceId = msg && msg.deviceId;
       if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId)) return { ok: false, error: 'invalid_device_id' };
       var devices = await store.listDevices();
-      var device = devices.find(function (x) { return x.deviceId === deviceId; }) || null;
-      if (!device) return { ok: false, error: 'not_bound' };
-      var account = device.account;
+      var local = devices.find(function (x) { return x.deviceId === deviceId; }) || null;
+      // The target can be a row the server knows but this browser does not hold
+      // locally (the Computers list merges those in). Such a row is removed by
+      // signing the DELETE with any local device of the same account; the local
+      // binding is a different device and must stay.
+      var account = local ? local.account : (msg && typeof msg.account === 'string' && msg.account ? msg.account : null);
+      var signer = local || (account ? devices.find(function (x) { return (x.account || x.username) === account; }) || null : null);
+      if (!signer) return { ok: false, error: 'not_bound' };
       var res;
-      try { res = await engine.signedRequest(device, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId)); } catch (_) { res = null; }
+      try { res = await engine.signedRequest(signer, 'DELETE', '/v1/devices/' + encodeURIComponent(deviceId)); } catch (_) { res = null; }
       if (!((res && res.ok) || alreadyDead(res))) {
         var err = apiError(res, 'revoke_failed');
         await store.setLastError(err);
         return { ok: false, error: err };
       }
-      try {
-        await store.withPendingLock(async function () {
-          await clearProofForDevice(device);
-          if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
-          else await store.clearDevice(account);
-          if ((await store.getActiveAccount()) === account) await store.setActiveAccount(null);
-        });
-      } catch (_) {
-        await store.setLastError('local_cleanup_failed');
-        return { ok: false, error: 'local_cleanup_failed' };
+      if (local) {
+        var acc = local.account;
+        try {
+          await store.withPendingLock(async function () {
+            await clearProofForDevice(local);
+            if (typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(acc);
+            else await store.clearDevice(acc);
+            if ((await store.getActiveAccount()) === acc) await store.setActiveAccount(null);
+          });
+        } catch (_) {
+          await store.setLastError('local_cleanup_failed');
+          return { ok: false, error: 'local_cleanup_failed' };
+        }
       }
       await clearRevokedError();
       await engine.refreshMode();
