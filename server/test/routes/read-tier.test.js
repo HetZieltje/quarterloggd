@@ -88,6 +88,34 @@ describe('read tier semantics', () => {
     expect(plainData).not.toHaveProperty('siteUserId');
   });
 
+  it('follows a re-anchored siteUserId to the presenting username and drops it from the released holder', async () => {
+    const siteUserId = 8_877_6656;
+    const holderName = nextUsername('readHolder');
+    const holder = await bindDevice({ username: holderName, canonical: holderName, siteUserId });
+    expect(holder.verifyResponse.status).toBe(200);
+
+    const ownerName = nextUsername('readOwner');
+    const owner = await bindDevice({ username: ownerName, canonical: ownerName, siteUserId });
+    expect(owner.verifyResponse.status).toBe(200);
+    expect(owner.userId).not.toBe(holder.userId);
+
+    const ownerRes = await anonRead(owner.username.toLowerCase(), '', {
+      'cf-connecting-ip': '5.5.5.63',
+    });
+    expect(ownerRes.status).toBe(200);
+    const ownerData = await ownerRes.json();
+    expect(ownerData.userId).toBe(owner.userId);
+    expect(ownerData.siteUserId).toBe(siteUserId);
+
+    const holderRes = await anonRead(holder.username.toLowerCase(), '', {
+      'cf-connecting-ip': '5.5.5.64',
+    });
+    expect(holderRes.status).toBe(200);
+    const holderData = await holderRes.json();
+    expect(holderData.userId).toBe(holder.userId);
+    expect(holderData).not.toHaveProperty('siteUserId');
+  });
+
   it('unregistered, unverified and share-off all return the same 404-shaped emptiness', async () => {
     const unregistered = nextUsername('nobody');
     const resUnregistered = await anonRead(unregistered, '', {

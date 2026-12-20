@@ -322,6 +322,12 @@ export async function handleVerifyPowComplete(request, env, now) {
       logRun({ phase: 'complete', carrier, outcome: 'network_error', anubisVersion: result.anubisVersion });
       return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
     }
+    if (result.reason === 'target_guard') {
+      // A redirect steered the cleared fetch away from the pinned target:
+      // retryable, distinct from an Anubis challenge failure.
+      logRun({ phase: 'complete', carrier, outcome: 'target_guard', anubisVersion: result.anubisVersion });
+      return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+    }
     if (result.reason === 'no_challenge' && result.status === 404) {
       // The cleared origin answered 404 for the pinned target: the list is
       // not public yet / the profile does not resolve. Not a rename signal.
@@ -344,7 +350,8 @@ export async function handleVerifyPowComplete(request, env, now) {
       const landed = new URL(result.finalUrl || targetUrl);
       const pinned = new URL(targetUrl);
       if (landed.host !== pinned.host || landed.pathname !== pinned.pathname) {
-        return failAnubis();
+        logRun({ phase: 'complete', carrier, outcome: 'target_guard', anubisVersion: result.anubisVersion });
+        return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
       }
       result = {
         ok: true,
@@ -353,6 +360,11 @@ export async function handleVerifyPowComplete(request, env, now) {
         finalUrl: result.finalUrl,
         anubisVersion: result.anubisVersion,
       };
+    } else if (result.reason === 'no_challenge') {
+      // Any other non-200/404 status on the first GET is a transient origin
+      // failure, not an Anubis challenge rejection.
+      logRun({ phase: 'complete', carrier, outcome: 'http_' + result.status, anubisVersion: result.anubisVersion });
+      return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
     } else {
       return failAnubis();
     }

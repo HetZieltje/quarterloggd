@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.107) A numeric Backloggd user id that a device squats is now reversible.
+  The real owner can verify under their own username and take the id back; the
+  previous holder drops back to no id and can claim it again later. The verify
+  pre-check no longer locks the owner out with a conflict, and the release runs
+  only after the token validates. A failed ratings push search now reports
+  retry_later instead of reading as a clean miss, the proof-of-work verify maps
+  its no-challenge and target-guard results to retry_later, deleting an account
+  from the server also purges the row stored under the display name, and a
+  rate-limited verify keeps its nonce so the retry can reuse it.
 - (2.8.106) The options page no longer stacks its connect, settings and sync
   result messages into one slot, so a settings or refresh result no longer
   overwrites the "Code created" message. Retrying the list-title check keeps the

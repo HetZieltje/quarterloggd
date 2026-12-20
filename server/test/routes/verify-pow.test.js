@@ -396,8 +396,8 @@ describe('POST /v1/verify-pow/complete', () => {
     );
     const { res, data } = await completeFor(run, { carrier: 'list_title' });
     expect(res.status).toBe(503);
-    expect(data.error).toBe('anubis_blocked');
-    expect(res.headers.get('retry-after')).toBe('5');
+    expect(data.error).toBe('retry_later');
+    expect(res.headers.get('retry-after')).toBe('30');
 
     // Same pow again: the spend is single-use -> 409, not another fetch.
     const before = (await adminRequests()).length;
@@ -470,6 +470,46 @@ describe('POST /v1/verify-pow/complete', () => {
 
     expect(res.status).toBe(404);
     expect(data.error).toBe('token_not_found');
+  });
+
+  it('404s token_not_found on no_challenge 404 and 503s retry_later on no_challenge 503', async () => {
+    const username404 = nextUsername('pownoch404');
+    const run404 = await beginAndSolve(await seedList(username404), 'list_title');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.includes(`/u/${username404}/list/`)) {
+        return new Response('not found', { status: 404 });
+      }
+      return origFetch(input, init);
+    };
+    let out404;
+    try {
+      out404 = await completeFor(run404, { carrier: 'list_title' });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    expect(out404.res.status).toBe(404);
+    expect(out404.data.error).toBe('token_not_found');
+
+    const username503 = nextUsername('pownoch503');
+    const run503 = await beginAndSolve(await seedList(username503), 'list_title');
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.includes(`/u/${username503}/list/`)) {
+        return new Response('bad gateway', { status: 503 });
+      }
+      return origFetch(input, init);
+    };
+    let out503;
+    try {
+      out503 = await completeFor(run503, { carrier: 'list_title' });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    expect(out503.res.status).toBe(503);
+    expect(out503.data.error).toBe('retry_later');
+    expect(out503.res.headers.get('retry-after')).toBe('30');
   });
 
   it('charges the outbound-fetch budget (vff) before the redemption fetches', async () => {

@@ -104,17 +104,39 @@ State machine per device: `UNBOUND -> CHALLENGE_ISSUED -> VERIFYING -> BOUND (+ 
      oracle).
 3. The user pastes the token anywhere public on their profile (bio, status, or a public
    review) and clicks Verify.
-4. `POST /v1/verify { token, deviceId, signature }` where
+4. `POST /v1/verify { token, deviceId, signature, carrier?, claimNewAccount?, siteUserId? }` where
 
-       verifyCanonical = "QS-VERIFY" \n token \n deviceId \n serverOrigin
+       verifyCanonical = "QS-VERIFY" \n token \n deviceId [\n siteUserId] \n serverOrigin
        signature = base64(ECDSA-P256-SHA256(verifyCanonical))
 
-   signed by the challenge's keypair. The server fetches
-   `https://backloggd.com/u/<username>/` (username from the challenge row, never from
-   this request), searches the public text for the token, and on success consumes the
-   challenge **atomically** (`UPDATE ... SET used_at = ? WHERE token = ? AND used_at IS
-   NULL`; zero rows updated -> 409) and upserts user + device. Canonical display case of
-   the username is taken from the fetched profile, not from client input.
+   signed by the challenge's keypair. `siteUserId` is the optional Backloggd numeric user id
+   (positive safe integer); its canonical line is present only when the field is sent
+   (5-line canonical), and omitted otherwise (4-line canonical). `siteUserId` is currently
+   signature-covered, not page-corroborated; once an anchored row has been renamed away,
+   only a device already bound to that row may re-anchor it under a new name.
+
+   `carrier` selects where the token is read from:
+   - `bio` (default): the server fetches `https://backloggd.com/u/<username>/` (plus the
+     `status/` and `reviews/` fallback surfaces) pinned to the challenge row's username
+     (never from this request) and searches owner-authored text for the token.
+   - `list_title` (Read A): the server searches Backloggd's Anubis-free turbo list stream
+     (`/search/results.turbo_stream`) for a public list titled exactly the token. An empty
+     Read A returns 404 without escalating server-side.
+
+   When a target page is behind Anubis, the extension drives the relayed Read B pair:
+   - `POST /v1/verify-pow/begin` fetches the pinned target page, parses the Anubis
+     challenge, and stores its parameters on the `verify_challenges` row.
+   - `POST /v1/verify-pow/complete` checks the extension's proof-of-work solution locally
+     against the stored challenge, atomically marks `pow_spent = 1`, redeems the solution
+     and reads the target page in one invocation (clearance cookie never leaves the
+     invocation), and runs the same verdict + binding tail as `/v1/verify`.
+
+   On a positive verdict the server consumes the challenge **atomically** (`UPDATE ... SET
+   used_at = ? WHERE token = ? AND used_at IS NULL`; zero rows updated -> 409) and upserts
+   user + device. Canonical display case of the username is taken from the fetched page,
+   not from client input. Passing `claimNewAccount: true` (unsigned optional boolean) forks
+   a fresh account and unverifies the old row instead of attaching the new device to the
+   existing active user.
 5. The extension stores `{ userId, username, deviceId, serverUrl, boundAt }`.
 
 Properties: a copied token is useless without the private key that created the
@@ -172,8 +194,11 @@ request.
   clamped; revocation), **identity correctness** (challenge binding, rename handling) and
   **abuse resistance** (rate limits, validation, no bulk endpoints) - not confidentiality.
 - The server must NEVER store: Backloggd cookies or passwords, tokens after use (used
-  challenge rows are purged within 24 h; on account deletion immediately, along with all
-  nonces), fetched page content, log ids, or IPs beyond short-lived rate-limit windows.
+  challenge rows are purged by the daily cron after 24 h; on account deletion pending
+  challenges are purged immediately for both `username_key` and `lower(username)`, along
+  with all nonces), fetched page content, or log ids. IPs appear in short-lived hourly
+  rate-limit buckets and in `verify_challenges.created_ip` (retained while pending and for
+  up to 24 h after use until the daily cron purges the row).
   Lookup (viewer, target-username) pairs are never logged beyond the rate-limit window.
 - Nightly encrypted `d1 export`: the encryption key lives in a separate secret from the
   Worker's runtime secrets and is documented as such (backup custody).
@@ -240,9 +265,12 @@ Migration (runs once, on first sync-mode enable, after the account is resolved):
       id            INTEGER PRIMARY KEY,
       username      TEXT,                      -- canonical display case (from profile)
       username_key  TEXT UNIQUE,               -- lower-case; NULL when unverified/renamed
+      public_id     TEXT UNIQUE,               -- opaque 128-bit hex (migration 0005)
+      site_user_id  INTEGER,                   -- Backloggd numeric user id (migration 0009)
       share_enabled INTEGER NOT NULL DEFAULT 1,
       created_at    INTEGER NOT NULL
     );
+    CREATE UNIQUE INDEX users_site_user_id ON users(site_user_id) WHERE site_user_id IS NOT NULL;
 
     CREATE TABLE devices (
       id           INTEGER PRIMARY KEY,
@@ -266,15 +294,20 @@ Migration (runs once, on first sync-mode enable, after the account is resolved):
     );
 
     CREATE TABLE verify_challenges (
-      token        TEXT PRIMARY KEY,
-      username_key TEXT NOT NULL,
-      pubkey_jwk   TEXT NOT NULL,
-      created_ip   TEXT,
-      created_at   INTEGER NOT NULL,
-      expires_at   INTEGER NOT NULL,
-      used_at      INTEGER
+      token           TEXT PRIMARY KEY,
+      username_key    TEXT NOT NULL,
+      pubkey_jwk      TEXT NOT NULL,
+      created_ip      TEXT,                    -- kept while pending + up to 24 h after use
+      created_at      INTEGER NOT NULL,
+      expires_at      INTEGER NOT NULL,
+      used_at         INTEGER,
+      pow_id          TEXT,                    -- Anubis PoW relay fields (migration 0003)
+      pow_random_data TEXT,
+      pow_difficulty  INTEGER,
+      pow_spent       INTEGER
     );
     CREATE INDEX challenges_by_user ON verify_challenges(username_key, used_at);
+    CREATE INDEX challenges_by_expiry ON verify_challenges(expires_at); -- migration 0010
 
     CREATE TABLE nonces (
       device_id TEXT NOT NULL,
@@ -292,9 +325,14 @@ are attached to `users.id`; a rename never moves or deletes rows.
     POST   /v1/challenge                  unauthenticated (rate-limited)
                                           { username, pubkeyJwk } -> { token, expiresAt }
     POST   /v1/verify                     signed-proved by challenge keypair
-                                          { token, deviceId, signature } -> { userId, username }
+                                          { token, deviceId, signature, carrier?, claimNewAccount?, siteUserId? }
+                                          -> { userId, publicId, username }
     POST   /v1/verify-pow/begin           relayed Read B: issue the Anubis challenge
+                                          { token, deviceId, signature, carrier?, siteUserId? }
+                                          -> { challenge: { id, randomData, difficulty }, anubisVersion }
     POST   /v1/verify-pow/complete        relayed Read B: redeem the solution and bind
+                                          { token, deviceId, signature, carrier?, claimNewAccount?, siteUserId?, pow }
+                                          -> { userId, publicId, username }
     GET    /v1/me                         signed, owner-scoped -> { username, shareEnabled, devices }
     PATCH  /v1/me                         signed, owner-scoped { shareEnabled } -> { shareEnabled }
     GET    /v1/ratings?cursor=..&since=.. signed, owner-scoped
@@ -306,7 +344,7 @@ are attached to `users.id`; a rename never moves or deletes rows.
     DELETE /v1/devices/{deviceId}         signed, owner-scoped -> { ok }
     DELETE /v1/account                    signed, owner-scoped -> { ok }
     GET    /v1/users/{username}/ratings   READ TIER (see below)
-                                          -> { ratings: [...] } | 404-shaped empty
+                                          -> { userId, publicId, siteUserId?, ratings: [...], cursor, more } | 404-shaped empty
 
 Semantics:
 - `GET/POST/DELETE /v1/ratings*` and `/v1/me` are always scoped to the authenticated
@@ -328,9 +366,10 @@ Semantics:
 - Read tier: allowed anonymously (CORS restricted to the extension origins and
   backloggd.com; no credentials) with strict limits - 120 reads/hour and 30 distinct
   usernames/hour per IP, the same ceiling for anonymous and signed devices so a normal
-  browsing minute never hits the cap. Returns 404-shaped emptiness when the target is
-  unverified or has sharing off. No list or search endpoint exists. Responses are
-  cursor-paginated with a
+  browsing minute never hits the cap. 200 responses include `userId`, `publicId`, and
+  `siteUserId` (only when stored on the account); returns 404-shaped emptiness without
+  those identity fields when the target is unverified or has sharing off. No list or
+  search endpoint exists. Responses are cursor-paginated with a
   500-rating page cap so a single request cannot dump a corpus. CORS restricts browsers
   only - it is not an abuse control; the rate counters are.
 - CORS: explicit origin allowlist only (extension origin, `https://backloggd.com`); no

@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { extractOwnedText } from '../../src/fetcher.js';
+import { extractOwnedText, fetchTurboListMatches } from '../../src/fetcher.js';
 
 test('owner bio and status containers are owned text', () => {
   const html =
@@ -58,4 +58,13 @@ test('owner review cards are owned, other authors are not', () => {
   const owned = extractOwnedText(html, 'someone');
   assert.match(owned, /kappa token/);
   assert.equal(owned.includes('lambda token'), false);
+});
+
+test('fetchTurboListMatches reports httpError on non-200 status', async () => {
+  const result = await fetchTurboListMatches({
+    env: { QS_BACKLOGGD_BASE_URL: 'https://backloggd.test' },
+    token: 'BQDQS-TEST0001',
+    fetchImpl: async () => new Response('unavailable', { status: 503 }),
+  });
+  assert.deepEqual(result, { matches: [], fetches: 1, anubis: false, httpError: true });
 });

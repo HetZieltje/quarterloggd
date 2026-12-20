@@ -286,16 +286,35 @@ describe('auth middleware', () => {
        ON CONFLICT(bucket) DO UPDATE SET count = 600`,
     ).bind(`d:${bound.deviceId}:${hourStart}`, hourStart).run();
 
+    const nonce = randomNonce();
     const res = await signedFetch({
       method: 'GET',
       pathAndQuery: '/v1/me',
       deviceId: bound.deviceId,
       keyPair: bound.keyPair,
+      nonce,
     });
     expect(res.status).toBe(429);
     const data = await res.json();
     expect(data.error).toBe('device_rate_limited');
     expect(data.retryAfterSeconds).toBe(Number(res.headers.get('retry-after')));
+
+    // The nonce stays recorded on 429 so the captured request cannot be replayed.
+    const recorded = await testEnv.DB
+      .prepare('SELECT 1 FROM nonces WHERE device_id = ? AND nonce = ?')
+      .bind(bound.deviceId, nonce)
+      .first();
+    expect(recorded).toBeTruthy();
+
+    const replay = await signedFetch({
+      method: 'GET',
+      pathAndQuery: '/v1/me',
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+      nonce,
+    });
+    expect(replay.status).toBe(401);
+    expect((await replay.json()).error).toBe('replayed_nonce');
   });
 
   it('updates last_seen_at on authenticated requests', async () => {

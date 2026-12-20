@@ -9,10 +9,10 @@ Per user, in D1:
 
 | Data | Table | Content |
 |---|---|---|
-| Account | `users` | Numeric id, opaque random `public_id` (32 hex chars, generated server-side; distinguishes an account even if its numeric rowid is later reused), username (display case taken from the public profile), `username_key` (lower case; NULL while unverified after a rename), share flag, creation time. |
+| Account | `users` | Numeric id, opaque random `public_id` (32 hex chars, generated server-side; distinguishes an account even if its numeric rowid is later reused), optional Backloggd numeric `site_user_id` (nullable, partially unique; returned publicly as `siteUserId` by the read tier when set), username (display case taken from the public profile), `username_key` (lower case; NULL while unverified after a rename), share flag, creation time. |
 | Devices | `devices` | `device_id` (random, not secret), public key (EC P-256 JWK), optional name, created/last-seen/revoked times. |
 | Ratings | `ratings` | `user_id`, `game_id`, `stars`, `updated_at` (client time, clamped to server receive time), `received_at`, `device_id`. |
-| Challenges | `verify_challenges` | Token, `username_key`, public key, creating IP, created/expires/used times. Expired and used rows are purged by the daily cron (used rows after 24 h). |
+| Challenges | `verify_challenges` | Token, `username_key`, public key, `created_ip` (kept while pending and for up to 24 h after use), created/expires/used times, optional Anubis PoW challenge parameters (`pow_id`, `pow_random_data`, `pow_difficulty`, `pow_spent`). Pending challenges expire after 15 minutes; expired and used rows (> 24 h) are purged by the daily cron, and account deletion purges pending challenges for both `username_key` and `lower(username)` immediately. |
 | Replay nonces | `nonces` | `device_id`, nonce, seen time. Purged after 15 minutes. |
 | Rate counters | `rate_counters`, `rate_reads_seen` | Bucket keys that can contain an IP or device id, fixed hourly windows; purged by the cron. |
 
@@ -34,12 +34,18 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
 - The one-time code is put in the title of a public Backloggd list. The popup checks
   that list automatically; public profile text is available as a fallback. The protocol
   calls the code a token, but the setup screens call it a code.
-  `POST /v1/verify {token, deviceId,
-  signature}` carries a signature over `QS-VERIFY`, token, device id and server origin,
-  made with the challenge's key. The server fetches the pinned username's public profile
-  (main page, then status, then reviews), searches for the token, consumes the challenge
-  atomically, and upserts user and device. The canonical username case comes from the
-  fetched profile.
+  `POST /v1/verify {token, deviceId, signature, carrier?, claimNewAccount?, siteUserId?}`
+  carries a signature over `QS-VERIFY`, token, device id, optional `siteUserId` (only when
+  present, forming a 5-line canonical instead of 4 lines) and server origin, made with the
+  challenge's key. The `carrier` selects how the token is read: `list_title` (Read A, the
+  Anubis-free turbo list search for a public list titled the token) or `bio` (default, the
+  public profile ladder: main page, status, reviews). When Backloggd fronts the page with
+  Anubis, the extension completes the relayed Read B via `POST /v1/verify-pow/begin` and
+  `POST /v1/verify-pow/complete` (the worker redeems the extension's proof-of-work solution
+  in a single invocation; no clearance cookie is stored, logged, or returned). On success the
+  server consumes the challenge atomically and upserts user and device. The canonical
+  username case comes from the fetched page. `claimNewAccount: true` explicitly forks a
+  fresh account instead of attaching the new device to an active user.
 - What the token proves: that the device key's holder could place the token on that
   public profile at verification time. It is valid for the 15-minute TTL and can be used
   once. Afterwards every request is signed (`X-QS-Device`, `X-QS-Timestamp`,
@@ -58,11 +64,12 @@ Not stored: emails, passwords, cookies, Backloggd page content, or log ids. Look
     credentials. Reads are per-username only, cursor-paginated, 500 ratings per page.
     There is no list or search endpoint.
 - Sharing on (default): other Quarterloggd users and anonymous readers can see your
-  exact ratings for your username.
+  exact ratings for your username. Read-tier 200 responses include `userId`, `publicId`,
+  and (only when stored on the account) `siteUserId` (your numeric Backloggd user id).
 - Sharing off: the endpoint returns `{ratings: [], cursor: null, more: false}` with
-  status 404 to everyone except your own signed devices. The same shape is used for
-  unknown and unverified usernames, so it does not reveal whether a user exists or has
-  sharing off.
+  status 404 to everyone except your own signed devices (omitting `userId`, `publicId`,
+  and `siteUserId`). The same shape is used for unknown and unverified usernames, so it
+  does not reveal whether a user exists or has sharing off.
 - Your own devices always read your full data regardless of the share flag, through the
   owner-scoped signed endpoints.
 - Rating values are not treated as confidential and are stored in plaintext. The

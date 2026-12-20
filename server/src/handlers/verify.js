@@ -118,8 +118,15 @@ export function deviceKeyMatches(storedPubkeyJson, challengePubkeyJwk) {
  * signature-covered, not page-corroborated, so a fresh or foreign device
  * presenting it must not re-anchor someone else's row (takeover guard ->
  * username_taken). A name held by a DIFFERENT active user stays a squat
- * (username_taken). A new siteUserId keeps the existing precheck rules and
- * additionally rejects an active holder with a different site_user_id.
+ * (username_taken).
+ *
+ * A presenting row whose site_user_id differs from the stored holder is a
+ * re-anchor candidate, not a rejection: trust-on-first-use still stores the
+ * first id, but the real owner must be able to take it back. precheck lets
+ * that candidate through; finalizeBinding releases the holder (site_user_id
+ * NULL) only after the token validates, then attaches the id to the
+ * presenting row. A new siteUserId with no current holder keeps the existing
+ * precheck rules.
  */
 export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId) {
   const siteId = siteUserId == null ? null : siteUserId;
@@ -158,8 +165,13 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk, site
   if (siteUser) {
     // Matching siteUserId: re-attach to this row regardless of which device
     // presents it. A name held by another active user stays a squat.
+    //
+    // Exception: the pinned name already belongs to a DIFFERENT row. That row
+    // is presenting a site id stored on someone else, so this is a re-anchor
+    // candidate, not a permanent lockout. Let it through; finalizeBinding
+    // releases the holder only after the token validates.
     if (existingUser && existingUser.id !== siteUser.id) {
-      return { ok: false, response: { code: 'username_taken', status: 409 } };
+      return { ok: true, existingUser, existingDevice, deviceUser, siteUser: null };
     }
     // The claimed siteUserId is only signature-covered, not page-corroborated,
     // so when the anchored row is renamed away (the pinned name is free and the
@@ -276,6 +288,20 @@ async function renameUserRow(db, request, env, userId, canonicalUsername, newUse
 }
 
 /**
+ * Drop site_user_id from the row that currently holds it, so the presenting
+ * row can take the id. Conditional on the holder still holding it: a
+ * concurrent release is a no-op, and the holder's own username is untouched,
+ * so it can re-claim later (the move is reversible). Runs only after the
+ * token has validated.
+ */
+async function releaseSiteUserHolder(db, holderId, siteUserId) {
+  await db
+    .prepare('UPDATE users SET site_user_id = NULL WHERE id = ? AND site_user_id = ?')
+    .bind(holderId, siteUserId)
+    .run();
+}
+
+/**
  * Claim a site_user_id for an existing unanchored row (legacy row with NULL
  * site_user_id). Returns false when another row already holds the id.
  */
@@ -298,6 +324,24 @@ async function adoptSiteUserId(db, userId, siteUserId) {
 }
 
 /**
+ * Attach siteUserId to an existing unanchored presenting row. When another
+ * row already holds the id, release that holder first (reversible: the
+ * holder reverts to NULL) and adopt again. Returns false only when the
+ * presenting row itself already holds a different id.
+ */
+async function reanchorSiteUserId(db, userId, siteUserId) {
+  if (await adoptSiteUserId(db, userId, siteUserId)) return true;
+  const holder = await db
+    .prepare('SELECT id FROM users WHERE site_user_id = ?')
+    .bind(siteUserId)
+    .first();
+  if (!holder) return adoptSiteUserId(db, userId, siteUserId);
+  if (holder.id === userId) return true;
+  await releaseSiteUserHolder(db, holder.id, siteUserId);
+  return adoptSiteUserId(db, userId, siteUserId);
+}
+
+/**
  * Verdict tail (shared with verify-pow): takes a POSITIVE verdict
  * (canonicalUsername from the fetched page) and performs the username_changed
  * check, atomic single-use consumption, rename recovery, user upsert and
@@ -308,9 +352,12 @@ async function adoptSiteUserId(db, userId, siteUserId) {
  * presenting canonical username (rename) - from any device while the row still
  * holds the challenge name, and only from a device already bound to the row
  * once the row has been renamed away (the same takeover guard precheckBinding
- * enforces before the fetch, re-checked here against the race); a new one is
- * stored on the newly created (or unanchored legacy) row; when absent the
- * original username-key/device logic applies unchanged.
+ * enforces before the fetch, re-checked here against the race). When the
+ * presenting username already belongs to a different row, the id moves: the
+ * current holder is released (site_user_id NULL) after the token validates
+ * and the presenting row takes the id, so the previous holder can re-claim
+ * later. A new one is stored on the newly created (or unanchored legacy) row;
+ * when absent the original username-key/device logic applies unchanged.
  */
 export async function finalizeBinding(opts) {
   const { request, env, now, db, token, usernameKey, challenge, deviceId, pubkeyJwk } = opts;
@@ -348,8 +395,11 @@ export async function finalizeBinding(opts) {
       .bind(siteUserId)
       .first();
     if (siteUser && existingUser && existingUser.id !== siteUser.id) {
-      // The pinned name belongs to another active user: squat stays a 409.
-      return jsonError('username_taken', request, env, 409);
+      // The pinned name belongs to a different row than the one holding this
+      // site id. That is a re-anchor, not a squat: leave siteUser null so the
+      // presenting row keeps the name, and release the holder below only
+      // after the token has validated.
+      siteUser = null;
     }
     if (siteUser && !existingUser && siteUser.username_key !== usernameKey) {
       // Rename-away anchor: the pinned name is free and the anchored row
@@ -433,10 +483,12 @@ export async function finalizeBinding(opts) {
   }
 
   // A new siteUserId on an existing unanchored legacy row anchors that row
-  // instead of colliding on username_key; an already-anchored row with a
-  // different site id was rejected in precheck.
+  // instead of colliding on username_key. When another row already holds the
+  // id, release it first (reversible: the holder reverts to NULL) and attach
+  // it here. An already-anchored presenting row with a different site id was
+  // rejected in precheck.
   if (siteUserId != null && !siteUser && existingUser) {
-    const adopted = await adoptSiteUserId(db, existingUser.id, siteUserId);
+    const adopted = await reanchorSiteUserId(db, existingUser.id, siteUserId);
     if (!adopted) return jsonError('username_taken', request, env, 409);
     existingUser = { ...existingUser, site_user_id: siteUserId };
   }
@@ -486,6 +538,17 @@ export async function finalizeBinding(opts) {
       siteUserId != null
         ? [canonicalUsername, usernameKey, publicId, siteUserId, now]
         : [canonicalUsername, usernameKey, publicId, now];
+    // Re-anchor onto a brand-new row: the UNIQUE site_user_id insert would
+    // fail while the previous holder still has it. Release first (after the
+    // token validated above) so the insert can take the id, and the holder
+    // reverts to NULL and can re-claim later.
+    if (siteUserId != null) {
+      const holder = await db
+        .prepare('SELECT id FROM users WHERE site_user_id = ?')
+        .bind(siteUserId)
+        .first();
+      if (holder) await releaseSiteUserHolder(db, holder.id, siteUserId);
+    }
     try {
       if (!existingDevice) {
         // Batch user + device so a 0-device user row cannot be stranded
@@ -530,9 +593,10 @@ export async function finalizeBinding(opts) {
       if (!fresh.ok) {
         return jsonError(fresh.response.code, request, env, fresh.response.status);
       }
-      if (fresh.siteUser) {
-        // A concurrent verify created/claimed the same site_user_id: the
-        // anchored row wins; re-attach it under the presenting canonical name.
+      if (fresh.siteUser && !(fresh.existingUser && fresh.existingUser.id !== fresh.siteUser.id)) {
+        // A concurrent verify created/claimed the same site_user_id and no
+        // different username row is presenting it: the anchored row wins;
+        // re-attach it under the presenting canonical name.
         const newUsernameKey = canonicalUsername.toLowerCase();
         if (
           fresh.siteUser.username_key !== newUsernameKey ||
@@ -558,8 +622,11 @@ export async function finalizeBinding(opts) {
         // device_id: precheckBinding only returns ok here when the device
         // already belongs to that user, so refresh the binding like the
         // UPDATE branch below.
-        if (siteUserId != null && fresh.existingUser.site_user_id == null) {
-          const adopted = await adoptSiteUserId(db, fresh.existingUser.id, siteUserId);
+        if (
+          siteUserId != null &&
+          (fresh.existingUser.site_user_id == null || fresh.existingUser.site_user_id !== siteUserId)
+        ) {
+          const adopted = await reanchorSiteUserId(db, fresh.existingUser.id, siteUserId);
           if (!adopted) return jsonError('username_taken', request, env, 409);
         }
         userId = fresh.existingUser.id;
@@ -586,13 +653,12 @@ export async function finalizeBinding(opts) {
             .bind(usernameKey)
             .first());
         if (!winner) return jsonError('verify_failed', request, env, 500);
-        if (siteUserId != null) {
-          if (winner.site_user_id == null) {
-            const adopted = await adoptSiteUserId(db, winner.id, siteUserId);
-            if (!adopted) return jsonError('username_taken', request, env, 409);
-          } else if (winner.site_user_id !== siteUserId) {
-            return jsonError('username_taken', request, env, 409);
-          }
+        if (siteUserId != null && winner.site_user_id !== siteUserId) {
+          // The username-key winner does not yet hold this id (NULL, or a
+          // different holder won the race). Release whoever holds it and
+          // attach it here instead of 409ing a legitimate re-anchor.
+          const adopted = await reanchorSiteUserId(db, winner.id, siteUserId);
+          if (!adopted) return jsonError('username_taken', request, env, 409);
         }
         userId = winner.id;
         publicId = winner.public_id || null;
@@ -668,7 +734,9 @@ async function resolveDeviceInsertMiss(opts) {
   if (fresh.existingDevice) {
     if (fresh.existingDevice.user_id !== userId) {
       // The device now belongs to another account: same verdict precheck
-      // would have returned had it seen the row.
+      // would have returned had it seen the row. Not a site-id re-anchor:
+      // the presenting user is already bound (the id was attached before
+      // this insert), so do not release a holder or rewrite the device.
       return jsonError('device_conflict', request, env, 409);
     }
     // Same user re-bound concurrently: refresh like the UPDATE branch.
@@ -774,8 +842,8 @@ export async function gateVerifyPerIp(request, env, now) {
  * Outbound-fetch budget: the Backloggd fetch is the expensive part of verify,
  * so charge one unit per verify-shaped operation against a tighter per-IP
  * counter before any fetch goes out. One unit covers that operation's whole
- * bounded batch (bio ladder <= 3 fetches, Read A <= 2, relayed complete = 3),
- * so this still bounds outbound Backloggd fetches at ~60/hour/IP.
+ * bounded batch (bio ladder <= 6 fetches, Read A <= 2, relayed complete = 3),
+ * so this bounds outbound Backloggd fetches at 120/hour/IP.
  */
 export async function gateFetchBudget(request, env, now, ip) {
   const fetchBudget = await checkAndIncrement(

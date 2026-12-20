@@ -12,7 +12,7 @@ export async function handleDeleteAccount(request, env, now, auth) {
   const userId = auth.device.user_id;
 
   const user = await db
-    .prepare('SELECT username_key FROM users WHERE id = ?')
+    .prepare('SELECT username, username_key FROM users WHERE id = ?')
     .bind(userId)
     .first();
 
@@ -29,10 +29,15 @@ export async function handleDeleteAccount(request, env, now, auth) {
     db.prepare('DELETE FROM devices WHERE user_id = ?').bind(userId),
     db.prepare('DELETE FROM users WHERE id = ?').bind(userId),
   ];
-  // Purge this user's challenges (by username_key, when still verified).
-  if (user && user.username_key != null) {
+  // Purge this user's challenges under both username_key and the stored
+  // display name so an account already unverified by a rename (username_key
+  // NULL) does not leave pending challenges behind; challenges expire in
+  // 15 minutes regardless.
+  if (user && (user.username_key != null || user.username != null)) {
     statements.push(
-      db.prepare('DELETE FROM verify_challenges WHERE username_key = ?').bind(user.username_key),
+      db
+        .prepare('DELETE FROM verify_challenges WHERE username_key = ? OR username_key = lower(?)')
+        .bind(user.username_key, user.username),
     );
   }
   for (const row of deviceRows.results) {

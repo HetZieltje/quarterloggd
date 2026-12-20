@@ -361,6 +361,7 @@ const TURBO_LIST_PATH = '/search/results.turbo_stream';
  * @param {Function} [opts.fetchImpl] injectable fetch (tests)
  * @returns {Promise<{
  *   networkError?: boolean,
+ *   httpError?: boolean,
  *   anubis?: boolean,
  *   matches: Array<{ owner: string, slug: string }>,
  *   fetches: number,
@@ -403,7 +404,7 @@ export async function fetchTurboListMatches(opts) {
     }
     if (res.status !== 200) {
       lastNetwork = false;
-      return { matches: [], fetches, anubis: false };
+      return { matches: [], fetches, anubis: false, httpError: true };
     }
     if (ANUBIS_PAGE_RE.test(html)) {
       // Never parsed as content (see fetchProfileForToken).

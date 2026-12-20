@@ -242,12 +242,9 @@ export async function authenticate(request, env, now) {
     DEVICE_REQUESTS_PER_HOUR,
   );
   if (!limit.allowed) {
-    // Release the nonce inserted above: a 429 is not a replay, and the client
-    // must be able to retry the same signed request after the window.
-    await db
-      .prepare('DELETE FROM nonces WHERE device_id = ? AND nonce = ?')
-      .bind(deviceId, nonce)
-      .run();
+    // Keep the nonce row on 429: releasing it would let a captured valid
+    // request be replayed within the 5-minute clock window once the device is
+    // back under its limit. Clients sign retries with a fresh nonce.
     return {
       ok: false,
       response: jsonError('device_rate_limited', request, env, 429, {

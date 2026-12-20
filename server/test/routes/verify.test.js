@@ -1227,6 +1227,81 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
       .first();
     expect(count.n).toBe(1);
   });
+
+  it('re-anchors a squatted siteUserId onto the real owner and nulls the previous holder', async () => {
+    // Trust-on-first-use: an attacker binds a fresh username and presents the
+    // victim's numeric site id first, so the attacker row holds it.
+    const attackerName = nextUsername('anchorSquat');
+    const siteUserId = nextSiteUserId();
+    const attacker = await bindDevice({
+      username: attackerName,
+      canonical: attackerName,
+      siteUserId,
+    });
+    expect(attacker.verifyResponse.status).toBe(200);
+    const attackerHeld = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(attacker.userId)
+      .first();
+    expect(attackerHeld.site_user_id).toBe(siteUserId);
+
+    // The real owner then verifies under their own username with the same
+    // site id. The id moves; the attacker is not permanently locked out of
+    // re-claiming (their row reverts to NULL).
+    const victimName = nextUsername('anchorOwner');
+    const victim = await bindDevice({
+      username: victimName,
+      canonical: victimName,
+      siteUserId,
+    });
+    expect(victim.verifyResponse.status).toBe(200);
+    expect(victim.userId).toBeGreaterThan(0);
+    expect(victim.userId).not.toBe(attacker.userId);
+    expect(victim.verifyData.username).toBe(victimName);
+
+    const victimRow = await testEnv.DB
+      .prepare('SELECT username, username_key, site_user_id FROM users WHERE id = ?')
+      .bind(victim.userId)
+      .first();
+    expect(victimRow.username).toBe(victimName);
+    expect(victimRow.username_key).toBe(victimName.toLowerCase());
+    expect(victimRow.site_user_id).toBe(siteUserId);
+
+    const attackerRow = await testEnv.DB
+      .prepare('SELECT username_key, site_user_id FROM users WHERE id = ?')
+      .bind(attacker.userId)
+      .first();
+    expect(attackerRow.username_key).toBe(attackerName.toLowerCase());
+    expect(attackerRow.site_user_id).toBeNull();
+
+    const holders = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
+      .bind(siteUserId)
+      .first();
+    expect(holders.n).toBe(1);
+
+    // Reversible: the previous holder can re-claim the same id later, which
+    // moves it back and nulls the victim row.
+    const reclaim = await bindDevice({
+      username: attackerName,
+      canonical: attackerName,
+      siteUserId,
+      deviceId: attacker.deviceId,
+      keyPair: attacker.keyPair,
+    });
+    expect(reclaim.verifyResponse.status).toBe(200);
+    expect(reclaim.userId).toBe(attacker.userId);
+    const reclaimed = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(attacker.userId)
+      .first();
+    expect(reclaimed.site_user_id).toBe(siteUserId);
+    const released = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(victim.userId)
+      .first();
+    expect(released.site_user_id).toBeNull();
+  });
 });
 // Release 2.3.0 "two-reader verify": the list_title carrier (Read A). The
 // Anubis-free turbo list search proves ownership through a PUBLIC list titled
@@ -1290,6 +1365,33 @@ describe('POST /v1/verify carrier list_title (Read A)', () => {
     expect(challenge.pow_id).toBeNull();
     const requests = await adminRequests();
     expect(requests.filter((r) => r.path.startsWith('/u/')).length).toBe(0);
+  });
+
+  it('503s retry_later when the turbo search returns a non-200 status without consuming the challenge', async () => {
+    const username = nextUsername('reada503');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.includes('/search/results.turbo_stream')) {
+        return new Response('upstream unavailable', { status: 503 });
+      }
+      return origFetch(input, init);
+    };
+    let result;
+    try {
+      result = await readA(username, null);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    expect(result.res.status).toBe(503);
+    expect(result.data.error).toBe('retry_later');
+    expect(result.res.headers.get('retry-after')).toBe('30');
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(result.token)
+      .first();
+    expect(challenge.used_at).toBeNull();
   });
 
   it('409s username_changed when the matching card resolves under another owner', async () => {

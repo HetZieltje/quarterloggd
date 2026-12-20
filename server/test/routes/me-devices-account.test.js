@@ -263,6 +263,38 @@ describe('DELETE /v1/account', () => {
     expect((await after.json()).error).toBe('unknown_device');
   });
 
+  it('purges pending challenges for the stored display name even when username_key is NULL', async () => {
+    const username = nextUsername('doomunver');
+    const bound = await makeUser(username);
+    // Simulate an account unverified by rename detection (username_key NULL).
+    await testEnv.DB
+      .prepare('UPDATE users SET username_key = NULL WHERE id = ?')
+      .bind(bound.userId)
+      .run();
+    const pendingToken = freshToken();
+    await testEnv.DB.prepare(
+      `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+       VALUES (?, ?, '{}', 'test', ?, ?, NULL)`,
+    )
+      .bind(pendingToken, username.toLowerCase(), Date.now(), Date.now() + 900_000)
+      .run();
+
+    const res = await signedFetch({
+      method: 'DELETE',
+      pathAndQuery: '/v1/account',
+      body: null,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(res.status).toBe(200);
+    expect(
+      await testEnv.DB
+        .prepare('SELECT 1 FROM verify_challenges WHERE token = ?')
+        .bind(pendingToken)
+        .first(),
+    ).toBeFalsy();
+  });
+
   it('deletion does not touch other users', async () => {
     const a = await makeUser();
     const b = await makeUser();
