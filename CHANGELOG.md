@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.104) Deleting local data now re-syncs from the server instead of
+  leaving the wipe sticky. The wipe clears the account's pull watermark, so
+  the next pull re-downloads the server's whole batch and the local copy is
+  reset to the server state. The empty-capture full pull from 2.8.101 stays
+  as a safety net for an older wipe whose watermark predates this change.
+  This supersedes the 2.5.17 note that kept the watermark and treated the
+  wipe as sticky.
 - (2.8.103) A ratings push now writes the whole batch in one database call
   instead of one call per record. A full 500-record push used to issue around
   a thousand statements, which is what the free-tier ceiling punishes; the

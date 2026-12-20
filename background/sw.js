@@ -911,8 +911,9 @@
 
   // Browser-only wipe of the local rating capture: no server call, no
   // revoke, no disconnect - the account stays connected and keeps syncing.
-  // The store keeps the pull watermark, so deleted older ratings are not
-  // re-fetched by the next incremental pull.
+  // The wipe clears the account's pull watermark, so the next pull is a full
+  // re-sync that re-downloads the server's batch: the local copy is reset to
+  // the server state, not deleted for good.
   async function deleteAllRatings() {
     const deleted = await store.deleteAllRatings();
     return { ok: true, deleted: deleted };

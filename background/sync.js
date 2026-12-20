@@ -968,9 +968,12 @@
           setState('pulling');
           const startedAt = now();
           const lastPull = await store.getLastPullMeta(dev.account);
-          // An empty local capture means this browser never received the batch,
-          // so ignore the watermark and pull everything the server holds; the
-          // incremental window would otherwise keep returning nothing forever.
+          // An empty local capture means this browser never received the
+          // batch or was just wiped, so ignore the watermark and pull
+          // everything the server holds; the incremental window would
+          // otherwise keep returning nothing forever. The wipe clears the
+          // watermark itself; this override is the safety net for a wiped or
+          // never-pulled browser whose watermark predates that clearing.
           let localCount = 0;
           try {
             const st = typeof store.listStars === 'function' ? await store.listStars(dev.account) : null;

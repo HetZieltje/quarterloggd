@@ -1323,16 +1323,17 @@
 
     /* ---------------- delete local rating capture ---------------- */
     // Browser-only wipe of the rating capture: stars/log keys, the
-    // per-account queue and per-game meta go; bindings, registry, settings,
-    // session, the pending challenge, lastError, the pull watermark and the
-    // migrated flag stay. Keeping lastpull_/migrated_ is what makes the wipe
-    // stick: the incremental pull keeps its since= watermark, so older
-    // server ratings are not re-fetched. A full pull (after the retention
-    // gap, or a cleared watermark) would restore them from the server copy -
-    // the server is the backup, and re-importing an export restores too.
-    // Stars removal goes through apply() tombstones so the removal event is
-    // echo-suppressed instead of being read as a user clear that would
-    // queue a tombstone and delete the server copy.
+    // per-account queue, per-game meta and the pull watermark go; bindings,
+    // registry, settings, session, the pending challenge, lastError and the
+    // migrated flag stay. Clearing lastpull_ makes the next pull a full
+    // re-sync: the wiped browser re-downloads the server's whole batch
+    // instead of keeping the incremental window, so a local wipe is followed
+    // by a re-sync from the server copy (the server is the backup, and
+    // re-importing an export restores too). The empty-capture override in
+    // sync.js is the safety net for a wipe whose watermark predates this
+    // clearing. Stars removal goes through apply() tombstones so the removal
+    // event is echo-suppressed instead of being read as a user clear that
+    // would queue a tombstone and delete the server copy.
     function starsGamesFor(all, account) {
       const games = [];
       Object.keys(all).forEach(function (k) {
@@ -1372,6 +1373,9 @@
       logKeysFor(all, account).forEach(add);
       add(queueKey(account));
       add(invalidQueueKey(account));
+      // Clear the pull watermark so the next pull is a full re-sync of the
+      // server's batch (see the block comment above).
+      add(lastPullKey(account));
       for (let i = 0; i < removals.length; i += 500) {
         await remove(removals.slice(i, i + 500));
       }

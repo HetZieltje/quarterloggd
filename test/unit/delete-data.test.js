@@ -1,7 +1,8 @@
 // Delete all local data (2.5.17): the ratings-only browser wipe. Capture,
-// queue and meta go; bindings, registry, settings, session, the pending
-// challenge, the pull watermark and the migrated flag stay, so the account
-// keeps syncing and the incremental pull cannot resurrect deleted ratings.
+// queue, meta and the pull watermark go; bindings, registry, settings,
+// session, the pending challenge and the migrated flag stay, so the account
+// keeps syncing and the next pull is a full re-sync of the server batch
+// instead of leaving the wipe sticky.
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -42,11 +43,13 @@ async function assertCaptureGone(rig, account) {
   assert.equal(logLeft, false, 'log keys for ' + account + ' must be gone');
 }
 
+// The pull watermark is deliberately absent: the wipe clears it so the next
+// pull re-syncs the whole server batch (see the wipe tests below).
 const KEPT_PREFIXES = [
   'bgd_qs2_dev_', 'bgd_qs2_scope_', 'bgd_qs2_uid_', 'bgd_qs2_pub_',
   'bgd_qs2_proof_', 'bgd_qs2_retired_', 'bgd_qs2_merge_', 'bgd_qs2_active_scope',
   'bgd_qs2_active_account', 'bgd_qs2_session', 'bgd_qs2_pending_challenge',
-  'bgd_qs2_settings', 'bgd_qs2_lastpull_', 'bgd_qs2_migrated_', 'bgd_qs2_siteuid_',
+  'bgd_qs2_settings', 'bgd_qs2_migrated_', 'bgd_qs2_siteuid_',
   'bgd_qs2_combine_plan', 'bgd_qs2_share_push_pending',
 ];
 
@@ -123,15 +126,17 @@ test('deleteRatingsForAccount wipes capture+queue+meta for one account only', as
   assert.deepEqual(await keptSnapshot(rig.store), keptBefore);
 });
 
-test('wipe keeps the pull watermark and migrated flag', async function () {
+test('wipe clears the pull watermark and keeps the migrated flag', async function () {
   const rig = createRig();
   await rig.bind('Alice', { username: 'Alice', deviceId: 'dev-a1' });
   await seedCapture(rig, 'Alice', '111');
   await rig.store.setLastPullMeta('Alice', 1700000000000, rig.clock.now);
   await rig.store.setMigrated('Alice');
   assert.equal(await rig.store.deleteRatingsForAccount('Alice'), 1);
+  // The cleared watermark makes the next pull a full re-sync of the server
+  // batch; the migrated flag still stops a legacy re-migration.
   assert.deepEqual(await rig.store.getLastPullMeta('Alice'), {
-    serverAt: 1700000000000, wallAt: rig.clock.now,
+    serverAt: 0, wallAt: 0,
   });
   assert.equal(await rig.store.isMigrated('Alice'), true);
 });
