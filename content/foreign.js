@@ -636,9 +636,12 @@
   function quarterText(stars) {
     const whole = Math.floor(stars);
     const frac = Math.round((stars - whole) * 100);
-    if (frac === 25) return whole + '\u00BC';
-    if (frac === 50) return whole + '\u00BD';
-    if (frac === 75) return whole + '\u00BE';
+    // Below one star the site shows the bare fraction glyph (half star is just
+    // "\u00BD"), never a leading zero.
+    const lead = whole > 0 ? whole : '';
+    if (frac === 25) return lead + '\u00BC';
+    if (frac === 50) return lead + '\u00BD';
+    if (frac === 75) return lead + '\u00BE';
     return String(whole);
   }
 
@@ -890,25 +893,6 @@
       return feedStars(en.rater, en.gameId);
     }
     return feedStars(en.rater, en.gameId);
-  }
-
-  // Review raters whose value is not yet resolvable (no server map entry and,
-  // for the self, no settled local value): these are the ones the top-up must
-  // still request so the server fallback can back the row.
-  function reviewMissingRaters() {
-    const seen = new Set();
-    const out = [];
-    reviewEntries().forEach(en => {
-      if (feedStars(en.rater, en.gameId) != null) return;
-      if (isSelfRater(en.rater)) {
-        const state = selfReviewStateOf(en.gameId);
-        if (state.loaded && state.value != null) return;
-      }
-      if (seen.has(en.rater)) return;
-      seen.add(en.rater);
-      out.push(en.rater);
-    });
-    return out;
   }
 
   // Every review row present on the page (the recovery's work list).
@@ -1308,7 +1292,7 @@
   // the OLD profile, so drop them (and the sort's published map) and re-request
   // for the new pathname.
   function onTurboLoad() {
-    fetched = null; fetchedFor = ''; feedFetched = null;
+    fetched = null; fetchedFor = ''; feedFetched = null; feedFetchedFor = '';
     reviewSelfCache.clear(); reviewSelfPending.clear();
     requestedRaters = new Set();
     cancelScheduledRender();
@@ -1441,7 +1425,20 @@
   // attribute ever fires and the childList observer is the only witness.
   function rowClassify(records) {
     try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('observer.fire', { kind: 'row', count: records.length }); } catch (_) { /* debug hook is best-effort */ }
-    const hasReviews = reviewEntries().length > 0;
+    // Derive review presence from the BATCH before any document-wide walk:
+    // reviewEntries() runs pageGameId plus querySelectorAll('.review-card') and
+    // a rowGameId per card, and most batches (our own writes) touch no review
+    // node at all.
+    let reviewInBatch = false;
+    for (const rec of records) {
+      // A record without a type is the unit fixtures' childList shape.
+      if (rec.type && rec.type !== 'childList') continue;
+      for (const node of rec.addedNodes) {
+        if (reviewMutationFlags(node)) { reviewInBatch = true; break; }
+      }
+      if (reviewInBatch) break;
+    }
+    const hasReviews = reviewInBatch && reviewEntries().length > 0;
     if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size) && !hasReviews) return;
     // On a game page ownSurface() answers conservatively "own" (no page user),
     // so the review surface must not be gated by it: a lazy review card is
@@ -1535,7 +1532,17 @@
   // ours: our writes are px, the site's are %/empty, and renderRows() writes
   // px again, so the guard terminates the loop.
   function styleClassify(records) {
-    const hasReviewSurface = !!document.querySelector('.review-card .star-ratings-static');
+    // Same batch-first rule as rowClassify: a review surface only matters when
+    // this batch actually carries a style record on one of its rows, so the
+    // full-document query runs only then.
+    const reviewInBatch = records.some(rec => {
+      const t = rec.target;
+      if (rec.attributeName !== 'style' || !t || t.nodeType !== 1) return false;
+      if (!t.classList || !t.classList.contains('stars-top')) return false;
+      const row = t.closest && t.closest('.star-ratings-static');
+      return !!(row && row.closest('.review-card') && !row.closest('#friends-activity, #friend_plays'));
+    });
+    const hasReviewSurface = reviewInBatch && !!document.querySelector('.review-card .star-ratings-static');
     if ((!fetched || !fetched.size) && (!feedFetched || !feedFetched.size) && !hasReviewSurface) return;
     if (ownSurface() && profileUsername() && (!feedFetched || !feedFetched.size)) return;
     let scopes = 0;

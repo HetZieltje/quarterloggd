@@ -41,6 +41,18 @@
   // pixel-level to re-apply. rewriteAxis hangs the legend row off lastLayout.
   let lastLayout = null; // { host, axisRow }
 
+  // Every host this document treated, in treatment order. undo() restores
+  // exactly these hosts instead of scanning hard-coded element ids: a chart can
+  // be treated on any host (the site's markup varies by surface).
+  const treatedHosts = [];
+  function rememberTreatedHost(host) {
+    if (!host) return;
+    for (let i = treatedHosts.length - 1; i >= 0; i--) {
+      if (treatedHosts[i].isConnected === false) treatedHosts.splice(i, 1);
+    }
+    if (treatedHosts.indexOf(host) === -1) treatedHosts.push(host);
+  }
+
   function layoutHistogram(cols) {
     cols = (cols || []).filter(Boolean);
     if (!cols.length) return;
@@ -321,6 +333,7 @@
     // when the foreign surface's show-others toggle flips off. A caller that
     // passes no owner is the foreign surface (the only pre-existing caller).
     host.__qsOwner = opts.owner === 'own' ? 'own' : 'foreign';
+    rememberTreatedHost(host);
     // Idempotence: a re-treat (the done-guard resets on storage/scope changes
     // and on Turbo navigation back to the page) would otherwise capture the
     // native columns as the "originals" and build on top of them. The native
@@ -446,8 +459,7 @@
   // null/undefined to skip the axis restore.
   function undo(axisRow) {
     let hostEl = null, ownHost = null;
-    [document.getElementById('ratings-bars-height'),
-     document.getElementById('ratings-bars-height-global')].forEach(h => {
+    treatedHosts.forEach(h => {
       if (!h || !h.__qsOriginalCols) return;
       // Only a foreign-owned chart is the foreign surface's to undo: an
       // own-profile chart (owner 'own') renders from local storage and survives

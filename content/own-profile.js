@@ -186,7 +186,10 @@
   // populated from the previous scope's storage and would paint its values.
   function resetScopeCaches() {
     exactKey = ''; exactStars.clear(); sortReqSeq++;
-    filterExactKey = ''; filterExactStars.clear(); filterReqSeq++;
+    filterExactKey = ''; filterExactStars.clear(); filterBinFallback.clear(); filterReqSeq++;
+    // A revalidation armed under the previous scope would fire after the switch
+    // and wipe keys resolved through accountKey() = the new account.
+    cancelStaleRevalidations();
     staticRowStars.clear();
     personalRatingsDone = false;
     previews.clear();
@@ -569,6 +572,7 @@
           filterIntended = null;
           filterExactKey = '';
           filterExactStars.clear();
+          filterBinFallback.clear();
           filterReqSeq++;
           filterClearedKey = location.pathname + location.search; // v1.13.6: explicit clear
           setClearedFilter(filterClearedKey); // v1.13.8: durable across reloads
@@ -1408,17 +1412,19 @@
   }
 
   function modalGameId() {
-    const meta = document.querySelector('#game-page-meta[data-game-id]');
-    if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) return meta.dataset.gameId;
-    // v1.13.15: the shared journal modal can be opened from ANY page (home feed,
-    // profile cards, lists). Those pages have no #game-page-meta, but the modal
-    // carries the game id itself. Only trust it while the modal is actually
-    // shown: the closed skeleton keeps the last game's id around.
+    // The shown journal modal carries the game it was opened for. Prefer it
+    // over #game-page-meta: the shared modal can be opened for another game
+    // from a feed, list or profile card while a game page is underneath, and
+    // the save/upgrade paths must target the modal's game, not the page's.
+    // Only trust it while the modal is actually shown: the closed skeleton
+    // keeps the last game's id around.
     const modal = document.getElementById('journal-game-modal');
     if (modal && modal.classList.contains('show')) {
       const any = modalGameIdAny();
       if (any) return any;
     }
+    const meta = document.querySelector('#game-page-meta[data-game-id]');
+    if (meta && /^\d+$/.test(String(meta.dataset.gameId || ''))) return meta.dataset.gameId;
     return 'modal';
   }
 
@@ -2641,6 +2647,7 @@
         personalRatingsDone = false; // re-apply the histogram tooltips too
         filterExactKey = ''; // v1.9.1: the rating-page filter cache is stale too
         filterExactStars.clear();
+        filterBinFallback.clear();
         sortReqSeq++; // v1.9.3: invalidate in-flight reads, not just the caches
         filterReqSeq++;
         staticRowStars.clear(); // v1.9.5: resolved rows are stale after a rating change
@@ -3168,6 +3175,7 @@
         filterIntended = null;
         filterExactKey = '';
         filterExactStars.clear();
+        filterBinFallback.clear();
         clearAppliedFilterForUrl(); // v1.13.19/20: URL-scoped (the record carries ?qs)
         restore();
         return;
@@ -3282,14 +3290,13 @@
         if (v == null) {
           hide = false;
         } else if (gid != null && filterBinFallback.has(gid)) {
-          // Server-derived value (no exact quarter known for this game). Under
-          // a QUARTER intent the user asked for one exact quarter, so compare
-          // exactly and hide floored games that are not it; under a half-star
-          // intent keep the whole bin so a floored render never hides a
-          // genuinely matching game.
-          hide = Math.abs(intended * 2 - N) > 1e-9
-            ? Math.abs(v - intended) > 1e-9
-            : Math.floor(v * 2) !== Math.floor(intended * 2);
+          // Server-derived value (no exact quarter known for this game). The
+          // site floors its render to a half-star bin, so compare at BIN level
+          // even under a quarter intent: exact comparison would hide a game
+          // whose true quarter matches the intent but whose floor lands in
+          // another bin (3.75 intent against a 3.5 render). docs/preview-
+          // injection.md documents this branch as bin comparison.
+          hide = Math.floor(v * 2) !== Math.floor(intended * 2);
         } else {
           // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
           // markup, unrated) stays visible, so a markup change cannot blank the page.
@@ -3374,13 +3381,11 @@
             filterBinFallback.add(gid);
           } else if (pubOk && pubSettled && sv > 0) {
             // The published read SETTLED and the map is present: a game absent
-            // from it has no shared quarter, so its server-rendered half value
-            // IS its exact value for filtering. Leaving it visible (the old
-            // rule) kept every lower .25 game on screen under a quarter
-            // (e.g. 2.25) filter, while a .5 filter hid them via the bin
-            // comparison below. Compare exactly, like a mapped game.
+            // from it has no shared quarter, so the server-rendered value is
+            // the only evidence. It is the site's half-star FLOOR, never an
+            // exact quarter, so it is bin-compared like every fallback.
             v = sv;
-            filterBinFallback.add(gid); // sv is the site's floored half-star render, never exact
+            filterBinFallback.add(gid);
           } else {
             // The not-yet-settled transient: the map may still land and re-run
             // this refine, so nothing is hidden on a guess.
@@ -3447,6 +3452,7 @@
       filterIntended = null;
       filterExactKey = '';
       filterExactStars.clear();
+      filterBinFallback.clear();
       filterReqSeq++;
       try {
         const u = new URL(location.href);
@@ -3538,7 +3544,15 @@
         // stacking below it.
         const visHost = own.map(c => c.parentElement)
           .find(h => h && h.getBoundingClientRect().height > 0);
-        const cols = visHost ? own.filter(c => c.parentElement === visHost) : own;
+        // A hidden tab (or a collapsed host) reports every height as 0. Treating
+        // columns from TWO hosts as one chart would make hist.treatColumns
+        // rebuild into cols[0]'s host and remove the originals from the other,
+        // and the done flag then blocks any rebuild - the second host stays
+        // empty for good. When no host is visible, restrict to the first
+        // column's host instead of merging them.
+        const cols = visHost
+          ? own.filter(c => c.parentElement === visHost)
+          : (own[0] && own[0].parentElement ? own.filter(c => c.parentElement === own[0].parentElement) : own);
         // v1.8.1: only THIS account's keys (v1.7.3 scoped them; reading every
         // bgd_qs_stars_* key mixed other accounts' values into this histogram).
         const scope = accountKey();
@@ -3692,11 +3706,19 @@
           if (!resp || !resp.ok || !Array.isArray(resp.ratings) || !resp.ratings.length) return;
           const patch = {};
           resp.ratings.forEach(r => {
-            if (r && /^\d{1,12}$/.test(String(r.gameId)) && typeof r.stars === 'number') {
-              patch[prefix + r.gameId] = r.stars;
+            if (!r || !/^\d{1,12}$/.test(String(r.gameId))) return;
+            // Storage values are the same strict quarter contract every other
+            // writer follows: a server value outside (0,5] or off the quarter
+            // grid is corrupt, never a rating to persist.
+            const stars = validStoredStars(r.stars);
+            if (stars == null) return;
+            patch[prefix + r.gameId] = stars;
+          });
+          if (Object.keys(patch).length) chrome.storage.local.set(patch, () => {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+              console.warn(LOG, 'own server seed failed:', chrome.runtime.lastError.message);
             }
           });
-          if (Object.keys(patch).length) chrome.storage.local.set(patch);
         });
       });
     } catch (_) {
@@ -4069,6 +4091,7 @@
     // click that produced it (v1.9.2 fix); it is retired when N changes.
     filterExactKey = '';
     filterExactStars.clear();
+    filterBinFallback.clear();
     filterReqSeq++;
     // v1.13.13: keep a guard that refers to the CURRENT URL (just set by the
     // native-cancel hook, or re-armed by popstate); real navigations away drop it.
@@ -4388,7 +4411,14 @@
   // dropped (v1.3.17 N5: forgetting an id reopens the late-restamp window, and
   // monotonic ids make the memory cost trivial).
   const cancelledReqIds = new Map();
-  const BRIDGE_PROTOCOL = 2; // keep in sync with bridge-main.js PROTO_VERSION
+  // The MAIN-world bridge stamps its protocol version on <html>
+  // (data-qs-proto); read it so the two halves can never silently disagree
+  // after one side ships first. The constant is the fallback for a missing
+  // stamp (bridge not injected on this page).
+  const BRIDGE_PROTOCOL = (() => {
+    const stamped = parseInt(document.documentElement.getAttribute('data-qs-proto'), 10);
+    return stamped > 0 ? stamped : 2;
+  })();
 
   function bridgeRespond(reqId, op, result, nonce) {
     // Race#10: never stamp a response for a cancelled (timed-out) request — the
@@ -4512,7 +4542,12 @@
           // diagnostics for the §6h spike: the scope-keyed row cache
           staticRow4001: staticRowStars.has('4001') ? staticRowStars.get('4001') : 'absent',
         } : 'error: forbidden';
-        else if (op === 'scan') { scan(); result = 'ok'; }
+        else if (op === 'scan') {
+          // A scan reads/writes storage through adoption and can replace the
+          // filter URL: same harness-only rule as every other side-effecting op.
+          if (!harness) result = 'error: forbidden';
+          else { scan(); result = 'ok'; }
+        }
         // test/debug hook: re-run a game's init decision path (storage restore +
         // stale revalidation) without a page reload — used by the CDP suite to
         // exercise the conservative-wipe guard deterministically. `logId` optionally

@@ -2,6 +2,17 @@
 
 ### Changed
 
+- (2.8.105) The rating filter now compares a server-derived rating at the same
+  half-star bin the site renders it in, so a game whose true quarter matches the
+  filter is no longer hidden by a floor mismatch. The journal modal now saves and
+  upgrades the game it was opened for even when it was opened from a feed, list
+  or profile card over a different game page. The own-profile ratings histogram
+  no longer merges two hidden tabs into one chart and leaves the second one
+  empty. Quarter-star labels below one star drop the leading zero. On busy pages
+  the page observer skips the nav-link and review re-scans unless a change
+  actually touches them, and the two halves of the page bridge now agree on the
+  protocol version by reading it off the page instead of keeping hand-synced
+  copies.
 - (2.8.104) Deleting local data now re-syncs from the server instead of
   leaving the wipe sticky. The wipe clears the account's pull watermark, so
   the next pull re-downloads the server's whole batch and the local copy is

@@ -102,6 +102,59 @@
       .find(x => (x.textContent || '').trim() === 'My Profile') || null;
   }
 
+  // Cheap relevance test for a mutation batch: only a node that IS an anchor,
+  // contains one, or sits inside one can change the nav identity link. Without
+  // it every childList batch on a feed/collection page re-ran the full anchor
+  // scan in refreshIdentityLink.
+  function nodeTouchesIdentity(node) {
+    if (!node) return false;
+    if (node.nodeType === 1) {
+      if (node.tagName === 'A') return true;
+      if (node.querySelector && node.querySelector('a')) return true;
+    }
+    const parent = node.parentNode;
+    return !!(parent && parent.nodeType === 1 &&
+      (parent.tagName === 'A' || (parent.closest && parent.closest('a'))));
+  }
+  // Does node equal el or contain it? Used once the identity link is known: a
+  // feed card full of anchors cannot affect it while it is still connected, so
+  // the batch is irrelevant and no anchor scan runs.
+  function subtreeTouches(node, el) {
+    if (!node || !el) return false;
+    if (node === el) return true;
+    if (node.nodeType !== 1 || typeof node.contains !== 'function') return false;
+    return node.contains(el);
+  }
+  function batchTouchesIdentity(records) {
+    return records.some(rec => {
+      // A record without a type is the unit fixtures' childList shape.
+      if (rec.type === 'characterData') {
+        // The link's label text can change in place.
+        return !!(identityLink && rec.target && rec.target.parentNode &&
+          subtreeTouches(rec.target.parentNode, identityLink));
+      }
+      if (rec.type && rec.type !== 'childList') return false;
+      const t = rec.target;
+      if (identityLink) {
+        if (subtreeTouches(t, identityLink)) return true;
+        for (const n of rec.addedNodes) if (subtreeTouches(n, identityLink)) return true;
+        for (const n of rec.removedNodes) if (subtreeTouches(n, identityLink)) return true;
+        // Still in the document: unrelated additions cannot become the identity
+        // link until it goes away.
+        if (identityLink.isConnected !== false) return false;
+      }
+      // Unresolved (or the link is detached): the record's target is the
+      // container, so only an anchor target (or one inside an anchor) matters -
+      // never "does this container hold any anchor", which would re-open the
+      // full scan on every body-level batch. Added/removed nodes are checked
+      // for an anchor of their own.
+      if (t && t.nodeType === 1 && (t.tagName === 'A' || (t.closest && t.closest('a')))) return true;
+      for (const n of rec.addedNodes) if (nodeTouchesIdentity(n)) return true;
+      for (const n of rec.removedNodes) if (nodeTouchesIdentity(n)) return true;
+      return false;
+    });
+  }
+
   function selfUsername() {
     if (selfUsernameCache !== undefined) return selfUsernameCache;
     const now = Date.now();
@@ -306,13 +359,24 @@
     }
   }
   refreshIdentityLink();
-  if (document.body) {
-    const authMo = new MutationObserver(() => resetIdentity());
-    authMo.observe(document.body, { attributes: true, attributeFilter: ['data-authenticated'] });
+  // The auth-marker observer must follow the BODY across Turbo navigations:
+  // Turbo replaces document.body, and an observer left on the detached old body
+  // would never see a later data-authenticated flip.
+  let authMo = null;
+  let authTarget = null;
+  function armAuthMo() {
+    const body = document.body;
+    if (!body || body === authTarget) return;
+    // observe() on the new body without disconnecting the old one: the old body
+    // is detached after a Turbo swap, and an observer may watch several targets.
+    if (!authMo) authMo = new MutationObserver(() => resetIdentity());
+    authTarget = body;
+    authMo.observe(body, { attributes: true, attributeFilter: ['data-authenticated'] });
   }
+  armAuthMo();
 
   const mainMo = new MutationObserver(records => {
-    if (records.some(rec => rec.type === 'childList')) refreshIdentityLink();
+    if (batchTouchesIdentity(records)) refreshIdentityLink();
     if (ownModule && typeof ownModule.onMutations === 'function') ownModule.onMutations(records);
     if (foreignModule && typeof foreignModule.onMutations === 'function') foreignModule.onMutations(records);
   });
@@ -334,6 +398,7 @@
     navPending = true;
     setTimeout(() => {
       navPending = false;
+      armAuthMo(); // Turbo may have swapped the body element
       if (ownModule && typeof ownModule.onTurboLoad === 'function') ownModule.onTurboLoad();
       if (foreignModule && typeof foreignModule.onTurboLoad === 'function') foreignModule.onTurboLoad();
     }, 0);

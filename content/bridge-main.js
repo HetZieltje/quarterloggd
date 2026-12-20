@@ -23,6 +23,9 @@
     // isolated script (extension updated mid-tab) fails loudly instead of an
     // 'unknown op' string being mistaken for a result.
     var PROTO_VERSION = 2;
+    // Stamp the protocol version on <html> so the isolated side reads THIS
+    // value instead of keeping a hand-synced copy that can drift.
+    try { document.documentElement.setAttribute('data-qs-proto', String(PROTO_VERSION)); } catch (_) {}
     // Request ids and nonces correlate concurrent callers; both request channels
     // are page-writable, so they do not authenticate messages against page code.
     // The per-instance counter also prevents accidental collisions between bridge
@@ -151,9 +154,11 @@
   var api = {
     bridge: true,
     get version() { return document.documentElement.dataset.bgdQsVersion || null; },
-    scan: function () { return call("scan", {}); },
   };
   if (harness) {
+    // scan is harness-only: the isolated side gates it with every other
+    // side-effecting op, so production never exposes it.
+    api.scan = function () { return call("scan", {}); };
     api.state = { get: readState, has: function (g) { return !!field(g); } };
     api.previews = { get: readPreview, has: function (g) { var w = field(g); return !!(w && w.dataset.qsPreview != null); } };
     api.all = function () { return call("all", {}); };
