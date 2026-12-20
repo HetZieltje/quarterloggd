@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.94) The signed-in account is now always listed first in the accounts
+  section, so the account the connection follows is the one you see at the
+  top; the rest keep their previous order.
 - (2.8.93) The accounts section is now one consistent action matrix. Every
   account row carries the same four buttons: remove ratings, remove the
   account, delete it from the server, and download its backup. The bottom row
