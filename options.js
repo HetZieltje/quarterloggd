@@ -121,7 +121,7 @@
    var g=++statusGen;return send({type:msgType||'qs2_getStatus'}).then(function(r){
      if(g!==statusGen)return {ok:false,stale:true};
      if(!r.ok){state.status=null;state.connected=false;if(els.statusUser)els.statusUser.textContent='Not set up for sync';if(els.statusPull)els.statusPull.textContent='-';if(els.statusError)els.statusError.textContent=explainError(r.error)?explainError(r.error)[0]:'Unavailable';if(els.statusQueue)els.statusQueue.textContent='-';if(els.statusConnected)els.statusConnected.textContent='Sync status is unavailable right now.';if(els.statusSynced)els.statusSynced.textContent='';attentionShow('');retractPendingChallenge();renderDevices([]);renderAccounts();renderVisibility();return r;}
-     var status=r.status||r;state.status=status;renderStatus(status);renderDevices(Array.isArray(status.devices)?status.devices:[]);renderAccounts();loadExportScopes();
+     var status=r.status||r;state.status=status;renderStatus(status);var localDevs=Array.isArray(status.devices)?status.devices:[];send({type:'qs2_listServerDevices'}).then(function(sr){var merged=localDevs.slice();if(sr&&sr.ok&&Array.isArray(sr.devices)){sr.devices.forEach(function(sd){var have=merged.some(function(ld){return ld.deviceId===sd.deviceId;});if(!have)merged.push(sd);});}renderDevices(merged);},function(){renderDevices(localDevs);});renderAccounts();loadExportScopes();
      if(status.pending&&status.pending.token)adoptPendingChallenge(status);else retractPendingChallenge();
      return r;
    });

@@ -1390,6 +1390,39 @@
     return !!runtimeId && sender.id === runtimeId && !sender.tab;
   }
 
+  // The options Computers list only ever showed the device bindings that live
+  // on THIS browser, so a second computer synced to the same account never
+  // appeared. This signs GET /v1/me with each locally bound account and
+  // returns every non-revoked device the server knows for those accounts, so
+  // the list can show all synced computers, not just the local ones.
+  async function listServerDevices() {
+    const devices = await store.listDevices();
+    const byAccount = {};
+    devices.forEach(function (d) { if (d.account && !byAccount[d.account]) byAccount[d.account] = d; });
+    const out = [];
+    const seen = {};
+    const accounts = Object.keys(byAccount);
+    for (let i = 0; i < accounts.length; i++) {
+      const acct = accounts[i];
+      let res = null;
+      try { res = await engine.signedRequest(byAccount[acct], 'GET', '/v1/me'); } catch (_) { res = null; }
+      if (!(res && res.ok && res.json && Array.isArray(res.json.devices))) continue;
+      res.json.devices.forEach(function (sd) {
+        if (!sd || !sd.device_id || seen[sd.device_id]) return;
+        seen[sd.device_id] = true;
+        if (sd.revoked_at) return;
+        out.push({
+          deviceId: sd.device_id,
+          account: acct,
+          name: sd.name || null,
+          createdAt: sd.created_at || 0,
+          lastSeenAt: sd.last_seen_at || 0,
+          current: devices.some(function (ld) { return ld.deviceId === sd.device_id; })
+        });
+      });
+    }
+    return { ok: true, devices: out };
+  }
   async function deleteCloudAccount(msg) {
     return devices && devices.deleteCloudAccount ? devices.deleteCloudAccount(msg) : { ok: false, error: 'not_bound' };
   }
@@ -1470,6 +1503,7 @@
         case 'qs2_verifyPowSolve': return await verifyPowSolve(msg);
         case 'qs2_verifyPowComplete': return await verifyPowComplete(msg);
         case 'qs2_deleteCloudAccount': return await deleteCloudAccount(msg);
+        case 'qs2_listServerDevices': return await listServerDevices();
         case 'qs2_getDebugLog': return await getDebugLog();
         default: return { ok: false, error: 'unknown_type' };
       }

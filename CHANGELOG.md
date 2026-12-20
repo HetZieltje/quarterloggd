@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.96) The Computers list now shows every computer synced to the account,
+  not just the ones bound on this browser. It signs the server's device list
+  for each bound account and merges those rows in, so a laptop or another
+  browser that is syncing the same account appears as its own row instead of
+  being invisible.
 - (2.8.95) The shared backup/restore status banner no longer sits sandwiched
   between the backup buttons and the remove-all/delete buttons. It now sits at
   the bottom of the accounts section, after every button group, so results are
