@@ -505,7 +505,10 @@
     // after Start, before any status refresh has reported the challenge.
     els.newlistLink.href = listsPageUrl(state.pendingUsername || (mine && mine.username) || wizardUsername());
     els.profileLink.href = SETTINGS_URL;
-    els.expiry.textContent = 'This code works once and expires after 15 minutes.';
+    var expiresAt = (mine && mine.expiresAt) || state.pendingExpiresAt;
+    els.expiry.textContent = expiresAt
+      ? 'This code expires ' + formatTime(expiresAt) + ' (single use).'
+      : 'This code works once and expires after 15 minutes.';
     els.copy.disabled = !token;
     setStep('token');
     // Resume or start the automatic list check exactly once per token:

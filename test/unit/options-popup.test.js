@@ -425,23 +425,30 @@ test('options signed-out session keeps the binding and its turn-off control', as
   assert.equal(ctx.els['sync-actions'].classList.contains('hidden'), false);
 });
 
-test('options getStatus failure resets the tiles instead of showing stale state', async function () {
+test('options getStatus failure keeps the last rendered lists', async function () {
   const ctx = bootOptions({
-    fixtures: { statusResponse: { ok: false, error: 'worker_down' } },
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        boundUser: 'Alice',
+        devices: [{ deviceId: 'dev1', account: 'Alice', name: 'Alice' }],
+        scopes: [{ sid: 'Alice', usernameHint: 'Alice', deviceId: 'dev1', stars: 3, queuedLive: 0 }],
+      }),
+    },
   });
   await flush();
   const els = ctx.els;
-  assert.equal(els['status-user'].textContent, 'Not set up for sync');
-  assert.equal(els['status-pull'].textContent, '-');
-  assert.match(els['status-error'].textContent, /could not finish checking your sync status/);
-  assert.equal(els['status-error'].classList.contains('error-text'), false);
-  assert.equal(els['status-queue'].textContent, '-');
-  assert.equal(els['status-connected'].textContent, 'Sync status is unavailable right now.');
-  assert.equal(els['status-synced'].textContent, '');
-  assert.equal(els['connect-card'].classList.contains('hidden'), true);
-  assert.equal(els['disconnect'].classList.contains('hidden'), true);
-  assert.match(els['device-list'].textContent, /No computers set up for sync yet\./);
-  assert.equal(els['account-list'].textContent, 'No accounts on this computer yet.');
+  // The good status rendered the computer row and the account row.
+  assert.match(els['device-list'].textContent, /Alice/);
+  assert.match(els['account-list'].textContent, /Alice/);
+  // A failing status check must not wipe them.
+  ctx.fixtures.statusResponse = { ok: false, error: 'worker_down' };
+  els['refresh-status'].click();
+  await flush();
+  assert.match(els['device-list'].textContent, /Alice/);
+  assert.match(els['account-list'].textContent, /Alice/);
+  // The refresh surfaces the problem without clearing the lists.
+  assert.match(ctx.els['attention'].textContent, /could not finish checking your sync status/);
 });
 
 test('options Refresh button runs a real sync check and shows busy feedback', async function () {
@@ -507,8 +514,8 @@ test('options settings save failure shows the error and reloads the stored value
   ctx.els['show-others'].checked = false;
   ctx.els['show-others'].fire('change');
   await flush();
-  assert.equal(ctx.els['sync-result'].classList.contains('error'), true);
-  assert.match(ctx.els['sync-result'].textContent, /could not be saved/);
+  assert.equal(ctx.els['settings-result'].classList.contains('error'), true);
+  assert.match(ctx.els['settings-result'].textContent, /could not be saved/);
   // The failed save reloads settings, so the control snaps back.
   assert.equal(ctx.els['show-others'].checked, true);
 });
@@ -725,8 +732,21 @@ test('options import rejects an invalid file and an unreadable file', async func
   ctx.els['import-input'].files = [makeFile('bad.json', 'not json')];
   ctx.els['import-input'].fire('change');
   await flush();
-  assert.equal(ctx.els['backup-result'].textContent, 'That file could not be read.');
+  assert.equal(ctx.els['backup-result'].textContent, 'That file could not be read. Choose a Quarterloggd backup file and try again.');
   assert.equal(ctx.els['backup-result'].classList.contains('error'), true);
+  assert.equal(callsOf(ctx.chrome, 'qs2_import').length, 0);
+
+  // A wrong format reads as invalid_format, a malformed record as invalid_import.
+  ctx.els['import-input'].files = [makeFile('wrong.json', JSON.stringify({ format: 'other', version: 1, ratings: [] }))];
+  ctx.els['import-input'].fire('change');
+  await flush();
+  assert.equal(ctx.els['backup-result'].textContent, 'That file is not a Quarterloggd backup. Choose another file and try again.');
+  assert.equal(callsOf(ctx.chrome, 'qs2_import').length, 0);
+
+  ctx.els['import-input'].files = [makeFile('bad-record.json', v1Text([{ gameId: 'abc', stars: 4, updatedAt: 1000 }]))];
+  ctx.els['import-input'].fire('change');
+  await flush();
+  assert.equal(ctx.els['backup-result'].textContent, 'That file could not be restored. Choose a Quarterloggd backup file and try again.');
   assert.equal(callsOf(ctx.chrome, 'qs2_import').length, 0);
 
   ctx.els['import-input'].files = [{
@@ -765,8 +785,8 @@ test('options connect: invalid username errors, valid start shows the challenge,
   els['start-challenge'].click();
   await flush();
   assert.equal(callsOf(ctx.chrome, 'qs2_startChallenge').length, 0);
-  assert.equal(els['sync-result'].classList.contains('error'), true);
-  assert.match(els['sync-result'].textContent, /Valid Backloggd username|username/i);
+  assert.equal(els['connect-result'].classList.contains('error'), true);
+  assert.match(els['connect-result'].textContent, /Valid Backloggd username|username/i);
 
   els['username-input'].value = 'Alice';
   els['start-challenge'].click();
@@ -777,7 +797,7 @@ test('options connect: invalid username errors, valid start shows the challenge,
   assert.equal(els['challenge-token'].value, 'TOK-OPTS-1');
   assert.match(els['challenge-expiry'].textContent, /This code expires .*\(single use\)/);
   assert.doesNotMatch(els['challenge-expiry'].textContent, /Token/);
-  assert.match(els['sync-result'].textContent, /Code created\. Create a public list with this code as its title, then press Check\./);
+  assert.match(els['connect-result'].textContent, /Code created\. Create a public list with this code as its title, then press Check\./);
 
   els['verify-challenge'].click();
   await flush();
@@ -785,18 +805,16 @@ test('options connect: invalid username errors, valid start shows the challenge,
   assert.equal(verify.length, 1);
   assert.equal(verify[0].token, 'TOK-OPTS-1');
   assert.equal(verify[0].carrier, 'list_title');
-  assert.equal(els['sync-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
+  assert.equal(els['connect-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
   assert.equal(els['challenge-box'].classList.contains('hidden'), true);
   assert.equal(els['challenge-token'].value, '');
 });
 
-test('options verify falls back to the bio carrier when the list is not visible yet', async function () {
+test('options verify retry keeps the list carrier', async function () {
   const ctx = bootOptions({
     override: function (msg) {
       if (msg.type === 'qs2_verify') {
-        return msg.carrier === 'list_title'
-          ? { ok: false, error: 'token_not_found' }
-          : { ok: true, username: 'Alice' };
+        return { ok: false, error: 'token_not_found' };
       }
       return undefined;
     },
@@ -810,8 +828,9 @@ test('options verify falls back to the bio carrier when the list is not visible 
   const verify = callsOf(ctx.chrome, 'qs2_verify');
   assert.equal(verify.length, 2);
   assert.equal(verify[0].carrier, 'list_title');
-  assert.equal(Object.prototype.hasOwnProperty.call(verify[1], 'carrier'), false);
-  assert.equal(ctx.els['sync-result'].textContent, 'Sync is on for Alice. You can delete the list now.');
+  assert.equal(verify[1].carrier, 'list_title');
+  // The list is still not visible, so the banner keeps the token_not_found copy.
+  assert.match(ctx.els['connect-result'].textContent, /cannot see a public list with this code as its title yet/);
 });
 
 test('options verify failure never overwrites the banner when a binding already exists', async function () {
@@ -830,9 +849,9 @@ test('options verify failure never overwrites the banner when a binding already 
   els['verify-challenge'].click();
   await flush();
   // The check failed, so the banner stays a failure even though a binding exists.
-  assert.equal(els['sync-result'].classList.contains('error'), true);
-  assert.doesNotMatch(els['sync-result'].textContent, /Sync is on/);
-  assert.match(els['sync-result'].textContent, /limiting new codes/);
+  assert.equal(els['connect-result'].classList.contains('error'), true);
+  assert.doesNotMatch(els['connect-result'].textContent, /Sync is on/);
+  assert.match(els['connect-result'].textContent, /limiting new codes/);
 });
 
 test('options verify blocked by Backloggd points to the popup', async function () {
@@ -846,9 +865,26 @@ test('options verify blocked by Backloggd points to the popup', async function (
   await flush();
   els['verify-challenge'].click();
   await flush();
-  assert.equal(els['sync-result'].classList.contains('error'), true);
-  assert.match(els['sync-result'].textContent, /Backloggd is blocking checks/);
-  assert.match(els['sync-result'].textContent, /Finish the check in the Quarterloggd popup\./);
+  assert.equal(els['connect-result'].classList.contains('error'), true);
+  assert.match(els['connect-result'].textContent, /Backloggd is blocking checks/);
+  assert.match(els['connect-result'].textContent, /Finish the check in the Quarterloggd popup\./);
+});
+
+test('options pubkey_mismatch offers the new-account claim with the checkbox set', async function () {
+  const ctx = bootOptions({
+    fixtures: { verifyResponse: { ok: false, error: 'pubkey_mismatch' } },
+  });
+  await flush();
+  const els = ctx.els;
+  els['username-input'].value = 'Alice';
+  els['start-challenge'].click();
+  await flush();
+  els['verify-challenge'].click();
+  await flush();
+  // The claim box opens ready to set up as a new account.
+  assert.equal(els['claim-box'].classList.contains('hidden'), false);
+  assert.equal(els['claim-new-account'].checked, true);
+  assert.equal(els['claim-confirm'].disabled, false);
 });
 
 test('options Enter in the username / token fields starts and verifies', async function () {
@@ -1255,7 +1291,7 @@ test('popup resumes a stored pending challenge on the token step', async functio
   assert.equal(verify[0].carrier, 'list_title');
   assert.equal(els['pp-auto-fail'].textContent, 'The server cannot see a public list with this code as its title yet. Check that the list is public and the title matches the code exactly, then try again.');
   assert.equal(els['pp-retry'].classList.contains('hidden'), false);
-  assert.equal(els['pp-expiry'].textContent, 'This code works once and expires after 15 minutes.');
+  assert.match(els['pp-expiry'].textContent, /^This code expires .*\(single use\)\.$/);
 });
 
 test('popup boot survives settings/status failures and renders defaults', async function () {
@@ -1351,7 +1387,7 @@ test('popup start challenge: invalid username errors, valid shows token step and
   assert.equal(els['pp-step-token'].classList.contains('hidden'), false);
   assert.equal(els['pp-step-user'].classList.contains('hidden'), true);
   assert.equal(els['pp-token'].textContent, 'TOK123');
-  assert.equal(els['pp-expiry'].textContent, 'This code works once and expires after 15 minutes.');
+  assert.match(els['pp-expiry'].textContent, /^This code expires .*\(single use\)\.$/);
   assert.equal(els['pp-newlist-link'].href, 'https://backloggd.com/u/Alice/lists');
   assert.equal(els['pp-copy'].disabled, false);
   // The automatic list check ran once and its failure is the visible state.

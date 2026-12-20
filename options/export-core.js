@@ -292,16 +292,30 @@
     };
   }
 
-  /* JSON text -> validated export. Never throws. */
+  /* JSON text -> validated export. Never throws.
+   * Parse failures speak the worker's import error codes so the options
+   * page can map them through the shared error copy; validate() keeps
+   * its descriptive messages for createExport/merge callers. */
   function parse(text) {
     if (typeof text !== 'string') return fail('file content is not text');
     var data;
     try {
       data = JSON.parse(text);
     } catch (error) {
-      return fail('invalid JSON: ' + error.message);
+      return fail('invalid_json');
     }
-    return validate(data);
+    var result = validate(data);
+    if (!result.ok) return fail(importErrorCode(result.error));
+    return result;
+  }
+
+  // The pre-check rejects what the worker rejects (non-JSON, wrong
+  // format/version, malformed records, duplicate gameIds) and speaks the
+  // same error codes the worker's import path uses.
+  function importErrorCode(error) {
+    var e = String(error || '');
+    if (/^(export must be a JSON object|"format must be|version must be|ratings must be an array|accounts must be an array)/.test(e)) return 'invalid_format';
+    return 'invalid_import';
   }
 
   /* Builds a validated export object from raw rating records.

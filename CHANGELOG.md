@@ -2,6 +2,19 @@
 
 ### Changed
 
+- (2.8.106) The options page no longer stacks its connect, settings and sync
+  result messages into one slot, so a settings or refresh result no longer
+  overwrites the "Code created" message. Retrying the list-title check keeps the
+  list carrier instead of quietly falling back to the profile-text carrier. Bulk
+  remove and bulk delete now report a failure instead of claiming every account
+  was removed when a request failed. The connect flow shows its own error copy,
+  for example that your code stays valid, instead of the status-tile wording,
+  and the new-account claim box appears ready to confirm. A transient status
+  failure keeps the last rendered Computers list and accounts instead of wiping
+  them, the import pre-check shows the specific file error, the popup expiry line
+  reads the real challenge expiry instead of a hardcoded fifteen minutes, and the
+  refresh button now says "Could not finish checking your sync status" when the
+  check fails.
 - (2.8.105) The rating filter now compares a server-derived rating at the same
   half-star bin the site renders it in, so a game whose true quarter matches the
   filter is no longer hidden by a floor mismatch. The journal modal now saves and

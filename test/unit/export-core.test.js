@@ -210,7 +210,7 @@ test('parse handles valid and invalid JSON without throwing', () => {
 
   const invalid = core.parse('{not json');
   assert.equal(invalid.ok, false);
-  assert.match(invalid.error, /invalid JSON/);
+  assert.equal(invalid.error, 'invalid_json');
 
   assert.equal(core.parse(null).ok, false);
 });
