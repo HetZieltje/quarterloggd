@@ -372,7 +372,9 @@ test('qs2_getProfileRatings validates, clamps and caches', async function () {
   const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.equal(first.ok, true);
   assert.deepEqual(first.ratings, [{ gameId: '111', stars: 4.25 }]);
-  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterloggd' });
+  // Reading the same profile again is answered from the cache the first read
+  // filled, so the router makes no second network round trip.
+  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.equal(second.cached, true);
   assert.equal(calls, 1);
   assert.deepEqual(
@@ -395,9 +397,18 @@ test('profile cache keys on the resolved user id when the read tier returns one'
   const router = makeRouter(rig);
   const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.equal(first.cached, false);
+  // A different name for the SAME user (the read tier returns userId 42 for
+  // both) shares the user-keyed cache entry, so the second read is cached. It
+  // still costs one fetch: the router must ask the server that quarterloggd is
+  // user 42 before it can reuse the entry.
   const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterloggd' });
   assert.equal(second.cached, true);
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
+  // Now that quarterloggd's id hint is remembered, a third read takes the fast
+  // path and makes no further fetch.
+  const third = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterloggd' });
+  assert.equal(third.cached, true);
+  assert.equal(calls, 2);
 });
 
 test('profile lookup uses the signed read tier when a device is bound', async function () {
@@ -639,7 +650,9 @@ test('profile 404 -> notShared and negative-cached until the TTL expires', async
   const router = makeRouter(rig);
   const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.deepEqual(first, { ok: true, ratings: [], cached: false, notShared: true });
-  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterloggd' });
+  // The same profile again inside the negative TTL is served the 404 entry the
+  // first read wrote, so no second round trip.
+  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.equal(second.cached, true);
   assert.equal(calls, 1, 'negative entry served from the cache');
   rig.clock.now += 60 * 1000 + 1; // past PROFILE_CACHE_NEGATIVE_MS
@@ -732,6 +745,9 @@ test('setSettings records a pending share push when the PATCH fails', async func
       return { status: 200, body: { ratings: [] } };
     },
   });
+  // The share toggle only pushes to the server in sync mode; seed sync before
+  // binding so the toggle takes the signed PATCH path this test exercises.
+  await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct', { deviceId: 'd1' });
   const router = makeRouter(rig);
   const res = await router.handle({ type: 'qs2_setSettings', patch: { shareEnabled: false } });
