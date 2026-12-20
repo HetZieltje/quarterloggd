@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.99) The Computers list now shows one card per physical computer instead
+  of one row per account binding. This machine's card carries a "This machine"
+  indicator and lists every account bound to it, each with its own Remove.
+  Other computers are labelled "Other computer" and list the account they sync,
+  so the same computer bound to two accounts no longer appears twice.
 - (2.8.98) The Computers list now asks the server for its device list inside
   the same status call the page already uses, so the merged rows no longer
   depend on a second message that can fail silently. A one-line summary under

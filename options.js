@@ -64,19 +64,36 @@
  }
  function focusKey(container){var active=document.activeElement;if(!container||!active||!container.contains(active))return null;while(active&&active!==container){if(active.getAttribute&&active.getAttribute('data-focus-key'))return active.getAttribute('data-focus-key');active=active.parentNode;}return null;}
  function restoreListFocus(container,key){if(!key)return;var nodes=container.querySelectorAll('[data-focus-key]');for(var i=0;i<nodes.length;i++){if(nodes[i].getAttribute('data-focus-key')===key){nodes[i].focus();return;}}container.focus();}
- function renderDevices(devices,note){
-   if(!els.deviceList)return;var status=state.status||{};var signature=JSON.stringify({devices:devices,note:note||'',current:status.deviceId||(status.device&&status.device.deviceId)||null});if(signature===deviceListSignature)return;var focused=focusKey(els.deviceList);deviceListSignature=signature;els.deviceList.textContent='';
-   if(!devices.length){var e=document.createElement('li');e.className='muted';e.textContent='No computers set up for sync yet.';els.deviceList.appendChild(e);if(note){var n0=document.createElement('li');n0.className='muted';n0.textContent=note;els.deviceList.appendChild(n0);}restoreListFocus(els.deviceList,focused);return;}
-   var cur=status.deviceId||(status.device&&status.device.deviceId)||null;
-   devices.forEach(function(dev){
-     var li=document.createElement('li');li.className='device';var info=document.createElement('div');info.className='device-info';var isCur=Boolean(dev.current||dev.currentDevice||(cur&&dev.deviceId===cur));
-     var customName=(dev.name&&dev.name!==(dev.username||dev.account))?dev.name:null;var acct=customName||dev.username||dev.account||'An account';var nm=document.createElement('span');nm.className='device-name';if(isCur){var inp=document.createElement('input');inp.type='text';inp.className='device-name-input';inp.value=customName||'';inp.setAttribute('placeholder','Name this computer');inp.setAttribute('maxlength','48');inp.spellcheck=false;inp.autocomplete='off';inp.setAttribute('aria-label','Name this computer');inp.setAttribute('data-focus-key','device-name:'+String(dev.deviceId||dev.id||acct));inp.style.width=Math.max(customName?customName.length:0,18)+2+'ch';var commit=function(){var v=inp.value.trim();if(v===(customName||''))return;saveComputerName(v);};inp.addEventListener('change',commit);inp.addEventListener('keydown',function(ev){if(ev.key==='Enter'){ev.preventDefault();commit();}});nm.appendChild(inp);var b=document.createElement('span');b.className='device-badge';b.textContent=acct;nm.appendChild(b);}else{nm.textContent='Other computer syncing '+acct;}
-     var meta=document.createElement('span');meta.className='device-meta';var bits=['syncing '+acct];if(dev.lastSeenAt)bits.push('last synced '+timeAgo(dev.lastSeenAt));else if(dev.createdAt)bits.push('set up '+timeAgo(dev.createdAt));meta.textContent=bits.join(' \u00b7 ');
-     info.appendChild(nm);info.appendChild(meta);li.appendChild(info);
-     var btn=document.createElement('button');btn.type='button';btn.className='danger small';btn.textContent='Remove';btn.setAttribute('data-tip',isCur?'Stops this computer syncing this account. Its saved ratings stay on this computer. Try again if the server could not be reached.':'Stops that computer syncing this account. Its saved ratings stay on that computer. Try again if the server could not be reached.');btn.setAttribute('data-tip-align','right');btn.setAttribute('aria-label',(isCur?'Remove this computer from sync for ':'Remove other computer from sync for ')+acct);btn.setAttribute('data-focus-key','device:'+String(dev.deviceId||dev.id||acct));
-     btn.addEventListener('click',function(){revokeDevice(dev,isCur);});li.appendChild(btn);els.deviceList.appendChild(li);
-   });if(note){var nl=document.createElement('li');nl.className='muted';nl.textContent=note;els.deviceList.appendChild(nl);}restoreListFocus(els.deviceList,focused);
- }
+  function renderDevices(localDevs,serverDevs,note){
+    if(!els.deviceList)return;var status=state.status||{};var cur=status.deviceId||(status.device&&status.device.deviceId)||null;
+    var localIds={};localDevs.forEach(function(d){if(d.deviceId)localIds[d.deviceId]=true;});
+    var machines=[];
+    if(localDevs.length)machines.push({self:true,bindings:localDevs});
+    var remotes=(serverDevs||[]).filter(function(d){return d.deviceId&&!localIds[d.deviceId];});
+    remotes.sort(function(a,b){return (b.lastSeenAt||b.createdAt||0)-(a.lastSeenAt||a.createdAt||0);});
+    remotes.forEach(function(d){machines.push({self:false,bindings:[d]});});
+    var signature=JSON.stringify({machines:machines,note:note||'',current:cur});if(signature===deviceListSignature)return;var focused=focusKey(els.deviceList);deviceListSignature=signature;els.deviceList.textContent='';
+    if(!machines.length){var e=document.createElement('li');e.className='muted';e.textContent='No computers set up for sync yet.';els.deviceList.appendChild(e);if(note){var n0=document.createElement('li');n0.className='muted';n0.textContent=note;els.deviceList.appendChild(n0);}restoreListFocus(els.deviceList,focused);return;}
+    machines.forEach(function(m){
+      var li=document.createElement('li');li.className='device device-card';var info=document.createElement('div');info.className='device-info';
+      var earliest=Infinity,latest=0;m.bindings.forEach(function(b){if(b.createdAt)earliest=Math.min(earliest,b.createdAt);if(b.lastSeenAt)latest=Math.max(latest,b.lastSeenAt);});
+      var nm=document.createElement('span');nm.className='device-name';
+      if(m.self){var curDev=null;m.bindings.forEach(function(b){if(cur&&b.deviceId===cur)curDev=b;});var curName=curDev&&curDev.name&&curDev.name!==(curDev.username||curDev.account)?curDev.name:null;var inp=document.createElement('input');inp.type='text';inp.className='device-name-input';inp.value=curName||'';inp.setAttribute('placeholder','Name this computer');inp.setAttribute('maxlength','48');inp.spellcheck=false;inp.autocomplete='off';inp.setAttribute('aria-label','Name this computer');inp.setAttribute('data-focus-key','device-name:'+String((curDev&&curDev.deviceId)||'self'));inp.style.width=Math.max(curName?curName.length:0,18)+2+'ch';var commit=function(){var v=inp.value.trim();if(v===(curName||''))return;saveComputerName(v);};inp.addEventListener('change',commit);inp.addEventListener('keydown',function(ev){if(ev.key==='Enter'){ev.preventDefault();commit();}});nm.appendChild(inp);var selfBadge=document.createElement('span');selfBadge.className='device-badge';selfBadge.textContent='This machine';nm.appendChild(selfBadge);}
+      else{nm.textContent='Other computer';}
+      var meta=document.createElement('span');meta.className='device-meta';var bits=[];if(earliest<Infinity)bits.push('set up '+timeAgo(earliest));if(latest)bits.push('last synced '+timeAgo(latest));meta.textContent=bits.join(' · ');
+      info.appendChild(nm);info.appendChild(meta);
+      var wrap=document.createElement('div');wrap.className='device-accounts';
+      m.bindings.forEach(function(b){
+        var acct=(b.username||b.account||'An account');
+        var row=document.createElement('div');row.className='device-account-row';
+        var lbl=document.createElement('span');lbl.className='device-name device-acct';lbl.textContent=acct;row.appendChild(lbl);
+        var isCur=Boolean(cur&&b.deviceId===cur);
+        var btn=document.createElement('button');btn.type='button';btn.className='danger small';btn.textContent='Remove';btn.setAttribute('data-tip',isCur?'Stops this computer syncing this account. Its saved ratings stay on this computer. Try again if the server could not be reached.':'Stops that computer syncing this account. Its saved ratings stay on that computer. Try again if the server could not be reached.');btn.setAttribute('data-tip-align','right');btn.setAttribute('aria-label',(isCur?'Remove this computer from sync for ':'Remove other computer from sync for ')+acct);btn.setAttribute('data-focus-key','device:'+String(b.deviceId||acct));
+        btn.addEventListener('click',function(){revokeDevice(b,isCur);});row.appendChild(btn);wrap.appendChild(row);
+      });
+      info.appendChild(wrap);li.appendChild(info);els.deviceList.appendChild(li);
+    });if(note){var nl=document.createElement('li');nl.className='muted';nl.textContent=note;els.deviceList.appendChild(nl);}restoreListFocus(els.deviceList,focused);
+  }
  function revokeDevice(device,isCurrent){
    if(!window.confirm(isCurrent?'Stop this computer syncing this account? Its saved ratings stay on this computer.':'Stop that computer syncing this account? Its saved ratings stay on that computer.'))return;
    send({type:'qs2_revokeDevice',deviceId:device.deviceId,account:device.account}).then(function(r){if(!r.ok){attentionShow(codeText(r.error,'That computer could not be removed from the sync account. Check your connection and try again.'));return;}attentionShow('');return loadStatus();});
@@ -121,7 +138,7 @@
    var g=++statusGen;var m={type:msgType||'qs2_getStatus'};if(!msgType||msgType==='qs2_getStatus')m.withServerDevices=true;return send(m).then(function(r){
      if(g!==statusGen)return {ok:false,stale:true};
      if(!r.ok){state.status=null;state.connected=false;if(els.statusUser)els.statusUser.textContent='Not set up for sync';if(els.statusPull)els.statusPull.textContent='-';if(els.statusError)els.statusError.textContent=explainError(r.error)?explainError(r.error)[0]:'Unavailable';if(els.statusQueue)els.statusQueue.textContent='-';if(els.statusConnected)els.statusConnected.textContent='Sync status is unavailable right now.';if(els.statusSynced)els.statusSynced.textContent='';attentionShow('');retractPendingChallenge();renderDevices([]);renderAccounts();renderVisibility();return r;}
-     var status=r.status||r;state.status=status;renderStatus(status);var localDevs=Array.isArray(status.devices)?status.devices:[];var merged=localDevs.slice();var note='';var sdev=Array.isArray(status.serverDevices)?status.serverDevices:null;if(sdev){var added=0;sdev.forEach(function(sd){var have=merged.some(function(ld){return ld.deviceId===sd.deviceId;});if(!have){merged.push(sd);added++;}});note='Server lookup found '+sdev.length+' device'+(sdev.length===1?'':'s')+' for the accounts on this computer'+(added?', '+added+' added here.':', none to add here.');if(Array.isArray(status.serverLookupErrors)&&status.serverLookupErrors.length)note+=' Some accounts said: '+status.serverLookupErrors.join('; ')+'.';}else if(status.serverLookup&&status.serverLookup!=='ok'){note='Server lookup failed: '+status.serverLookup+'.';}renderDevices(merged,note);renderAccounts();loadExportScopes();
+     var status=r.status||r;state.status=status;renderStatus(status);var localDevs=Array.isArray(status.devices)?status.devices:[];var note='';var sdev=Array.isArray(status.serverDevices)?status.serverDevices:null;if(sdev){var localIds={};localDevs.forEach(function(ld){localIds[ld.deviceId]=true;});var added=sdev.filter(function(sd){return !localIds[sd.deviceId];}).length;note='Server lookup found '+sdev.length+' device'+(sdev.length===1?'':'s')+' for the accounts on this computer'+(added?', '+added+' added here.':', none to add here.');if(Array.isArray(status.serverLookupErrors)&&status.serverLookupErrors.length)note+=' Some accounts said: '+status.serverLookupErrors.join('; ')+'.';}else if(status.serverLookup&&status.serverLookup!=='ok'){note='Server lookup failed: '+status.serverLookup+'.';}renderDevices(localDevs,sdev||[],note);renderAccounts();loadExportScopes();
      if(status.pending&&status.pending.token)adoptPendingChallenge(status);else retractPendingChallenge();
      return r;
    });
