@@ -2,6 +2,9 @@
 
 ### Changed
 
+- (2.8.91) The verify code no longer wears a pink focus ring. The code line is
+  a readout, not a control, so focusing it after Get a code no longer draws the
+  pink border around it in the popup and the settings page.
 - (2.8.90) Each account is now anchored on its numeric Backloggd user id, so
   one account under two names stays one account. The extension reads that id
   from the signed-in home page and sends it when a device verifies; the server

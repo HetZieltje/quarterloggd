@@ -86,7 +86,7 @@ button.small { min-height: calc(var(--control-h) - var(--space-2)); padding: var
 .error-text { color: var(--danger); }
 .challenge { margin-top: var(--space-3); padding: var(--space-4); background: rgba(255,255,255,.02); border: 1px dashed var(--border); border-radius: var(--radius-sm); }
 .challenge-line { margin: 0 0 var(--space-1); }
-#challenge-code-line:focus { outline: 2px solid var(--focus); outline-offset: 3px; }
+#challenge-code-line:focus { outline: none; }
 code { padding: 4px 8px; color: var(--focus); font-family: var(--mono); background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
 .steps { margin: var(--space-2) 0; padding-left: var(--space-2); list-style-position: inside; color: var(--faint); font-size: var(--text-md); }
 .steps li { margin: var(--space-2) 0; }

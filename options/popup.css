@@ -339,3 +339,6 @@ input[type="text"]:focus-visible {
 /* The username field shows its ring on mouse focus too; draw it inside the
    border so the focused field reads the same height as its button. */
 .pp-row input[type="text"]:focus-visible { outline-offset: -2px; }
+/* The code line is a status readout, not a control: no focus ring around it. */
+#pp-code-line:focus,
+#pp-code-line:focus-visible { outline: none; }
