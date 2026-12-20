@@ -1407,17 +1407,19 @@
       let res = null;
       try { res = await engine.signedRequest(byAccount[acct], 'GET', '/v1/me'); } catch (_) { res = null; }
       if (!(res && res.ok && res.json && Array.isArray(res.json.devices))) continue;
+      // The worker returns camelCase device rows (see server/src/handlers/me.js):
+      // deviceId, name, createdAt, lastSeenAt, revokedAt.
       res.json.devices.forEach(function (sd) {
-        if (!sd || !sd.device_id || seen[sd.device_id]) return;
-        seen[sd.device_id] = true;
-        if (sd.revoked_at) return;
+        if (!sd || !sd.deviceId || seen[sd.deviceId]) return;
+        seen[sd.deviceId] = true;
+        if (sd.revokedAt) return;
         out.push({
-          deviceId: sd.device_id,
+          deviceId: sd.deviceId,
           account: acct,
           name: sd.name || null,
-          createdAt: sd.created_at || 0,
-          lastSeenAt: sd.last_seen_at || 0,
-          current: devices.some(function (ld) { return ld.deviceId === sd.device_id; })
+          createdAt: sd.createdAt || 0,
+          lastSeenAt: sd.lastSeenAt || 0,
+          current: devices.some(function (ld) { return ld.deviceId === sd.deviceId; })
         });
       });
     }

@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.97) The Computers list now really shows the other synced computers.
+  The server lookup added in 2.8.96 read the device rows with the wrong
+  field names, so every row the server returned was dropped and the list
+  stayed local-only. The handler now reads the same camelCase fields the
+  worker sends, so a browser or laptop syncing the same account appears as
+  its own row from either view.
 - (2.8.96) The Computers list now shows every computer synced to the account,
   not just the ones bound on this browser. It signs the server's device list
   for each bound account and merges those rows in, so a laptop or another
