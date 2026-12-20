@@ -50,7 +50,7 @@ const KEPT_PREFIXES = [
   'bgd_qs2_proof_', 'bgd_qs2_retired_', 'bgd_qs2_merge_', 'bgd_qs2_active_scope',
   'bgd_qs2_active_account', 'bgd_qs2_session', 'bgd_qs2_pending_challenge',
   'bgd_qs2_settings', 'bgd_qs2_migrated_', 'bgd_qs2_siteuid_',
-  'bgd_qs2_combine_plan', 'bgd_qs2_share_push_pending',
+  'bgd_qs2_combine_plan', 'bgd_qs2_share_push_pending', 'bgd_qs2_registry_boot',
 ];
 
 async function keptSnapshot(store) {
@@ -67,7 +67,7 @@ async function seedKeptState(rig) {
     'bgd_qs2_scope_alice': { sid: 'Alice', userId: 7, publicId: null, username: 'Alice', at: rig.clock.now },
     'bgd_qs2_uid_7': { sid: 'Alice', userId: 7, publicId: null, username: 'Alice', at: rig.clock.now },
     'bgd_qs2_proof_alice': { userId: 7, publicId: null, username: 'Alice', at: rig.clock.now, source: 'bind' },
-    'bgd_qs2_scope_boot': { v: 1, at: rig.clock.now },
+    [rig.QS2Store.SCOPE_BOOT_KEY]: { v: 1, at: rig.clock.now },
   });
   await rig.store.setSession({ username: 'Alice', signedIn: true, at: rig.clock.now, sid: 'Alice' });
   await rig.store.setPending({

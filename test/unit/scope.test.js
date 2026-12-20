@@ -1216,3 +1216,21 @@ test('journal GC: done journal past the window is swept; reappeared family orpha
   const scopes = await rig.store.listScopes();
   assert.ok(scopes.some(function (s) { return s.sid === 'Src'; }), 'surfaced as a scope row');
 });
+
+/* ---------------- registry boot marker namespace ---------------- */
+
+test('the registry boot marker lives outside the scope namespace, so a user named boot keeps its alias', async function () {
+  assert.equal(S.SCOPE_BOOT_KEY, 'bgd_qs2_registry_boot');
+  const fresh = createRig();
+  await fresh.store.ensureScopeRegistry();
+  assert.deepEqual(Object.keys(fresh.chrome.storage.local._dump()).sort(), ['bgd_qs2_registry_boot']);
+  const rig = createRig();
+  await rig.seed({
+    [S.scopeKey('boot')]: aliasEntry({ sid: 'boot', userId: null, username: 'boot' }),
+  });
+  await rig.store.ensureScopeRegistry();
+  const dump = rig.chrome.storage.local._dump();
+  assert.equal(dump['bgd_qs2_scope_boot'].sid, 'boot');
+  assert.equal(dump['bgd_qs2_scope_boot'].username, 'boot');
+  assert.equal(dump['bgd_qs2_registry_boot'].v, S.REGISTRY_V);
+});

@@ -11,8 +11,10 @@
 //
 // v2.4.0 session-follow: when a browser session was reported (content script
 // -> bgd_qs2_session), it decides which device binding drives sync - only the
-// signed-in username's device pushes or pulls; signed out stops push/pull
-// entirely. With NO session ever reported the legacy rules apply unchanged.
+// signed-in username's proof-gated device pushes or pulls; signed out stops
+// push/pull entirely. Pull and drain both read the same eligibleDevices() set,
+// so a second account bound on this browser never rides the session's
+// requests. With NO session ever reported the legacy rules apply unchanged.
 //
 // Plain script (no bundler): QS2Sync in the service worker, CommonJS under Node.
 (function (root, factory) {
@@ -21,6 +23,17 @@
   else root.QS2Sync = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
+
+  // Shared timing constants live in keys.js (loaded before this file by
+  // importScripts, required here under Node) so the engine, the store and the
+  // router cannot drift apart on the proof TTLs or the tombstone retention.
+  const QS2Keys = (typeof module === 'object' && module.exports && typeof require === 'function')
+    ? require('./keys.js')
+    : (typeof globalThis !== 'undefined' ? globalThis.QS2Keys : null);
+  const {
+    TOMBSTONE_RETENTION_MS, PROOF_READ_TTL_MS, PROOF_DEVICE_TTL_MS,
+    isAllowedServerUrl,
+  } = QS2Keys;
 
   const DEBOUNCE_MS = 2000;
   const BACKOFF_BASE_MS = 1000;
@@ -33,9 +46,6 @@
   // 200 pages x 500 = the server's 100k per-user rating cap; hitting this means
   // the pull was truncated and must be surfaced, not silently accepted.
   const PULL_MAX_PAGES = 200;
-  // Server tombstones are retained at least 90 days; a device that has not
-  // pulled since then must ignore `since=` so it cannot miss deletes.
-  const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
   // Re-read a small window before lastPullAt so client clock skew cannot skip
   // records; the merge is idempotent (clamped LWW).
   const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -56,8 +66,10 @@
   // Date is response-time and second-resolution; writing this far behind it
   // keeps the reconciled meta at or before the worker's receive-time clamp.
   const PUSH_DATE_BACKOFF_MS = 15000;
-  const PROOF_READ_TTL_MS = 15 * 60 * 1000;
-  const PROOF_DEVICE_TTL_MS = 60 * 1000;
+  // The share flag is server state too, but reconciling it on every 1-minute
+  // pull alarm would spend ~1440 signed requests per device per day. An hour
+  // bounds that while still adopting a change made on another computer.
+  const SHARE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
   function parseRetryAfter(headers) {
     if (!headers) return 0;
@@ -248,6 +260,10 @@
     // consumers. Track which subsystem owns it so one subsystem's success
     // cannot erase a retry-pending failure from another subsystem.
     const lastErrorRecords = {};
+    // Per-account edit generation: a pull preloads merge caches before it takes
+    // the account lock per record, so an edit landing in between must make the
+    // merge re-read that game instead of judging it against the stale cache.
+    const editEpochs = {};
     // Bumped by disableSync(): in-flight pull/drain loops capture the epoch
     // when they start and abort at their next checkpoint when it moved, so
     // switching to local mode stops not only future but also pending work
@@ -278,27 +294,36 @@
         try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e && e.message) || e) }); } catch (_) {}
       }
     }
-    async function clearSubsystemError(source) {
-      // Compare the VISIBLE error against the record this subsystem last
-      // wrote - not inferErrorSource(current), which cannot recognize codes
-      // like http_503 (no pull/push prefix) and would leave them stuck.
+    // A success in one subsystem resolves the VISIBLE error only when that
+    // subsystem owns it. Ownership is read from the surviving error record,
+    // not from the caller: a queue_full recorded by the pull is still
+    // resolvable by the drain that emptied the queue (resolvedCode), and an
+    // http_503 recorded before an SW restart (no records survive) is treated
+    // as resolved by the next success instead of sticking forever.
+    async function clearSubsystemError(source, resolvedCode) {
       const prev = lastErrorRecords[source];
       delete lastErrorRecords[source];
       let settings = null;
       try { settings = await store.getSettings(); } catch (_) { settings = null; }
       const current = settings && settings.lastError;
-      // Protected codes (queue_full, device_revoked, ratings_guard) survive a
-      // success in ANOTHER subsystem, but a same-subsystem success still
-      // resolves them - e.g. a drained queue must clear its own queue_full.
-      if (protectedLastError(current) &&
-          !(prev && current === prev.code && inferErrorSource(current) === source)) return;
-      if (current && prev && current === prev.code) {
-        await store.setLastError(null).catch(function (e) {
-          try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e && e.message) || e) }); } catch (_) {}
-        });
-        return;
-      }
+      if (!current) return;
+      const explicitlyResolved = !!(resolvedCode && current === resolvedCode);
+      let owner = null;
+      Object.keys(lastErrorRecords).forEach(function (key) {
+        if (!owner && lastErrorRecords[key].code === current) owner = key;
+      });
+      if (!owner && prev && prev.code === current) owner = source;
+      const known = !!owner;
+      if (!owner) owner = inferErrorSource(current);
+      if (protectedLastError(current) && !explicitlyResolved && owner !== source) return;
+      // A known owner that is not this subsystem still has the error pending.
+      if (known && owner !== source && !explicitlyResolved) return;
+      if (owner !== source) delete lastErrorRecords[owner];
+      await store.setLastError(null).catch(function (e) {
+        try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.error_record_failed', { error: String((e && e.message) || e) }); } catch (_) {}
+      });
       const remaining = Object.keys(lastErrorRecords).map(function (key) { return lastErrorRecords[key]; })
+        .filter(function (rec) { return !explicitlyResolved || rec.code !== current; })
         .sort(function (a, b) { return b.at - a.at; });
       if (remaining.length) {
         await store.setLastError(remaining[0].code).catch(function (e) {
@@ -491,7 +516,13 @@
       if (tabsReconcileTimer) clearTimer(tabsReconcileTimer);
       tabsReconcileTimer = setTimer(function () {
         tabsReconcileTimer = null;
-        syncPullAlarm({ immediateOnOpen: true }).catch(function () {});
+        syncPullAlarm({ immediateOnOpen: true }).catch(function (err) {
+          try {
+            if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.tabs_reconcile_failed', {
+              error: String((err && err.message) || err),
+            });
+          } catch (_) { /* debug hook is best-effort */ }
+        });
       }, TAB_RECONCILE_DEBOUNCE_MS);
     }
 
@@ -634,21 +665,28 @@
       // The session decides which binding drives sync: its proof-gated
       // device when reported (unbound -> nothing to migrate or pull), all
       // bindings otherwise (legacy rule, unchanged).
-      let target = null;
-      if (session && session.signedIn) {
-        target = devices[0] || null;
-        if (!target) { setState('unbound'); return; }
-      }
       if (!devices.length) { setState('unbound'); return; }
-      const active = target ? target.account : await store.getActiveAccount();
+      // Migrate every eligible binding, not just the legacy active pointer:
+      // a fork sid lives at u:<publicId> and a second bound account has no
+      // ACTIVE_KEY entry, so a single-account call skipped them (and their
+      // requeue sweep). The active scope only orders the work; it never
+      // widens the set.
+      let active = null;
+      if (typeof store.getActiveScope === 'function') {
+        try { active = await store.getActiveScope(); } catch (_) { active = null; }
+      }
+      if (!active) active = await store.getActiveAccount();
+      const ordered = devices.slice().sort(function (a, b) {
+        return (b.account === active ? 1 : 0) - (a.account === active ? 1 : 0);
+      });
       let migratedNow = false;
       let migrationFailed = false;
       let revokedDuringMigration = false;
-      if (active) {
-        const migration = await migrateIfNeeded(active);
-        migratedNow = !!(migration && migration.ok);
-        migrationFailed = !!(migration && migration.ok === false);
-        revokedDuringMigration = !!(migration && migration.revoked);
+      for (const dev of ordered) {
+        const migration = await migrateIfNeeded(dev.account);
+        if (migration && migration.ok) migratedNow = true;
+        if (migration && migration.ok === false) migrationFailed = true;
+        if (migration && migration.revoked) revokedDuringMigration = true;
       }
       // migrateIfNeeded already did a full pull and merged it; pulling again
       // immediately would just repeat the same request. A FAILED migration
@@ -667,7 +705,13 @@
       setState(await deriveState());
       if (session && !session.signedIn) return; // signed out: nothing to arm
       if (devices.length) {
-        await pull().catch(function (err) { return recordError(err, 'pull_failed'); });
+        // No Backloggd tab is open: the pull alarm is disarmed and no page can
+        // have changed, so every SW wake must not spend a pull. Queued edits
+        // still drain (they exist independently of any open tab).
+        const tabs = await backloggdTabCount();
+        if (tabs !== 0) {
+          await pull().catch(function (err) { return recordError(err, 'pull_failed'); });
+        }
         scheduleDrain(0);
         // In-memory retry timers died with the previous SW instance; the
         // durable retryAt entries need their alarm shadow re-armed.
@@ -683,7 +727,15 @@
       const key = store.starsKey(account, gameId);
       if (await store.isEcho(account, key, newValue)) return;
       const stars = newValue === undefined || newValue === null ? 0 : validStars(newValue);
-      if (stars === null) return;
+      if (stars === null) {
+        // A corrupt capture value is not a user edit: record it instead of
+        // dropping the event without a trace.
+        await recordSubsystemError('invalid_rating', 'storage');
+        return;
+      }
+      // Bumped before the meta write below: a pull that preloaded its caches
+      // earlier re-reads this game inside mergeRecord's account lock.
+      editEpochs[account] = (editEpochs[account] || 0) + 1;
       try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('rating.captured', { account: account, gameId: gameId, from: oldValue, to: stars, at: now() }); } catch (_) {}
       const dev = account ? await store.getDevice(account) : null;
       const meta = {
@@ -761,12 +813,20 @@
     /* ---------------- signed requests ---------------- */
 
     async function signedRequest(dev, method, path, bodyObj) {
+      const settings = await store.getSettings();
+      const serverUrl = dev.serverUrl || settings.serverUrl;
+      // The device record is storage, not a trust anchor: re-check the
+      // allowlist here (isUsableDeviceRecord already filters reads) so a
+      // corrupted or foreign-written record can never redirect signed
+      // requests and rating bodies to another origin.
+      if (!isAllowedServerUrl(serverUrl)) {
+        await recordSubsystemError('invalid_server_url', 'auth');
+        throw new Error('invalid_server_url');
+      }
       const kp = await identity.getKeypair();
       const body = bodyObj === undefined ? '' : JSON.stringify(bodyObj);
       const timestamp = now();
       const nonce = identity.newNonce();
-      const settings = await store.getSettings();
-      const serverUrl = dev.serverUrl || settings.serverUrl;
       // The origin is part of the signed canonical (with the path, body hash,
       // timestamp, nonce and device id): a signature made for one server is
       // not replayable against another.
@@ -796,15 +856,21 @@
     async function fetchAllRatings(dev, since, epoch) {
       const records = [];
       let cursor = null;
+      let lastCursor = null;
+      let more = false;
       let guard = 0;
       let serverNow = null;
+      let serverClockAt = null;
       do {
         // A disable mid-pull stops further pages instead of fetching the
         // whole 100k set into memory first.
         if (epoch !== undefined && syncEpoch !== epoch) return { ok: false, reason: 'disabled' };
         const qs = [];
         if (since !== null && since !== undefined) qs.push('since=' + encodeURIComponent(String(since)));
-        if (cursor) qs.push('cursor=' + encodeURIComponent(String(cursor)));
+        // 0 is a valid cursor: test for absence, not truthiness.
+        if (cursor !== null && cursor !== undefined && cursor !== '') {
+          qs.push('cursor=' + encodeURIComponent(String(cursor)));
+        }
         const path = '/v1/ratings' + (qs.length ? '?' + qs.join('&') : '');
         const res = await signedRequest(dev, 'GET', path);
         if (!res.ok) return { ok: false, res: res };
@@ -826,35 +892,58 @@
         if (guard === 0) {
           const pageNow = Number(page.serverNow);
           serverNow = Number.isFinite(pageNow) && pageNow > 0 ? pageNow : null;
+          // The merge clamp needs a server-frame "now" too: the worker's
+          // serverNow when present, else its Date header. Without either,
+          // callers keep the local-clock fallback.
+          serverClockAt = serverNow;
+          if (serverClockAt === null) {
+            const headers = res.headers;
+            let raw = null;
+            if (headers && typeof headers.get === 'function') raw = headers.get('date') || headers.get('Date');
+            else if (headers) raw = headers.date !== undefined ? headers.date : headers.Date;
+            const parsed = raw === null || raw === undefined ? NaN : Date.parse(String(raw));
+            if (Number.isFinite(parsed) && parsed > 0) serverClockAt = parsed;
+          }
         }
-        if (page.more && (page.cursor === undefined || page.cursor === null || page.cursor === '')) {
-          // more:true without a cursor would silently truncate the pull and
-          // still advance the watermark; treat it like the page guard.
+        more = page.more === true;
+        if (more && (page.cursor === undefined || page.cursor === null || page.cursor === '')) {
+          // more:true without a consumable cursor would silently truncate the
+          // pull and still advance the watermark; treat it like the page guard.
           return { ok: false, reason: 'ratings_guard' };
         }
-        cursor = page.more ? page.cursor : null;
+        lastCursor = cursor;
+        cursor = more ? page.cursor : null;
+        if (more && lastCursor !== null && String(cursor) === String(lastCursor)) {
+          // A non-advancing cursor would refetch the same page until the cap.
+          return { ok: false, reason: 'ratings_guard' };
+        }
         guard++;
-      } while (cursor && guard < PULL_MAX_PAGES);
-      // A cursor still set at the guard means the pull was truncated (the
-      // server caps one user at 100k ratings); callers must surface it.
-      if (cursor) return { ok: false, reason: 'ratings_guard' };
-      return { ok: true, records: records, serverNow: serverNow };
+      } while (more && guard < PULL_MAX_PAGES);
+      // Still more at the guard means the pull was truncated (the server caps
+      // one user at 100k ratings); callers must surface it.
+      if (more) return { ok: false, reason: 'ratings_guard' };
+      return { ok: true, records: records, serverNow: serverNow, serverClockAt: serverClockAt };
     }
 
     async function mergeRecord(dev, rec, ctx) {
-      if (!rec || typeof rec !== 'object') return { applied: false };
+      if (!rec || typeof rec !== 'object') return { applied: false, invalid: true };
       const gameId = String(rec.gameId === undefined || rec.gameId === null ? '' : rec.gameId);
-      if (!/^\d{1,12}$/.test(gameId)) return { applied: false };
+      if (!/^\d{1,12}$/.test(gameId)) return { applied: false, invalid: true };
       const stars = validStars(rec.stars);
-      if (stars === null) return { applied: false };
+      if (stars === null) return { applied: false, invalid: true };
       const rawAt = Number(rec.updatedAt);
-      if (!Number.isFinite(rawAt) || rawAt < 0) return { applied: false };
+      if (!Number.isFinite(rawAt) || rawAt < 0) return { applied: false, invalid: true };
       // No server-frame conversion for LWW: the server stores the pushing
       // client's updatedAt (clamped to receive time), so both sides are
-      // already comparable-ish client stamps. Converting a behind-clock
-      // client's own record by its skew made it look older than its meta and
-      // re-queued + re-pushed it on every pull. Clamp only against the future.
-      const updatedAt = Math.min(rawAt, now());
+      // already comparable-ish client stamps. Clamp only against the future -
+      // and in the SERVER frame when the pull knows it: Math.min(rawAt, now())
+      // on a client behind the server stored a stamp below the server's, so
+      // every re-read window applied the same record again. Never clamp below
+      // the local clock either, so an ahead client keeps the old behavior.
+      const clockCeil = ctx && Number.isFinite(ctx.serverAt) && ctx.serverAt > 0
+        ? Math.max(ctx.serverAt, now())
+        : now();
+      const updatedAt = Math.min(rawAt, clockCeil);
       const deviceId = typeof rec.deviceId === 'string' ? rec.deviceId : '';
       // Dev-only trace: which record the merge saw and when, so a cross-device
       // conflict that lands on the wrong value can be pinned to a side.
@@ -866,6 +955,15 @@
       // Shared per-account lock with handleEdit: the read-decide-write below
       // must not interleave with a user edit's meta write.
       return store.withAccountLock(dev.account, async function () {
+        // An edit landed since the pull preloaded: the cached meta/stars/queue
+        // for this game are stale, so re-read them under the lock before the
+        // LWW decision (an older server record must not overwrite the edit).
+        if (ctx && ctx.metas && (editEpochs[dev.account] || 0) !== ctx.editEpoch) {
+          ctx.editEpoch = editEpochs[dev.account] || 0;
+          ctx.metas[gameId] = await store.getMeta(dev.account, gameId);
+          if (ctx.stars) ctx.stars[gameId] = await store.getStars(dev.account, gameId);
+          if (ctx.queue) ctx.queue = await store.getQueue(dev.account);
+        }
         // Bulk ctx (pull preloads listMeta/listStars/getQueue once per
         // device): avoids one getMeta round-trip per record on a cold
         // pull. Falls back to per-record reads when no ctx is supplied
@@ -954,10 +1052,12 @@
         const elig = await eligibleDevices();
         const session = elig.session;
         if (session && !session.signedIn) { setState('signed_out'); return { skipped: 'signed_out' }; }
-        // Pull every bound account, not just the signed-in one: the drain pushes
-        // all bound scopes, so the pull must cover them too or a second account
-        // bound on this browser never receives the server's ratings.
-        let devices = await store.listDevices();
+        // Pull the session's proof-gated device when a session was reported,
+        // every bound account only under the legacy no-session rule. Never
+        // widen the signed-in case to store.listDevices(): a second account
+        // bound on this browser would spend that device's request budget for
+        // data the session never asked for.
+        let devices = elig.session ? elig.devices : await store.listDevices();
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let revokedAny = false;
         let pullFailed = false;
@@ -1022,19 +1122,43 @@
           }
           const serverNow = Number(page.serverNow);
           setState('merging');
+          const serverClockAt = Number(page.serverClockAt);
           const mergeCtx = (typeof store.listMeta === 'function' && typeof store.listStars === 'function')
-            ? { metas: await store.listMeta(dev.account), stars: await store.listStars(dev.account), queue: await store.getQueue(dev.account) }
+            ? {
+                metas: await store.listMeta(dev.account),
+                stars: await store.listStars(dev.account),
+                queue: await store.getQueue(dev.account),
+                // Server-frame clock for the merge clamp (0 = unknown).
+                serverAt: Number.isFinite(serverClockAt) && serverClockAt > 0 ? serverClockAt : 0,
+                // Edit generation at preload: mergeRecord re-reads a game when
+                // an edit landed in between.
+                editEpoch: editEpochs[dev.account] || 0,
+              }
             : null;
           let mergeQueueFull = false;
+          let invalidRecords = 0;
           for (const rec of page.records) {
             // Re-check inside the merge: disabling sync must stop applying
             // the rest of a 100k-record pull, not just the next page.
             if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
             const merged = await mergeRecord(dev, rec, mergeCtx);
+            if (merged && merged.invalid) invalidRecords++;
             if (merged && merged.queueFull) {
               mergeQueueFull = true;
               pullErrorRaised = true;
             }
+          }
+          if (invalidRecords) {
+            // The watermark advances past malformed records, so without this
+            // they would vanish silently: surface the condition (the next
+            // clean pull clears it) and keep the per-record details in debug.
+            try {
+              if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.pull.invalid_records', {
+                account: dev.account, count: invalidRecords,
+              });
+            } catch (_) { /* best-effort */ }
+            await recordSubsystemError('ratings_invalid_record', 'pull');
+            pullErrorRaised = true;
           }
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           // Never advance the server watermark on the client clock: a client
@@ -1228,6 +1352,11 @@
           await store.setMeta(account, gameId, { updatedAt: stamp, deviceId: deviceId, syncedAt: null });
         }
         if (syncEpoch !== epoch) return null;
+        // Record the migration pull's watermark: its results are merged but
+        // without this the next pull repeats the full fetch.
+        const migratedServerAt = Number(server.serverNow);
+        await store.setLastPullMeta(account,
+          Number.isFinite(migratedServerAt) && migratedServerAt > 0 ? migratedServerAt : 0, now());
         await store.setMigrated(account);
         return true;
       });
@@ -1500,7 +1629,9 @@
         } else if (rejectionError) {
           await recordSubsystemError(rejectionError, 'push');
         } else if (existingError !== 'ratings_guard' && existingError !== 'device_revoked' && !queueFullRemains) {
-          await clearSubsystemError('push');
+          // The requeue sweep above proved the queue has room again, so a
+          // queue_full the PULL recorded is resolved by this push success.
+          await clearSubsystemError('push', existingError === 'queue_full' ? 'queue_full' : undefined);
         }
         if (revokedAccounts.size) {
           // handleRevokedDevice + refreshState left the engine unbound; do
@@ -1536,9 +1667,8 @@
     // Share-flag reconciliation (GET/PATCH /v1/me): the local checkbox is the
     // user's intent. A pending push (the toggle failed while offline) is
     // retried; otherwise the server value - possibly changed on another
-    // device - is adopted. Runs on the pull alarm only, so SW wakes and
-    // content-script messages never spend the per-device request budget on
-    // reconciliation.
+    // device - is adopted, at most hourly: the pull alarm runs every minute
+    // and each reconciliation is a signed request against the free tier.
     async function reconcileShare(dev) {
       if (!dev) return null;
       const settings = await store.getSettings();
@@ -1559,6 +1689,14 @@
             return { error: error };
           }
         }
+        const checkedAt = typeof store.getShareCheckedAt === 'function'
+          ? await store.getShareCheckedAt() : 0;
+        const elapsed = checkedAt ? now() - checkedAt : Infinity;
+        // A future stamp counts as stale, like the retention checks.
+        if (elapsed >= 0 && elapsed < SHARE_CHECK_INTERVAL_MS) return { ok: true, skipped: 'throttled' };
+        // Stamped before the request: a failing server must not be retried on
+        // every one-minute alarm either.
+        if (typeof store.setShareCheckedAt === 'function') await store.setShareCheckedAt(now());
         const res = await signedRequest(dev, 'GET', '/v1/me');
         if (isRevokedAuth(res)) {
           await handleRevokedDevice(dev);

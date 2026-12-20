@@ -315,3 +315,58 @@ test('the relayed trio rejects malformed pow bodies', async function () {
   );
   assert.equal(rig.fetchFn.calls.length, 1, 'no server call without a pow body');
 });
+
+async function verifyCanonicalSignature(rig, canonical, signature) {
+  const kp = await rig.identity.getKeypair();
+  const publicKey = await globalThis.crypto.subtle.importKey(
+    'jwk', kp.publicJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  return rig.QS2Identity.verifyCanonical(globalThis.crypto, publicKey, canonical, signature);
+}
+
+test('the relayed PoW pair resolves siteUserId exactly like /v1/verify', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  const HOME = 'https://backloggd.com/';
+  await seedPending(rig, router, function (call) {
+    if (call.url === HOME) {
+      return { status: 200, body: '<button id="quick-access-toggle" user_id="1121379">Account</button>' };
+    }
+    if (call.url.indexOf('/v1/verify-pow/begin') >= 0) {
+      return { status: 200, body: { challenge: CHALLENGE, anubisVersion: 'v1.28.2' } };
+    }
+    if (call.url.indexOf('/v1/verify-pow/complete') >= 0) {
+      return { status: 200, body: { userId: 7, username: 'SomeUser', siteUserId: 1121379 } };
+    }
+    if (call.url.indexOf('/v1/challenge') >= 0) {
+      return { status: 200, body: { token: TOKEN, expiresAt: rig.clock.now + 900000 } };
+    }
+    return { status: 200, body: {} };
+  });
+  assert.equal((await router.handle({ type: 'qs2_verifyPowBegin', token: TOKEN })).ok, true);
+  const pending = await rig.store.getPending();
+  const solved = await router.handle({
+    type: 'qs2_verifyPowSolve',
+    randomData: CHALLENGE.randomData,
+    difficulty: CHALLENGE.difficulty,
+  });
+  assert.equal(solved.ok, true);
+  const completed = await router.handle({
+    type: 'qs2_verifyPowComplete',
+    token: TOKEN,
+    pow: { id: CHALLENGE.id, nonce: solved.nonce, response: solved.response, elapsedTimeMs: 1 },
+  });
+  assert.equal(completed.ok, true);
+  const call = rig.fetchFn.calls.filter(function (c) {
+    return c.url.indexOf('/v1/verify-pow/complete') >= 0;
+  })[0];
+  const sent = JSON.parse(call.body);
+  assert.equal(sent.siteUserId, 1121379, 'the PoW pair sends the same anchor as /v1/verify');
+  const origin = rig.QS2Identity.normalizeOrigin(pending.serverUrl);
+  assert.equal(await verifyCanonicalSignature(rig,
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\n' + origin,
+    sent.signature), true, 'the five-line canonical is signed when the anchor resolves');
+  assert.equal(await verifyCanonicalSignature(rig,
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n' + origin,
+    sent.signature), false, 'the four-line form does not verify');
+  assert.equal(await rig.store.getSiteUserId(pending.username), 1121379);
+});

@@ -2,6 +2,19 @@
 
 ### Changed
 
+- (2.8.108) The sync engine no longer lets a local wipe race an in-flight pull,
+  so a wipe sticks instead of being partly undone. A second account bound on the
+  same browser now migrates and pulls with the rest, and the pull follows the
+  signed-in session's device instead of every binding. A sync error no longer
+  sticks forever after the worker restarts, and a queue-full the pull recorded
+  clears once the queue drains. A device record's server address is now checked
+  against the allowlist before any signed request uses it. The merge re-reads a
+  game when an edit lands mid-pull, clamps future stamps against the server
+  clock, and the share check runs at most hourly instead of every minute. A pull
+  no longer truncates on a zero cursor, a forgotten scope drops its name proof,
+  and corrupt captures and malformed pulled records are surfaced instead of
+  dropped silently. The relayed proof-of-work verify now sends the same numeric
+  user id anchor as the plain verify.
 - (2.8.107) A numeric Backloggd user id that a device squats is now reversible.
   The real owner can verify under their own username and take the id back; the
   previous holder drops back to no id and can claim it again later. The verify

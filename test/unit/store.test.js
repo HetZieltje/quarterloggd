@@ -41,7 +41,8 @@ test('forgetScope drops every local record for one account and leaves others alo
     userId: 1, username: 'Alice', deviceId: 'devA',
     serverUrl: 'https://qs-sync.qs-sync.workers.dev', boundAt: 1,
   });
-  await rig.store.setLastPullAt('Alice', 999);
+  await rig.store.setLastPullMeta('Alice', 999, rig.clock.now);
+  await rig.store.setProof({ userId: 1, publicId: null, username: 'Alice', at: 1, source: 'bind' });
   const result = await rig.store.forgetScope('Alice');
   assert.equal(result.wiped, 1);
   // Watermarks and the migrated flag are always in the removal list.
@@ -52,6 +53,8 @@ test('forgetScope drops every local record for one account and leaves others alo
   assert.equal(scopes[0].stars, 1);
   const dev = await rig.store.getDevice('Alice');
   assert.equal(dev, null);
+  assert.equal((await rig.store.get(null))[QS2Store.proofKey('alice')], undefined,
+    'proof record dropped with the scope');
 });
 
 test('settings patch merges and rejects junk', async function () {
@@ -67,9 +70,9 @@ test('settings patch merges and rejects junk', async function () {
   assert.equal(settings.lastError, 'boom');
   settings = await rig.store.setLastError('another');
   assert.equal(settings.lastError, 'another');
-  await rig.store.setLastPullAt('acct', 12345);
-  assert.equal(await rig.store.getLastPullAt('acct'), 12345);
-  assert.equal(await rig.store.getLastPullAt('other'), 0);
+  await rig.store.setLastPullMeta('acct', 12345, 12345);
+  assert.deepEqual(await rig.store.getLastPullMeta('acct'), { serverAt: 12345, wallAt: 12345 });
+  assert.deepEqual(await rig.store.getLastPullMeta('other'), { serverAt: 0, wallAt: 0 });
 });
 
 test('parseStarsKey handles unscoped, scoped and underscore usernames', function () {
@@ -195,6 +198,13 @@ test('v2-keys exports the same constants and key strings the store re-exports', 
   const QS2Devices = require('../../background/devices.js');
   assert.equal(QS2Keys.PREFIX, 'bgd_qs2_');
   assert.equal(QS2Keys.SETTINGS_KEY, QS2Store.SETTINGS_KEY);
+  // Shared timing and marker constants live in keys.js and are re-exported.
+  assert.equal(QS2Keys.SCOPE_BOOT_KEY, 'bgd_qs2_registry_boot');
+  assert.equal(QS2Store.SCOPE_BOOT_KEY, 'bgd_qs2_registry_boot');
+  assert.equal(QS2Keys.SHARE_CHECK_KEY, 'bgd_qs2_share_checked');
+  assert.equal(QS2Keys.TOMBSTONE_RETENTION_MS, 90 * 24 * 60 * 60 * 1000);
+  assert.equal(QS2Keys.PROOF_READ_TTL_MS, 15 * 60 * 1000);
+  assert.equal(QS2Keys.PROOF_DEVICE_TTL_MS, 60 * 1000);
   assert.equal(QS2Keys.PENDING_KEY, QS2Store.PENDING_KEY);
   assert.equal(QS2Keys.metaKey('acct', '111'), 'bgd_qs2_meta_acct_111');
   assert.equal(QS2Keys.devKey('acct'), 'bgd_qs2_dev_acct');
@@ -262,7 +272,8 @@ test('device and meta reads reject corrupt data and meta writes normalize their 
   await rig.seed({
     [QS2Store.devKey('Bad')]: [],
     [QS2Store.devKey('Good')]: {
-      userId: 7, username: 'Good', deviceId: 'good-device-00000000001', boundAt: 1,
+      userId: 7, username: 'Good', deviceId: 'good-device-00000000001',
+      serverUrl: 'http://localhost:8787', boundAt: 1,
     },
     [QS2Store.metaKey('acct', '1')]: { updatedAt: 'bad', deviceId: {}, syncedAt: -1, extra: true },
   });
@@ -395,3 +406,103 @@ test('dead queue entries are evicted before a full-live queue is refused', async
     '2': { stars: 4, updatedAt: 2, deviceId: 'd' },
   });
 });
+
+test('server URL allowlist gates device records and settings', async function () {
+  const rig = createRig();
+  await rig.seed({
+    [QS2Store.devKey('BadOrigin')]: {
+      userId: 1, username: 'BadOrigin', deviceId: 'd1', serverUrl: 'https://evil.example', boundAt: 1,
+    },
+    [QS2Store.devKey('Cleartext')]: {
+      userId: 2, username: 'Cleartext', deviceId: 'd2', serverUrl: 'http://x', boundAt: 1,
+    },
+    [QS2Store.devKey('Loopback')]: {
+      userId: 3, username: 'Loopback', deviceId: 'd3', serverUrl: 'http://localhost:8787', boundAt: 1,
+    },
+  });
+  assert.equal(await rig.store.getDevice('BadOrigin'), null);
+  assert.equal(await rig.store.getDevice('Cleartext'), null);
+  assert.deepEqual((await rig.store.listDevices()).map(function (d) { return d.account; }), ['Loopback']);
+  assert.equal(QS2Store.isAllowedServerUrl('https://qs-sync.qs-sync.workers.dev'), true);
+  assert.equal(QS2Store.isAllowedServerUrl('https://any-deploy.workers.dev'), true);
+  assert.equal(QS2Store.isAllowedServerUrl('http://127.0.0.1:8787'), true);
+  assert.equal(QS2Store.isAllowedServerUrl('https://[::1]:8787'), true);
+  assert.equal(QS2Store.isAllowedServerUrl('https://evil.example'), false);
+  assert.equal(QS2Store.isAllowedServerUrl('http://x'), false);
+  assert.equal(QS2Store.isAllowedServerUrl('ftp://localhost'), false);
+  assert.equal(QS2Store.isAllowedServerUrl(''), false);
+  assert.equal(QS2Store.isAllowedServerUrl(null), false);
+  // A rejected URL is dropped by the settings normalizer, keeping the default.
+  const settings = await rig.store.updateSettings({ serverUrl: 'https://evil.example' });
+  assert.equal(settings.serverUrl, 'https://qs-sync.qs-sync.workers.dev');
+});
+
+test('persisted echo FIFO keeps only the newest sixteen applies', async function () {
+  const rig = createRig();
+  for (let i = 1; i <= 20; i++) {
+    await rig.store.apply('acct', String(i), 4, { updatedAt: i, deviceId: 'd', syncedAt: null });
+  }
+  const marker = (await rig.store.get(null))[QS2Store.applyKey('acct')];
+  assert.equal(marker.recent.length, 16);
+  const keys = marker.recent.map(function (m) { return m.key; });
+  assert.equal(keys[0], 'bgd_qs_stars_acct_5');
+  assert.equal(keys[keys.length - 1], 'bgd_qs_stars_acct_20');
+  assert.equal(keys.indexOf('bgd_qs_stars_acct_4'), -1);
+  // A fresh store instance reads the same bounded tail after a restart.
+  const store2 = QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
+  assert.equal(await store2.isEcho('acct', 'bgd_qs_stars_acct_20', 4), true);
+});
+
+test('queue merge keeps live entries pushable on equal stamps and prefers a live destination', async function () {
+  const rig = createRig();
+  const t = rig.clock.now;
+  await rig.seed({
+    [QS2Store.devKey('Alice')]: {
+      userId: 7, username: 'Alice', deviceId: 'd-alice',
+      serverUrl: 'http://localhost:8787', boundAt: t,
+    },
+    [QS2Store.devKey('bob')]: {
+      userId: 7, username: 'bob', deviceId: 'd-bob',
+      serverUrl: 'http://localhost:8787', boundAt: t - 1000,
+    },
+    [QS2Store.queueKey('Alice')]: {
+      '111': { stars: 1, updatedAt: 100, deviceId: 'd1', dead: true, lastError: 'gone', attempts: 3, retryAt: 500 },
+      '222': { stars: 3, updatedAt: 200, deviceId: 'a1' },
+      '333': { stars: 1, updatedAt: 300, deviceId: 'a3' },
+    },
+    [QS2Store.queueKey('bob')]: {
+      '111': { stars: 2, updatedAt: 100, deviceId: 'd1' },
+      '222': { stars: 4, updatedAt: 200, deviceId: 'z9', dead: true, lastError: 'rejected', attempts: 4, retryAt: 600 },
+      '333': { stars: 5, updatedAt: 400, deviceId: 's9' },
+    },
+  });
+  await rig.store.autoJoinSameIdentity();
+  const queue = (await rig.store.get(null))[QS2Store.queueKey('Alice')];
+  // Equal stamp, destination dead, source live: the live entry wins.
+  assert.deepEqual(queue['111'], { stars: 2, updatedAt: 100, deviceId: 'd1' });
+  // Equal stamp, source dead but newer device id: the value is kept but the
+  // terminal bookkeeping is not carried over the live destination entry.
+  assert.deepEqual(queue['222'], { stars: 4, updatedAt: 200, deviceId: 'z9' });
+  // A genuinely newer source still wins normally.
+  assert.deepEqual(queue['333'], { stars: 5, updatedAt: 400, deviceId: 's9' });
+});
+
+test('setDeviceName reports a structured result and is a no-op without a binding', async function () {
+  const rig = createRig();
+  assert.deepEqual(await rig.store.setDeviceName('Machine'), { ok: false, error: 'not_bound' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  assert.deepEqual(await rig.store.setDeviceName('  Machine  '), { ok: true, name: 'Machine' });
+  assert.equal((await rig.store.getDevice('acct')).name, 'Machine');
+  assert.deepEqual(await rig.store.setDeviceName(''), { ok: true, name: '' });
+  assert.equal((await rig.store.getDevice('acct')).name, undefined);
+});
+
+test('share check stamp round trips and ignores non-positive values', async function () {
+  const rig = createRig();
+  assert.equal(await rig.store.getShareCheckedAt(), 0);
+  await rig.store.setShareCheckedAt(0);
+  assert.equal(await rig.store.getShareCheckedAt(), 0);
+  await rig.store.setShareCheckedAt(rig.clock.now);
+  assert.equal(await rig.store.getShareCheckedAt(), rig.clock.now);
+});
+

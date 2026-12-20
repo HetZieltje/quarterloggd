@@ -21,7 +21,7 @@ test('P1 listExportScopes enumerates scopes incl unscoped with counts/devices', 
   await seedStar(rig, 'Alice', '111', 4, 100);
   await rig.seed({ 'bgd_qs_stars_222': 3 });
   await rig.store.setMeta('', '222', { updatedAt: 100, deviceId: 'd', syncedAt: null });
-  await rig.store.setDevice('Alice', { userId: 7, publicId: 'a'.repeat(32), username: 'Alice', deviceId: 'd1', serverUrl: 'http://x', boundAt: 1 });
+  await rig.store.setDevice('Alice', { userId: 7, publicId: 'a'.repeat(32), username: 'Alice', deviceId: 'd1', serverUrl: 'http://localhost:8787', boundAt: 1 });
   const res = await makeRouter(rig).handle({ type: 'qs2_listExportScopes' });
   assert.equal(res.ok, true);
   const by = {}; res.scopes.forEach(function (s) { by[s.account] = s; });
@@ -50,7 +50,7 @@ test('P2 export filter + unknown skipped; P3 cross-account preserved per-group L
 test('P4 exportedBy resolves through fork sid', async function () {
   const rig = createRig();
   const pub = 'b'.repeat(32);
-  await rig.store.setDevice('u:' + pub, { userId: 9, publicId: pub, username: 'ForkUser', deviceId: 'd9', serverUrl: 'http://x', boundAt: 1 });
+  await rig.store.setDevice('u:' + pub, { userId: 9, publicId: pub, username: 'ForkUser', deviceId: 'd9', serverUrl: 'http://localhost:8787', boundAt: 1 });
   await rig.store.setActiveAccount('ForkUser');
   await seedStar(rig, 'u:' + pub, '111', 4, 100);
   const res = await makeRouter(rig).handle({ type: 'qs2_export' });
@@ -61,7 +61,7 @@ test('P4 exportedBy resolves through fork sid', async function () {
 test('P5 linked publicId import lands in pub sid, queues iff sync (sync here)', async function () {
   const rig = createRig();
   const pub = 'c'.repeat(32);
-  await rig.store.setDevice('u:' + pub, { userId: 11, publicId: pub, username: 'PubUser', deviceId: 'd11', serverUrl: 'http://x', boundAt: 1 });
+  await rig.store.setDevice('u:' + pub, { userId: 11, publicId: pub, username: 'PubUser', deviceId: 'd11', serverUrl: 'http://localhost:8787', boundAt: 1 });
   await rig.seed({ ['bgd_qs2_pub_' + pub]: { sid: 'u:' + pub, userId: 11, publicId: pub, username: 'PubUser', at: 1 } });
   await rig.store.updateSettings({ storageMode: 'sync' });
   const text = v2([grp('Whatever', 11, pub, [{ gameId: '555', stars: 4, updatedAt: 1000 }])]);
@@ -73,7 +73,7 @@ test('P5 linked publicId import lands in pub sid, queues iff sync (sync here)', 
 
 test('P6 userId index match when publicIds compatible', async function () {
   const rig = createRig();
-  await rig.store.setDevice('UidSid', { userId: 21, publicId: null, username: 'UidUser', deviceId: 'd21', serverUrl: 'http://x', boundAt: 1 });
+  await rig.store.setDevice('UidSid', { userId: 21, publicId: null, username: 'UidUser', deviceId: 'd21', serverUrl: 'http://localhost:8787', boundAt: 1 });
   await rig.store.ensureScopeRegistry();
   const text = v2([grp('OtherName', 21, 'd'.repeat(32), [{ gameId: '556', stars: 3, updatedAt: 1000 }])]);
   const res = await makeRouter(rig).handle({ type: 'qs2_import', text: text });
@@ -140,7 +140,7 @@ test('P11 v1 compat via legacy chain; P12 selection indexes; P13 LWW per target;
   assert.equal(r1.groups[0].target, 'ActiveSid'); assert.equal(r1.imported, 1); assert.equal(r1.skipped, 1);
   assert.equal(await rig.store.getStars('ActiveSid', '700'), 4);
   // P14 local-mode linked: stored not queued
-  await rig.store.setDevice('ActiveSid', { userId: 71, username: 'ActiveSid', deviceId: 'd71', serverUrl: 'http://x', boundAt: 1 });
+  await rig.store.setDevice('ActiveSid', { userId: 71, username: 'ActiveSid', deviceId: 'd71', serverUrl: 'http://localhost:8787', boundAt: 1 });
   const r2 = await router.handle({ type: 'qs2_import', text: v1 });
   assert.equal(await rig.store.queueSize('ActiveSid'), 0);
   // P12 selection: only group 1, out-of-range ignored
@@ -157,7 +157,7 @@ test('P15 later bind at import-created sid becomes drain-visible (listDevices)',
   const rig = createRig();
   const text = v2([grp('LaterBind', 81, '3'.repeat(32), [{ gameId: '720', stars: 3.5, updatedAt: 1000 }])]);
   await makeRouter(rig).handle({ type: 'qs2_import', text: text });
-  await rig.store.setDevice('LaterBind', { userId: 81, publicId: '3'.repeat(32), username: 'LaterBind', deviceId: 'd81', serverUrl: 'http://x', boundAt: rig.clock.now });
+  await rig.store.setDevice('LaterBind', { userId: 81, publicId: '3'.repeat(32), username: 'LaterBind', deviceId: 'd81', serverUrl: 'http://localhost:8787', boundAt: rig.clock.now });
   assert.ok((await rig.store.listDevices()).some(function (d) { return d.account === 'LaterBind'; }));
   // Re-import converges: no duplicate/star change on equal stamp
   const again = await makeRouter(rig).handle({ type: 'qs2_import', text: text });

@@ -25,7 +25,7 @@
     : (typeof globalThis !== 'undefined' ? globalThis.QS2Keys : null);
   const {
     PREFIX, SETTINGS_KEY, PENDING_KEY, ACTIVE_KEY,
-    SESSION_KEY, SHARE_PUSH_PENDING_KEY, LEGACY_BIO_MARKER_KEY, DEFAULT_SERVER_URL,
+    SESSION_KEY, SHARE_PUSH_PENDING_KEY, SHARE_CHECK_KEY, LEGACY_BIO_MARKER_KEY, DEFAULT_SERVER_URL,
     ECHO_TTL_MS, DEFAULT_SETTINGS, isLoopbackHost, isAllowedServerUrl,
     serverOriginOf, normalizeServerUrl, normalizeSettings, starsKey,
     logKey, metaKey, queueKey, invalidQueueKey, devKey,
@@ -229,10 +229,6 @@
       const meta = await getLastPullMeta(account);
       return meta.wallAt;
     }
-    function setLastPullAt(account, at) {
-      if (!account || !Number.isFinite(at) || at <= 0) return Promise.resolve();
-      return set({ [lastPullKey(account)]: at });
-    }
     function setLastError(error) {
       const value = error === null || error === undefined ? null : String(error);
       return patchSettings({ lastError: value });
@@ -248,6 +244,17 @@
     function setSharePushPending(value) {
       if (value) return set({ [SHARE_PUSH_PENDING_KEY]: true });
       return remove(SHARE_PUSH_PENDING_KEY);
+    }
+    // Client wall-clock stamp of the last /v1/me share reconciliation. A
+    // restarted worker reads it back instead of re-spending a signed request.
+    async function getShareCheckedAt() {
+      const items = await get(SHARE_CHECK_KEY);
+      const at = Number(items[SHARE_CHECK_KEY]);
+      return Number.isFinite(at) && at > 0 ? at : 0;
+    }
+    function setShareCheckedAt(at) {
+      if (!Number.isFinite(at) || at <= 0) return Promise.resolve();
+      return set({ [SHARE_CHECK_KEY]: at });
     }
 
     /* ---------------- registry / device records ---------------- */
@@ -286,19 +293,21 @@
 
     // User-chosen name for the current computer's device record. Empty clears
     // it so display falls back to the account name. Current account resolves
-    // via the active scope, falling back to the legacy active account.
+    // via the active scope, falling back to the legacy active account. The
+    // result is structured so the router can tell "cleared" from "no device":
+    // {ok:true, name} or {ok:false, error:'not_bound'}.
     async function setDeviceName(name) {
       const clean = typeof name === 'string' ? name.trim().slice(0, 48) : '';
       let account = null;
       try { account = await getActiveScope(); } catch (_) { account = null; }
       if (!account) account = await getActiveAccount();
-      if (!account) return null;
+      if (!account) return { ok: false, error: 'not_bound' };
       const rec = await getDevice(account);
-      if (!rec) return null;
+      if (!rec) return { ok: false, error: 'not_bound' };
       const next = Object.assign({}, rec);
       if (clean) next.name = clean; else delete next.name;
       await setDevice(account, next);
-      return next.name || null;
+      return { ok: true, name: next.name || '' };
     }
     async function clearDevice(account) {
       if (!account) return;
@@ -689,6 +698,12 @@
     // marker. With one slot per key the older event looks like a user edit,
     // gets stamped with now() and clobbers the newer value on every device.
     const recentApplies = new Map();
+    // The persisted FIFO is bounded: it is rewritten in the same batch as
+    // every apply, so an unbounded list turns a large pull into megabytes of
+    // marker rewrites. Events are delivered promptly and entries older than
+    // ECHO_TTL_MS are pruned anyway; a short tail keeps the reordered-delivery
+    // window covered without the quadratic write cost.
+    const ECHO_RECENT_MAX = 16;
 
     function pruneApplies(list) {
       const cutoff = now() - ECHO_TTL_MS;
@@ -729,18 +744,7 @@
           if (m && typeof m.key === 'string' && Number.isFinite(m.stars) && Number.isFinite(m.at)) list.push(m);
         });
       }
-      return pruneApplies(list);
-    }
-    async function saveApplyList(account, list) {
-      pruneApplies(list);
-      while (list.length > 200) list.shift();
-      const k = applyKey(account);
-      const items = await get(k);
-      const cur = items[k];
-      if (!cur || typeof cur !== 'object') { if (list.length) await set({ [k]: { key: list[list.length - 1].key, stars: list[list.length - 1].stars, at: list[list.length - 1].at, recent: list.slice() } }); return; }
-      const next = Object.assign({}, cur);
-      if (list.length) next.recent = list.slice(); else delete next.recent;
-      await set({ [k]: next });
+      return pruneApplies(list).slice(-ECHO_RECENT_MAX);
     }
 
     function apply(account, gameId, stars, meta) {
@@ -770,7 +774,7 @@
         });
         list.length = 0;
         deduped.forEach(function (m) { list.push(m); });
-        while (list.length > 200) list.shift();
+        while (list.length > ECHO_RECENT_MAX) list.shift();
         rememberApply(sk, marker);
         const persistedMarker = Object.assign({}, marker, { recent: list.slice() });
         try {
@@ -971,10 +975,14 @@
       };
     }
     function isUsableDeviceRecord(rec) {
+      // serverUrl is part of usability, not just decoration: signedRequest
+      // posts to it, so a corrupted or foreign-written record must not be
+      // able to redirect ratings and signatures outside the allowlist.
       return !!(rec && typeof rec === 'object' && !Array.isArray(rec) &&
         validUserId(rec.userId) &&
         typeof rec.deviceId === 'string' && rec.deviceId.length > 0 &&
         typeof rec.username === 'string' && rec.username.length > 0 &&
+        isAllowedServerUrl(rec.serverUrl) &&
         Number.isFinite(rec.boundAt) && rec.boundAt > 0);
     }
     function collectDevices(all) {
@@ -1257,7 +1265,8 @@
           } else if (k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
             const e = normalizeAliasEntry(all[k]);
             if (e) indexBySid[e.sid] = e;
-}        });
+          }
+        });
         const sids = new Set();
         Object.keys(all).forEach(function (k) {
           const p = parseAccountKey(k);
@@ -1354,9 +1363,11 @@
         return !!(p && p.account === account);
       }).sort();
     }
-    // Caller holds the registry lock. The meta pass includes every wiped
-    // game's meta key explicitly: apply() stamps meta for games that had
-    // stars without meta, and those keys are not in the snapshot.
+    // Caller holds the registry lock and the account lock (the pull-apply
+    // holds the same account lock, so a wipe cannot interleave with it). The
+    // meta pass includes every wiped game's meta key explicitly: apply()
+    // stamps meta for games that had stars without meta, and those keys are
+    // not in the snapshot.
     async function wipeCaptureForAccount(all, account) {
       const games = starsGamesFor(all, account);
       const stamp = { updatedAt: now(), deviceId: null, syncedAt: null };
@@ -1387,24 +1398,44 @@
     async function forgetScope(account) {
       let wiped = 0;
       let dropped = 0;
+      let rec = null;
+      // One registry section, one account lock: the wipe cannot interleave
+      // with an in-flight pull-apply for the same account, and the binding
+      // cleanup runs under this same registry lock instead of re-acquiring it
+      // (withLock chains are not reentrant).
       await withRegistryLock(async function () {
-        const all = await get(null);
-        wiped = await wipeCaptureForAccount(all, account);
+        const all = await withAccountLock(account, async function () {
+          const snapshot = await get(null);
+          wiped = await wipeCaptureForAccount(snapshot, account);
+          return snapshot;
+        });
         // The apply marker counts as an account key for scope listing, so a
         // forgotten scope must drop it too or the row never leaves the list.
         const removals = [lastPullKey(account), migratedKey(account), applyKey(account), siteUserIdKey(account)];
+        // Proof records are not an account-key family, so nothing else would
+        // remove them: the non-expiring bind proof would outlive the scope.
+        const proofNameKeys = new Set();
+        const addProofName = function (name) {
+          const nk = nameKey(name);
+          if (nk) proofNameKeys.add(nk);
+        };
+        addProofName(displayNameFor(account));
+        const dev = all[devKey(account)];
+        if (dev && typeof dev.username === 'string') addProofName(dev.username);
         Object.keys(all).forEach(function (k) {
           if (k.indexOf(SCOPE_PREFIX) === 0) {
             const a = normalizeAliasEntry(all[k]);
-            if (a && a.sid === account) removals.push(k);
+            if (a && a.sid === account) { removals.push(k); addProofName(a.username); }
           } else if (k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
             const e = normalizeAliasEntry(all[k]);
-            if (e && e.sid === account) removals.push(k);
-}        });
+            if (e && e.sid === account) { removals.push(k); addProofName(e.username); }
+          }
+        });
+        proofNameKeys.forEach(function (nk) { removals.push(proofKey(nk)); });
         await remove(removals);
         dropped = removals.length;
+        rec = await clearBindingLocalLocked(account);
       });
-      const rec = await clearBindingLocal(account);
       return { wiped: wiped, dropped: dropped + (rec ? 1 : 0) };
     }
     // Every account holding local capture data - bound or local-only - with
@@ -1468,8 +1499,12 @@
     function deleteRatingsForAccount(account) {
       return withRegistryLock(async function () {
         if (!isValidSid(account)) throw new Error('invalid_account');
-        const all = await get(null);
-        return wipeCaptureForAccount(all, account);
+        // Same account lock as the pull-apply: the wipe snapshots and removes
+        // only after an in-flight merge for this account has finished.
+        return withAccountLock(account, async function () {
+          const all = await get(null);
+          return wipeCaptureForAccount(all, account);
+        });
       });
     }
     function deleteAllRatings() {
@@ -1493,7 +1528,12 @@
         let deleted = 0;
         const sorted = Array.from(accounts).sort();
         for (let i = 0; i < sorted.length; i++) {
-          deleted += await wipeCaptureForAccount(all, sorted[i]);
+          // Re-read inside the account lock: a pull that finished while the
+          // previous account was wiped may have written new keys meanwhile.
+          deleted += await withAccountLock(sorted[i], async function () {
+            const snapshot = await get(null);
+            return wipeCaptureForAccount(snapshot, sorted[i]);
+          });
         }
         return deleted;
       });
@@ -1576,30 +1616,34 @@
     // sid hint when it named this sid, then remove the device slot and any
     // active pointer still naming it. Index and alias stay as sid memory.
     function clearBindingLocal(sid) {
-      return withRegistryLock(async function () {
-        const all = await get(null);
-        const rec = all[devKey(sid)] || null;
-        const sess = normalizeSessionValue(all[SESSION_KEY]);
-        if (sess && sess.sid === sid) {
-          await set({
-            [SESSION_KEY]: {
-              username: sess.username, signedIn: sess.signedIn, at: sess.at, sid: null,
-            },
-          });
+      return withRegistryLock(function () { return clearBindingLocalLocked(sid); });
+    }
+    // Caller holds the registry lock (forgetScope runs it inside its own
+    // section; a nested withRegistryLock would deadlock on the non-reentrant
+    // lock chain).
+    async function clearBindingLocalLocked(sid) {
+      const all = await get(null);
+      const rec = all[devKey(sid)] || null;
+      const sess = normalizeSessionValue(all[SESSION_KEY]);
+      if (sess && sess.sid === sid) {
+        await set({
+          [SESSION_KEY]: {
+            username: sess.username, signedIn: sess.signedIn, at: sess.at, sid: null,
+          },
+        });
+      }
+      const removals = [devKey(sid)];
+      if (all[ACTIVE_SCOPE_KEY] === sid) {
+        removals.push(ACTIVE_SCOPE_KEY);
+        if (rec && typeof rec.username === 'string' &&
+            all[ACTIVE_KEY] === encodeURIComponent(rec.username)) {
+          removals.push(ACTIVE_KEY);
         }
-        const removals = [devKey(sid)];
-        if (all[ACTIVE_SCOPE_KEY] === sid) {
-          removals.push(ACTIVE_SCOPE_KEY);
-          if (rec && typeof rec.username === 'string' &&
-              all[ACTIVE_KEY] === encodeURIComponent(rec.username)) {
-            removals.push(ACTIVE_KEY);
-          }
-        }
-        const pending = all[PENDING_KEY];
-        if (rec && pending && pending.deviceId === rec.deviceId) removals.push(PENDING_KEY);
-        await remove(removals);
-        return rec;
-      });
+      }
+      const pending = all[PENDING_KEY];
+      if (rec && pending && pending.deviceId === rec.deviceId) removals.push(PENDING_KEY);
+      await remove(removals);
+      return rec;
     }
 
     /* ---------------- bind planning (caller-holds: no lock taken) ---------------- */
@@ -1711,13 +1755,25 @@
         const eD = dst[g];
         if (!eS) { out[g] = Object.assign({}, eD); return; }
         if (!eD) { out[g] = Object.assign({}, eS); return; }
+        const sameStamp = num(eS.updatedAt) === num(eD.updatedAt);
+        let srcNewer = num(eS.updatedAt) > num(eD.updatedAt) ||
+          (sameStamp && String(eS.deviceId || '') > String(eD.deviceId || ''));
+        // A dead entry can never be pushed again; on an equal stamp it must
+        // not beat the destination's still-wanted live entry.
+        if (sameStamp && eD.dead === true && eS.dead !== true) srcNewer = true;
         let winner = eD;
         let loser = eS;
-        const srcNewer = num(eS.updatedAt) > num(eD.updatedAt) ||
-          (num(eS.updatedAt) === num(eD.updatedAt) &&
-            String(eS.deviceId || '') > String(eD.deviceId || ''));
         if (srcNewer) { winner = eS; loser = eD; }
         const merged = Object.assign({}, winner);
+        if (winner.dead === true && loser.dead !== true) {
+          // Keep the winning value but not its terminal bookkeeping: the
+          // destination entry was still pending, so the merged copy stays
+          // pushable (a fresh attempt) instead of inheriting dead/lastError.
+          delete merged.dead;
+          delete merged.lastError;
+          delete merged.attempts;
+          delete merged.retryAt;
+        }
         if (eS.stars === eD.stars && eS.updatedAt === eD.updatedAt) {
           merged.attempts = Math.max(num(eS.attempts), num(eD.attempts));
         }
@@ -1730,6 +1786,7 @@
     // merged with newer-rating-wins. Runs on every boot inside the registry
     // lock, so an interrupted join resumes silently: copies are idempotent
     // and the source scope is deleted only after its copy finished.
+    // Caller holds the registry lock.
     async function autoJoinSameIdentityLocked() {
       var all = await get(null);
       var groups = identityGroupsFromValid(collectDevices(all).valid, all);
@@ -1740,74 +1797,80 @@
         for (var si = 0; si < id.sids.length; si++) {
           var srcSid = id.sids[si];
           if (srcSid === dstSid) continue;
-          var srcStars = await listStars(srcSid);
-          var dstStars = await listStars(dstSid);
-          var games = Object.keys(srcStars).sort(function (a, b) { return Number(a) - Number(b); });
-          for (var i = 0; i < games.length; i++) {
-            var g = games[i];
-            var sMeta = await getMeta(srcSid, g);
-            var dMeta = await getMeta(dstSid, g);
-            var unstampedSrcHasNoDestination =
-              (!dMeta || !Number.isFinite(dMeta.updatedAt) || dMeta.updatedAt <= 0) &&
-              dstStars[g] === undefined;
-            if (lwwSrcWins(sMeta, dMeta) || unstampedSrcHasNoDestination) {
-              await apply(dstSid, g, srcStars[g], {
-                updatedAt: sMeta && Number.isFinite(sMeta.updatedAt) ? sMeta.updatedAt : now(),
-                deviceId: (sMeta && sMeta.deviceId) || 'autojoin',
-                syncedAt: sMeta && sMeta.syncedAt !== undefined ? sMeta.syncedAt : null,
-              });
-            }
-          }
-          // Tombstones: src meta/queue entries with no live star.
-          var srcMetas = await listMeta(srcSid);
-          var dstMetas = await listMeta(dstSid);
-          var srcQ = await getQueue(srcSid);
-          var tombGames = {};
-          Object.keys(srcMetas).forEach(function (g) { if (srcStars[g] === undefined) tombGames[g] = srcMetas[g]; });
-          Object.keys(srcQ).forEach(function (g) { if (srcQ[g] && srcQ[g].stars === 0 && srcStars[g] === undefined) tombGames[g] = { updatedAt: srcQ[g].updatedAt, deviceId: srcQ[g].deviceId }; });
-          var tKeys = Object.keys(tombGames);
-          for (var ti = 0; ti < tKeys.length; ti++) {
-            var tg = tKeys[ti]; var tm = tombGames[tg];
-            if (!tm || !Number.isFinite(tm.updatedAt) || tm.updatedAt <= 0) continue;
-            if (lwwSrcWins(tm, dstMetas[tg] || null)) {
-              await apply(dstSid, tg, 0, { updatedAt: tm.updatedAt, deviceId: tm.deviceId || 'autojoin', syncedAt: null });
-              // apply(0) leaves a null tombstone; a merged-away destination
-              // rating should leave no key at all, matching the wipe path.
-              await remove(starsKey(dstSid, tg));
-            }
-          }
-          var dstQNow = await getQueue(dstSid);
-          var mergedQ = mergeQueueMaps(srcQ, dstQNow);
-          var batch = {};
-          batch[queueKey(dstSid)] = mergedQ;
-          if ((await isMigrated(srcSid)) || (await isMigrated(dstSid))) {
-            batch[migratedKey(dstSid)] = { v: 1, at: now() };
-          }
-          var sLp = await getLastPullMeta(srcSid); var dLp = await getLastPullMeta(dstSid);
-          batch[lastPullKey(dstSid)] = sLp.serverAt > dLp.serverAt ? { serverAt: sLp.serverAt, wallAt: sLp.wallAt } : { serverAt: dLp.serverAt, wallAt: dLp.wallAt };
-          // Repoint alias/index entries that named the source scope.
-          var fresh = await get(null);
-          Object.keys(fresh).forEach(function (k) {
-            if (k.indexOf(SCOPE_PREFIX) === 0 || k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
-              var e = normalizeAliasEntry(fresh[k]);
-              if (e && e.sid === srcSid) batch[k] = Object.assign({}, e, { sid: dstSid, at: now() });
-            }
-          });
-          if (fresh[ACTIVE_SCOPE_KEY] === srcSid) batch[ACTIVE_SCOPE_KEY] = dstSid;
-          var srcSiteUserId = validUserId(fresh[siteUserIdKey(srcSid)]);
-          if (srcSiteUserId && !validUserId(fresh[siteUserIdKey(dstSid)])) {
-            batch[siteUserIdKey(dstSid)] = srcSiteUserId;
-          }
-          await set(batch);
-          // Copy finished: drop the source scope (re-run safe if interrupted before this).
-          var removals = [queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid), devKey(srcSid)];
-          Object.keys(fresh).forEach(function (k) {
-            var p = parseAccountKey(k);
-            if (p && p.account === srcSid) removals.push(k);
-          });
-          for (var ri = 0; ri < removals.length; ri += 500) await remove(removals.slice(ri, ri + 500));
+          // Destination writes run under its account lock: a pull-apply for
+          // dst must not interleave between the reads and the batch write.
+          await withAccountLock(dstSid, function () { return copyScopeForJoinLocked(dstSid, srcSid); });
         }
       }
+    }
+    // Caller holds the registry lock AND dstSid's account lock.
+    async function copyScopeForJoinLocked(dstSid, srcSid) {
+      var srcStars = await listStars(srcSid);
+      var dstStars = await listStars(dstSid);
+      var games = Object.keys(srcStars).sort(function (a, b) { return Number(a) - Number(b); });
+      for (var i = 0; i < games.length; i++) {
+        var g = games[i];
+        var sMeta = await getMeta(srcSid, g);
+        var dMeta = await getMeta(dstSid, g);
+        var unstampedSrcHasNoDestination =
+          (!dMeta || !Number.isFinite(dMeta.updatedAt) || dMeta.updatedAt <= 0) &&
+          dstStars[g] === undefined;
+        if (lwwSrcWins(sMeta, dMeta) || unstampedSrcHasNoDestination) {
+          await apply(dstSid, g, srcStars[g], {
+            updatedAt: sMeta && Number.isFinite(sMeta.updatedAt) ? sMeta.updatedAt : now(),
+            deviceId: (sMeta && sMeta.deviceId) || 'autojoin',
+            syncedAt: sMeta && sMeta.syncedAt !== undefined ? sMeta.syncedAt : null,
+          });
+        }
+      }
+      // Tombstones: src meta/queue entries with no live star.
+      var srcMetas = await listMeta(srcSid);
+      var dstMetas = await listMeta(dstSid);
+      var srcQ = await getQueue(srcSid);
+      var tombGames = {};
+      Object.keys(srcMetas).forEach(function (g) { if (srcStars[g] === undefined) tombGames[g] = srcMetas[g]; });
+      Object.keys(srcQ).forEach(function (g) { if (srcQ[g] && srcQ[g].stars === 0 && srcStars[g] === undefined) tombGames[g] = { updatedAt: srcQ[g].updatedAt, deviceId: srcQ[g].deviceId }; });
+      var tKeys = Object.keys(tombGames);
+      for (var ti = 0; ti < tKeys.length; ti++) {
+        var tg = tKeys[ti]; var tm = tombGames[tg];
+        if (!tm || !Number.isFinite(tm.updatedAt) || tm.updatedAt <= 0) continue;
+        if (lwwSrcWins(tm, dstMetas[tg] || null)) {
+          await apply(dstSid, tg, 0, { updatedAt: tm.updatedAt, deviceId: tm.deviceId || 'autojoin', syncedAt: null });
+          // apply(0) leaves a null tombstone; a merged-away destination
+          // rating should leave no key at all, matching the wipe path.
+          await remove(starsKey(dstSid, tg));
+        }
+      }
+      var dstQNow = await getQueue(dstSid);
+      var mergedQ = mergeQueueMaps(srcQ, dstQNow);
+      var batch = {};
+      batch[queueKey(dstSid)] = mergedQ;
+      if ((await isMigrated(srcSid)) || (await isMigrated(dstSid))) {
+        batch[migratedKey(dstSid)] = { v: 1, at: now() };
+      }
+      var sLp = await getLastPullMeta(srcSid); var dLp = await getLastPullMeta(dstSid);
+      batch[lastPullKey(dstSid)] = sLp.serverAt > dLp.serverAt ? { serverAt: sLp.serverAt, wallAt: sLp.wallAt } : { serverAt: dLp.serverAt, wallAt: dLp.wallAt };
+      // Repoint alias/index entries that named the source scope.
+      var fresh = await get(null);
+      Object.keys(fresh).forEach(function (k) {
+        if (k.indexOf(SCOPE_PREFIX) === 0 || k.indexOf(UID_PREFIX) === 0 || k.indexOf(PUB_PREFIX) === 0) {
+          var e = normalizeAliasEntry(fresh[k]);
+          if (e && e.sid === srcSid) batch[k] = Object.assign({}, e, { sid: dstSid, at: now() });
+        }
+      });
+      if (fresh[ACTIVE_SCOPE_KEY] === srcSid) batch[ACTIVE_SCOPE_KEY] = dstSid;
+      var srcSiteUserId = validUserId(fresh[siteUserIdKey(srcSid)]);
+      if (srcSiteUserId && !validUserId(fresh[siteUserIdKey(dstSid)])) {
+        batch[siteUserIdKey(dstSid)] = srcSiteUserId;
+      }
+      await set(batch);
+      // Copy finished: drop the source scope (re-run safe if interrupted before this).
+      var removals = [queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid), devKey(srcSid)];
+      Object.keys(fresh).forEach(function (k) {
+        var p = parseAccountKey(k);
+        if (p && p.account === srcSid) removals.push(k);
+      });
+      for (var ri = 0; ri < removals.length; ri += 500) await remove(removals.slice(ri, ri + 500));
     }
     function autoJoinSameIdentity() {
       return withRegistryLock(function () { return autoJoinSameIdentityLocked(); });
@@ -2122,10 +2185,11 @@
       getLastPullMeta: getLastPullMeta,
       setLastPullMeta: setLastPullMeta,
       getLastPullAt: getLastPullAt,
-      setLastPullAt: setLastPullAt,
       setLastError: setLastError,
       getSharePushPending: getSharePushPending,
       setSharePushPending: setSharePushPending,
+      getShareCheckedAt: getShareCheckedAt,
+      setShareCheckedAt: setShareCheckedAt,
       getDevice: getDevice,
       setDevice: setDevice,
       getSiteUserId: getSiteUserId,
@@ -2144,9 +2208,9 @@
       clearPending: clearPending,
       getMeta: getMeta,
       setMeta: setMeta,
-    getMetas: getMetas,
-    setMetas: setMetas,
-    stampSyncedAt: stampSyncedAt,
+      getMetas: getMetas,
+      setMetas: setMetas,
+      stampSyncedAt: stampSyncedAt,
       listMeta: listMeta,
       getQueue: getQueue,
       upsertQueue: upsertQueue,

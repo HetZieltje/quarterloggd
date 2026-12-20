@@ -202,6 +202,9 @@ test('pull uses since=serverAt, and a full pull after the retention gap', async 
   });
   await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct', { deviceId: 'd1' });
+  // A local capture keeps the incremental path: an empty account always
+  // triggers the full-pull safety override.
+  await rig.seed({ 'bgd_qs_stars_acct_1': 4 });
   await rig.store.setLastPullMeta('acct', rig.clock.now - 91 * 24 * 3600 * 1000, rig.clock.now - 91 * 24 * 3600 * 1000);
   await rig.engine.pull();
   assert.equal(urls.length, 1);
@@ -226,6 +229,9 @@ test('pull anchors the watermark on serverNow, not the client clock', async func
   });
   await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct', { deviceId: 'd1' });
+  // A local capture keeps the incremental `since=` path (the empty-account
+  // override would otherwise force a full pull).
+  await rig.seed({ 'bgd_qs_stars_acct_1': 4 });
   const serverNowAtFirstPull = rig.clock.now - SKEW_MS;
   await rig.engine.pull();
   urls.length = 0;
@@ -247,6 +253,9 @@ test('lastPullAt is per account, not global', async function () {
   await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct1', { deviceId: 'd1' });
   await rig.bind('acct2', { deviceId: 'd2' });
+  // acct1 has local data, so its watermark drives an incremental pull; acct2
+  // is empty, so its pull is full regardless of any watermark.
+  await rig.seed({ 'bgd_qs_stars_acct1_1': 4 });
   await rig.store.setLastPullMeta('acct1', rig.clock.now - 3600 * 1000, rig.clock.now - 3600 * 1000);
   await rig.engine.pull();
   const pulls = urls.filter(function (u) { return u.indexOf('/v1/ratings') >= 0; });
@@ -913,4 +922,265 @@ test('the durable retry alarm firing drains due entries and clears itself', asyn
   assert.equal(posts, 2);
   assert.deepEqual(await rig.store.getQueue('acct'), {});
   assert.equal(rig.chrome._alarmCalls.active[QS2Sync.RETRY_ALARM], undefined, 'no pending retry, no alarm');
+});
+
+/* ---------------- shared constants and origin checks ---------------- */
+
+test('shared timing constants come from keys.js', function () {
+  const QS2Keys = require('../../background/keys.js');
+  assert.equal(QS2Sync.TOMBSTONE_RETENTION_MS, QS2Keys.TOMBSTONE_RETENTION_MS);
+  assert.equal(QS2Sync.PROOF_READ_TTL_MS, QS2Keys.PROOF_READ_TTL_MS);
+  assert.equal(QS2Sync.PROOF_DEVICE_TTL_MS, QS2Keys.PROOF_DEVICE_TTL_MS);
+});
+
+test('signedRequest rejects a device whose server URL is outside the allowlist', async function () {
+  const rig = createRig();
+  await assert.rejects(
+    rig.engine.signedRequest(
+      { account: 'acct', username: 'acct', userId: 1, deviceId: 'd1', serverUrl: 'https://evil.example' },
+      'GET', '/v1/ratings'),
+    /invalid_server_url/);
+  assert.equal(rig.fetchFn.calls.length, 0, 'no request leaves the extension');
+  assert.equal((await rig.store.getSettings()).lastError, 'invalid_server_url');
+});
+
+/* ---------------- pull pagination, clocks and races ---------------- */
+
+test('pull treats cursor 0 as a real cursor and rejects a non-advancing one', async function () {
+  const urls = [];
+  let page = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      urls.push(call.url);
+      page++;
+      if (page === 1) return { status: 200, body: { ratings: [], more: true, cursor: 0 } };
+      return { status: 200, body: { ratings: [], more: false } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const res = await rig.engine.pull();
+  assert.equal(res.ok, true);
+  assert.equal(urls.length, 2);
+  assert.equal(urls[0].indexOf('cursor='), -1);
+  assert.ok(urls[1].indexOf('cursor=0') >= 0, 'cursor 0 is sent, not dropped as falsy');
+
+  let stuckPage = 0;
+  const stuck = createRig({
+    fetch: async function () {
+      stuckPage++;
+      return { status: 200, body: { ratings: [], more: true, cursor: '7' } };
+    },
+  });
+  await stuck.store.updateSettings({ storageMode: 'sync' });
+  await stuck.bind('acct', { deviceId: 'd1' });
+  const stuckRes = await stuck.engine.pull();
+  assert.equal(stuckRes.ok, false);
+  assert.equal(stuckPage, 2, 'the repeated page is not fetched again');
+  assert.equal((await stuck.store.getSettings()).lastError, 'ratings_guard');
+});
+
+test('mergeRecord re-reads a game when an edit landed after the pull preload', async function () {
+  const rig = createRig({
+    fetch: async function () {
+      return {
+        status: 200,
+        body: { ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'srv' }] },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.seed({ [STARS]: 3 });
+  await rig.store.setMeta('acct', '111', { updatedAt: 100, deviceId: 'd1', syncedAt: null });
+  const originalWithAccountLock = rig.store.withAccountLock;
+  let armed = true;
+  rig.store.withAccountLock = function (account, fn) {
+    if (armed && account === 'acct') {
+      armed = false;
+      return (async function () {
+        rig.clock.now += 10;
+        // A real edit: the capture key is written, then its change event runs.
+        await rig.seed({ [STARS]: 5 });
+        await rig.engine.handleStorageChanged({ [STARS]: { oldValue: 3, newValue: 5 } });
+        return originalWithAccountLock.call(rig.store, account, fn);
+      })();
+    }
+    return originalWithAccountLock.call(rig.store, account, fn);
+  };
+  await rig.engine.pull();
+  rig.store.withAccountLock = originalWithAccountLock;
+  assert.equal(await rig.store.getStars('acct', '111'), 5, 'the older server value must not overwrite the edit');
+  assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, rig.clock.now);
+});
+
+test('pull clamps a future updatedAt against the server clock, not the local clock', async function () {
+  const serverNow = Date.UTC(2026, 11, 11, 12, 0, 0);
+  let records = [];
+  const rig = createRig({
+    now: serverNow - 10 * 60 * 1000, // local clock is 10 minutes behind the server
+    fetch: async function () {
+      return { status: 200, body: { ratings: records, serverNow: serverNow } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  records = [{ gameId: '111', stars: 4.5, updatedAt: serverNow + 10 * 60 * 1000, deviceId: 'srv' }];
+  await rig.engine.pull();
+  assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, serverNow,
+    'the server frame is the ceiling, not the behind local clock');
+});
+
+test('pull falls back to the Date header for the merge clock when serverNow is absent', async function () {
+  const serverNow = Date.UTC(2026, 11, 11, 12, 0, 0);
+  let records = [];
+  const rig = createRig({
+    now: serverNow - 10 * 60 * 1000,
+    fetch: async function () {
+      return {
+        status: 200,
+        headers: { date: new Date(serverNow).toUTCString() },
+        body: { ratings: records },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  records = [{ gameId: '111', stars: 4.5, updatedAt: serverNow + 10 * 60 * 1000, deviceId: 'srv' }];
+  await rig.engine.pull();
+  assert.equal((await rig.store.getMeta('acct', '111')).updatedAt, serverNow);
+});
+
+test('migration records the pull watermark before the migrated flag', async function () {
+  const rig = createRig({
+    fetch: async function () { return { status: 200, body: { ratings: [], serverNow: 7777 } }; },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const writes = [];
+  const local = rig.chrome.storage.local;
+  const originalSet = local.set;
+  local.set = function (items, cb) {
+    writes.push(Object.keys(items));
+    return originalSet(items, cb);
+  };
+  const res = await rig.engine.migrateIfNeeded('acct');
+  local.set = originalSet;
+  assert.equal(res.ok, true);
+  assert.deepEqual(await rig.store.getLastPullMeta('acct'), { serverAt: 7777, wallAt: rig.clock.now });
+  const pullIdx = writes.findIndex(function (keys) { return keys.indexOf(rig.QS2Store.lastPullKey('acct')) !== -1; });
+  const migratedIdx = writes.findIndex(function (keys) { return keys.indexOf(rig.QS2Store.migratedKey('acct')) !== -1; });
+  assert.ok(pullIdx >= 0, 'watermark written');
+  assert.ok(migratedIdx > pullIdx, 'migrated flag written after the watermark');
+});
+
+/* ---------------- error ownership ---------------- */
+
+test('a drain that frees the queue clears a queue_full recorded by the pull', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'POST') return { status: 200, body: { accepted: 1, rejected: [] } };
+      return {
+        status: 200,
+        body: { ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'srv' }] },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.store.apply('acct', '111', 3, { updatedAt: rig.clock.now + 1000, deviceId: 'd1', syncedAt: null });
+  const full = {};
+  for (let i = 0; i < QS2Sync.QUEUE_CAP; i++) full[String(i + 1000)] = { stars: 1, updatedAt: 1, deviceId: 'd1' };
+  await rig.seed({ [rig.QS2Store.queueKey('acct')]: full });
+  await rig.engine.pull();
+  assert.equal((await rig.store.getSettings()).lastError, 'queue_full');
+  // Space frees up and the drain requeues the local edit.
+  await rig.seed({ [rig.QS2Store.queueKey('acct')]: {} });
+  await rig.engine.drain();
+  assert.equal((await rig.store.getSettings()).lastError, null);
+  assert.equal((await rig.store.getQueue('acct'))['111'].stars, 3);
+});
+
+test('a stale error with no surviving owner record is resolved by the next success', async function () {
+  const rig = createRig({
+    fetch: async function () { return { status: 200, body: { ratings: [] } }; },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  // A previous service worker instance recorded this; its owner map is gone.
+  await rig.store.setLastError('http_503');
+  const res = await rig.engine.pull();
+  assert.equal(res.ok, true);
+  assert.equal((await rig.store.getSettings()).lastError, null);
+});
+
+/* ---------------- malformed input recording ---------------- */
+
+test('a corrupt capture value is recorded as invalid_rating, not queued', async function () {
+  const rig = createRig();
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleStorageChanged({ [STARS]: { oldValue: 3, newValue: 3.1 } });
+  assert.equal((await rig.store.getSettings()).lastError, 'invalid_rating');
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
+  assert.equal(await rig.store.getMeta('acct', '111'), null, 'no meta stamped for a rejected value');
+});
+
+test('malformed pulled records are skipped and surfaced as ratings_invalid_record', async function () {
+  let bad = true;
+  const rig = createRig({
+    fetch: async function () {
+      if (!bad) return { status: 200, body: { ratings: [] } };
+      return {
+        status: 200,
+        body: {
+          ratings: [
+            { gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'srv' },
+            { gameId: 'not-a-game', stars: 3, updatedAt: rig.clock.now },
+            { gameId: '222', stars: 9, updatedAt: rig.clock.now },
+            { gameId: '333', stars: 3, updatedAt: 'bad' },
+          ],
+        },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const res = await rig.engine.pull();
+  assert.equal(res.ok, true);
+  assert.equal(await rig.store.getStars('acct', '111'), 4);
+  assert.equal(await rig.store.getStars('acct', '222'), undefined);
+  assert.equal((await rig.store.getSettings()).lastError, 'ratings_invalid_record');
+  assert.equal(rig.engine.getState(), 'error');
+  // The next clean pull clears the condition.
+  bad = false;
+  await rig.engine.pull();
+  assert.equal((await rig.store.getSettings()).lastError, null);
+});
+
+/* ---------------- share reconciliation throttle ---------------- */
+
+test('share reconciliation is throttled to once an hour', async function () {
+  const meCalls = [];
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/me') >= 0 && call.method === 'GET') {
+        meCalls.push(call);
+        return { status: 200, body: { shareEnabled: true } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  await rig.engine.refreshMode();
+  await rig.engine.handleAlarm({ name: QS2Sync.PULL_ALARM });
+  assert.equal(meCalls.length, 1);
+  assert.equal(await rig.store.getShareCheckedAt(), rig.clock.now);
+  await rig.engine.handleAlarm({ name: QS2Sync.PULL_ALARM });
+  assert.equal(meCalls.length, 1, 'second alarm inside the hour is throttled');
+  rig.clock.now += 60 * 60 * 1000;
+  await rig.engine.handleAlarm({ name: QS2Sync.PULL_ALARM });
+  assert.equal(meCalls.length, 2, 'the next hour reconciles again');
 });

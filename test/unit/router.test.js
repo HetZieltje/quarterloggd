@@ -554,7 +554,7 @@ test('qs2_export keeps per-account groups when no active account is set', async 
   await rig.store.setMeta('acctA', '555', { updatedAt: 500, deviceId: 'dA', syncedAt: null });
   await rig.seed({ 'bgd_qs_stars_acctB_555': 3 });
   await rig.store.setMeta('acctB', '555', { updatedAt: 900, deviceId: 'dB', syncedAt: null });
-  await rig.store.setDevice('acctA', { userId: 1, username: 'A', deviceId: 'dA', serverUrl: 'http://x', boundAt: 1 });
+  await rig.store.setDevice('acctA', { userId: 1, username: 'A', deviceId: 'dA', serverUrl: 'http://localhost:8787', boundAt: 1 });
   const router = makeRouter(rig);
   const res = await router.handle({ type: 'qs2_export' });
   assert.equal(res.ok, true);

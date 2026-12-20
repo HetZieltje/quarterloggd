@@ -134,10 +134,19 @@
   const REUSE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   const PROOF_READ_TTL_MS = 15 * 60 * 1000;
   const PROOF_DEVICE_TTL_MS = 60 * 1000;
+  // The server retains tombstones at least this long; a device that has not
+  // pulled since then must ignore `since=` so it cannot miss deletes.
+  const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
   // Reserved for tests and legacy merge cleanup; production no longer schedules combine GC.
   const COMBINE_GC_MS = 24 * 60 * 60 * 1000;
   const ACTIVE_SCOPE_KEY = PREFIX + 'active_scope';
-  const SCOPE_BOOT_KEY = PREFIX + 'scope_boot';
+  // Deliberately outside the scope_ namespace: inside it, a user named "boot"
+  // would share a key with this marker and the two would overwrite each other.
+  const SCOPE_BOOT_KEY = PREFIX + 'registry_boot';
+  // Last time the share flag was reconciled with /v1/me: the pull alarm runs
+  // every minute, and the reconciliation must not spend a signed request on
+  // every fire.
+  const SHARE_CHECK_KEY = PREFIX + 'share_checked';
   const SCOPE_PREFIX = PREFIX + 'scope_';
   const UID_PREFIX = PREFIX + 'uid_';
   const PUB_PREFIX = PREFIX + 'pub_';
@@ -294,9 +303,11 @@
     REUSE_MAX_AGE_MS: REUSE_MAX_AGE_MS,
     PROOF_READ_TTL_MS: PROOF_READ_TTL_MS,
     PROOF_DEVICE_TTL_MS: PROOF_DEVICE_TTL_MS,
+    TOMBSTONE_RETENTION_MS: TOMBSTONE_RETENTION_MS,
     COMBINE_GC_MS: COMBINE_GC_MS,
     ACTIVE_SCOPE_KEY: ACTIVE_SCOPE_KEY,
     SCOPE_BOOT_KEY: SCOPE_BOOT_KEY,
+    SHARE_CHECK_KEY: SHARE_CHECK_KEY,
     COMBINE_PLAN_KEY: COMBINE_PLAN_KEY,
     SCOPE_PREFIX: SCOPE_PREFIX,
     UID_PREFIX: UID_PREFIX,

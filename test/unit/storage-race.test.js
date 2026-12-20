@@ -384,3 +384,42 @@ test('genuine edit back to a recently-applied value queues after its echo was co
   const q = await rig.store.getQueue('acct');
   assert.equal(q['111'] && q['111'].stars, 4.5);
 });
+
+/* ---------------- wipe vs pull-apply ---------------- */
+
+test('an account wipe waits for an in-flight pull-apply instead of interleaving with it', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.method === 'GET' && call.url.indexOf('/v1/ratings') >= 0) {
+        return {
+          status: 200,
+          body: { ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'srv' }] },
+        };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await setupSync(rig);
+  const originalApply = rig.store.apply;
+  const applyStarted = deferred();
+  const applyGate = deferred();
+  rig.store.apply = async function () {
+    applyStarted.resolve();
+    await applyGate.promise;
+    return originalApply.apply(rig.store, arguments);
+  };
+  const pullP = rig.engine.pull();
+  await applyStarted.promise;
+  let wipeDone = false;
+  const wipeP = rig.store.deleteRatingsForAccount('acct').then(function (n) { wipeDone = true; return n; });
+  await ticks(20);
+  assert.equal(wipeDone, false, 'the wipe is excluded by the pull-apply account lock');
+  applyGate.resolve();
+  await pullP;
+  const wiped = await wipeP;
+  rig.store.apply = originalApply;
+  assert.equal(wiped, 1);
+  // If the wipe had run before the apply, the server rating would be back.
+  assert.equal(await rig.store.getStars('acct', '111'), undefined);
+  assert.equal(await rig.store.getMeta('acct', '111'), null);
+});

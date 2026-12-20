@@ -556,11 +556,26 @@
       return null;
     }
   }
+  // The numeric Backloggd site user id for a verify-shaped call: the
+  // signed-in homepage scrape, or - only when the fetch/HTTP read failed -
+  // the id already stored for this account. A loaded signed-out page never
+  // reuses a stale id. /v1/verify and the relayed PoW pair must resolve it
+  // identically or the server sees a null anchor on one of them.
+  async function resolveVerifySiteUserId(pending) {
+    const knownAccount = await accountForUsername(pending && pending.username);
+    const scrape = await scrapeSiteUserId();
+    let siteUserId = scrape.value;
+    if (siteUserId === null && scrape.unavailable && knownAccount) {
+      try { siteUserId = await store.getSiteUserId(knownAccount); } catch (_) { siteUserId = null; }
+    }
+    return validSiteUserId(siteUserId);
+  }
 
   // The verify canonical is signed with the CHALLENGE keypair - the same
   // proof for /v1/verify and the /v1/verify-pow pair (release 2.3.0). The
-  // optional siteUserId line is included only when the scrape supplied one;
-  // the PoW pair calls this without it, keeping their four-line canonical.
+  // optional siteUserId line is included only when the resolved scrape
+  // supplied one, so every verify-shaped caller passes the same resolution
+  // and the PoW pair cannot drift from /v1/verify.
   async function signVerifyBody(token, pending, siteUserId) {
     const kp = await identity.getKeypair();
     const settings = await store.getSettings();
@@ -659,13 +674,7 @@
     // before signing. A loaded page without the button (signed out) omits the
     // field; only a failed fetch/HTTP read reuses an existing account's stored
     // id, never a guess.
-    const knownAccount = await accountForUsername(pending.username);
-    const scrape = await scrapeSiteUserId();
-    let siteUserId = scrape.value;
-    if (siteUserId === null && scrape.unavailable && knownAccount) {
-      try { siteUserId = await store.getSiteUserId(knownAccount); } catch (_) { siteUserId = null; }
-    }
-    const normalizedSiteUserId = validSiteUserId(siteUserId);
+    const normalizedSiteUserId = await resolveVerifySiteUserId(pending);
     const signed = await signVerifyBody(token, pending, normalizedSiteUserId);
     // claimNewAccount forks a genuinely fresh account server-side; forward the
     // explicit flag on every carrier that can bind so the claim retry works.
@@ -847,7 +856,10 @@
     }
     const elapsedTimeMs = Math.max(1, issuedPow.elapsedMs);
     const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : 'bio';
-    const signed = await signVerifyBody(token, gated.pending);
+    // Same anchor resolution as /v1/verify: the PoW pair must not send a
+    // four-line canonical while the plain verify sends five.
+    const siteUserId = await resolveVerifySiteUserId(gated.pending);
+    const signed = await signVerifyBody(token, gated.pending, siteUserId);
     const res = await http(signed.serverUrl, '/v1/verify-pow/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -865,7 +877,7 @@
     const username = res.json && res.json.username;
     if (!identity.validateUsername(username)) return { ok: false, error: 'invalid_verify_response' };
     if (issuedPow && issuedPow.id === pow.id) await saveIssuedPow(null);
-    return adoptBinding(res.json, gated.pending, signed.settings);
+    return adoptBinding(res.json, gated.pending, signed.settings, siteUserId);
   }
 
   // One pre-poll fetch of the Anubis-free turbo list search, straight from
