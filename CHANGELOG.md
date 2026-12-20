@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.95) The shared backup/restore status banner no longer sits sandwiched
+  between the backup buttons and the remove-all/delete buttons. It now sits at
+  the bottom of the accounts section, after every button group, so results are
+  not mistaken for belonging to one group.
 - (2.8.94) The signed-in account is now always listed first in the accounts
   section, so the account the connection follows is the one you see at the
   top; the rest keep their previous order.
