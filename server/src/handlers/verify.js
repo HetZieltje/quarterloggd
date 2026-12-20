@@ -110,11 +110,16 @@ export function deviceKeyMatches(storedPubkeyJson, challengePubkeyJwk) {
  * check in finalizeBinding. Runs BEFORE any outbound fetch.
  *
  * When a valid siteUserId is present and matches a user row, that row is the
- * stable anchor: any device may present it and the name is re-attached to it,
- * unless the challenge name is currently held by a DIFFERENT active user
- * (squat guard -> username_taken). A new siteUserId keeps the existing
- * precheck rules and additionally rejects an active holder with a different
- * site_user_id.
+ * stable anchor: while the row still holds the challenge name any device may
+ * present it and attach (the accepted token-proof window). When the row has
+ * been renamed away (the challenge name is free and the row holds a
+ * different name) only a device already bound to the anchored row may
+ * re-attach under the new name: the claimed siteUserId is only
+ * signature-covered, not page-corroborated, so a fresh or foreign device
+ * presenting it must not re-anchor someone else's row (takeover guard ->
+ * username_taken). A name held by a DIFFERENT active user stays a squat
+ * (username_taken). A new siteUserId keeps the existing precheck rules and
+ * additionally rejects an active holder with a different site_user_id.
  */
 export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId) {
   const siteId = siteUserId == null ? null : siteUserId;
@@ -155,6 +160,17 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk, site
     // presents it. A name held by another active user stays a squat.
     if (existingUser && existingUser.id !== siteUser.id) {
       return { ok: false, response: { code: 'username_taken', status: 409 } };
+    }
+    // The claimed siteUserId is only signature-covered, not page-corroborated,
+    // so when the anchored row is renamed away (the pinned name is free and the
+    // row still holds a different name) a fresh or foreign device must not be
+    // able to re-anchor someone else's row: only a device already bound to the
+    // anchored row may re-attach under the new name. When the name is still
+    // held by this same row, any device may attach (normal multi-device).
+    if (!existingUser && siteUser.username_key !== usernameKey) {
+      if (!existingDevice || existingDevice.user_id !== siteUser.id) {
+        return { ok: false, response: { code: 'username_taken', status: 409 } };
+      }
     }
     return { ok: true, existingUser: siteUser, existingDevice, deviceUser, siteUser };
   }
@@ -289,9 +305,12 @@ async function adoptSiteUserId(db, userId, siteUserId) {
  *
  * siteUserId (optional, validated positive integer) is the stable Backloggd
  * account anchor: a matching users.site_user_id re-attaches that row under the
- * presenting canonical username (rename) from any device; a new one is stored
- * on the newly created (or unanchored legacy) row; when absent the original
- * username-key/device logic applies unchanged.
+ * presenting canonical username (rename) - from any device while the row still
+ * holds the challenge name, and only from a device already bound to the row
+ * once the row has been renamed away (the same takeover guard precheckBinding
+ * enforces before the fetch, re-checked here against the race); a new one is
+ * stored on the newly created (or unanchored legacy) row; when absent the
+ * original username-key/device logic applies unchanged.
  */
 export async function finalizeBinding(opts) {
   const { request, env, now, db, token, usernameKey, challenge, deviceId, pubkeyJwk } = opts;
@@ -331,6 +350,17 @@ export async function finalizeBinding(opts) {
     if (siteUser && existingUser && existingUser.id !== siteUser.id) {
       // The pinned name belongs to another active user: squat stays a 409.
       return jsonError('username_taken', request, env, 409);
+    }
+    if (siteUser && !existingUser && siteUser.username_key !== usernameKey) {
+      // Rename-away anchor: the pinned name is free and the anchored row
+      // holds a different name. Only a device already bound to the anchored
+      // row may re-attach under the new name (the rule precheckBinding
+      // enforces before the fetch); the re-check closes the race where a
+      // concurrent verify renamed the row away between precheck and here.
+      // Runs before token consumption, so the rejection never burns a token.
+      if (!existingDevice || existingDevice.user_id !== siteUser.id) {
+        return jsonError('username_taken', request, env, 409);
+      }
     }
     if (siteUser) existingUser = siteUser;
   }

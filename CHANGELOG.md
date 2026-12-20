@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.102) A device can no longer take over someone else's account by
+  presenting their numeric Backloggd user id. That id is covered only by the
+  verify signature, not by the fetched page, so once the anchored account has
+  been renamed away only a device already bound to that account may re-attach
+  under the new name. A fresh or foreign device presenting the same id is
+  rejected before its token is consumed. Attaching while the account still
+  holds the challenge name is unchanged.
 - (2.8.101) When a bound account has an empty local capture, the pull now
   ignores the incremental watermark and fetches everything the server holds,
   so a browser that never received a batch stops staying empty forever. The

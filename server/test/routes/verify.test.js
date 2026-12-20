@@ -979,9 +979,18 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
     });
     expect(pushed.status).toBe(200);
 
-    // A different device presents the new nickname with the same site id.
+    // The anchored row is renamed away by a device already bound to it: the
+    // first device presents the new nickname with the same site id. A fresh
+    // device may not re-anchor the row (the takeover guard below), so the
+    // re-attach rides the bound device.
     const newName = nextUsername('anchorNew');
-    const renamed = await bindDevice({ username: newName, canonical: newName, siteUserId });
+    const renamed = await bindDevice({
+      username: newName,
+      canonical: newName,
+      siteUserId,
+      deviceId: first.deviceId,
+      keyPair: first.keyPair,
+    });
     expect(renamed.verifyResponse.status).toBe(200);
     expect(renamed.userId).toBe(first.userId);
     expect(renamed.publicId).toBe(first.publicId);
@@ -1100,11 +1109,118 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
     }
     expect(String(insertErr && insertErr.message)).toMatch(/UNIQUE/i);
 
-    // A verify presenting the same site id re-attaches the anchored row
-    // instead of creating a second claimant.
+    // A verify presenting the same site id from a device NOT bound to the
+    // anchored row can no longer re-anchor it under a free different name
+    // (the takeover guard): rejected before the token is consumed, and no
+    // second claimant row is created.
     const attach = await bindDevice({ username: nextUsername('anchorUniqueC'), siteUserId });
-    expect(attach.verifyResponse.status).toBe(200);
-    expect(attach.userId).toBe(first.userId);
+    expect(attach.verifyResponse.status).toBe(409);
+    expect(attach.verifyData.error).toBe('username_taken');
+    const attachChallenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(attach.token)
+      .first();
+    expect(attachChallenge.used_at).toBeNull();
+    const count = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
+      .bind(siteUserId)
+      .first();
+    expect(count.n).toBe(1);
+
+    // A device already bound to the anchored row can still re-attach under a
+    // new name: one anchored row, no second claimant.
+    const reattach = await bindDevice({
+      username: nextUsername('anchorUniqueD'),
+      siteUserId,
+      deviceId: first.deviceId,
+      keyPair: first.keyPair,
+    });
+    expect(reattach.verifyResponse.status).toBe(200);
+    expect(reattach.userId).toBe(first.userId);
+    const countAfter = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
+      .bind(siteUserId)
+      .first();
+    expect(countAfter.n).toBe(1);
+  });
+
+  it('rejects a fresh keypair presenting a renamed-away siteUserId instead of re-anchoring the row', async () => {
+    const victim = nextUsername('anchorVic');
+    const siteUserId = nextSiteUserId();
+    const first = await bindDevice({ username: victim, canonical: victim, siteUserId });
+    expect(first.verifyResponse.status).toBe(200);
+
+    // The victim renames away on the site; the server observes it through the
+    // victim's own bound device, so the row now holds the new name and the
+    // old name is free.
+    const victimNew = nextUsername('anchorVicNew');
+    const recovered = await bindDevice({
+      username: victim,
+      canonical: victimNew,
+      tokenOn: { username: victim, canonical: victimNew },
+      siteUserId,
+      deviceId: first.deviceId,
+      keyPair: first.keyPair,
+    });
+    expect(recovered.verifyResponse.status).toBe(200);
+    expect(recovered.userId).toBe(first.userId);
+
+    // An attacker with a fresh keypair presents the victim's siteUserId plus
+    // the now-free old name: the row must not re-anchor to the attacker.
+    const attackerName = nextUsername('anchorAtt');
+    const attack = await bindDevice({ username: attackerName, canonical: attackerName, siteUserId });
+    expect(attack.verifyResponse.status).toBe(409);
+    expect(attack.verifyData.error).toBe('username_taken');
+
+    // The attacker's token was never consumed and the row is untouched.
+    const attackChallenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(attack.token)
+      .first();
+    expect(attackChallenge.used_at).toBeNull();
+    const row = await testEnv.DB
+      .prepare('SELECT username, username_key, site_user_id FROM users WHERE id = ?')
+      .bind(first.userId)
+      .first();
+    expect(row.username).toBe(victimNew);
+    expect(row.site_user_id).toBe(siteUserId);
+    const attackerRows = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE username_key = ?')
+      .bind(attackerName.toLowerCase())
+      .first();
+    expect(attackerRows.n).toBe(0);
+  });
+
+  it('rejects a device bound to another user presenting the anchored siteUserId', async () => {
+    const victim = nextUsername('anchorVic2');
+    const siteUserId = nextSiteUserId();
+    const first = await bindDevice({ username: victim, canonical: victim, siteUserId });
+    expect(first.verifyResponse.status).toBe(200);
+
+    // The attacker binds their own account first (their own row), then
+    // presents the victim's siteUserId from that device under a third, free
+    // name: a device bound to another row may not re-anchor the victim's row.
+    const own = await bindDevice({ username: nextUsername('anchorOwn2') });
+    expect(own.verifyResponse.status).toBe(200);
+
+    const freeName = nextUsername('anchorFree2');
+    const attack = await bindDevice({
+      username: freeName,
+      canonical: freeName,
+      siteUserId,
+      deviceId: own.deviceId,
+      keyPair: own.keyPair,
+    });
+    expect(attack.verifyResponse.status).toBe(409);
+    expect(attack.verifyData.error).toBe('username_taken');
+
+    // The victim's row is untouched and still holds exactly one claimant.
+    const row = await testEnv.DB
+      .prepare('SELECT username, site_user_id FROM users WHERE id = ?')
+      .bind(first.userId)
+      .first();
+    expect(row.username).toBe(victim);
+    expect(row.site_user_id).toBe(siteUserId);
     const count = await testEnv.DB
       .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
       .bind(siteUserId)
