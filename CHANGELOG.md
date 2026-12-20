@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.93) The accounts section is now one consistent action matrix. Every
+  account row carries the same four buttons: remove ratings, remove the
+  account, delete it from the server, and download its backup. The bottom row
+  carries the same actions spanning every account: remove all ratings, remove
+  all accounts, delete every account from the server, plus the existing backup
+  and restore. The account you are signed in as is marked with a signed-in
+  badge.
 - (2.8.92) The remove-ratings confirmation now lands under the accounts list it
   acted on, instead of the shared banner sitting between the backup and the
   delete buttons. The accounts section has its own status line; the shared
