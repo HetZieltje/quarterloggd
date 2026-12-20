@@ -954,7 +954,10 @@
         const elig = await eligibleDevices();
         const session = elig.session;
         if (session && !session.signedIn) { setState('signed_out'); return { skipped: 'signed_out' }; }
-        let devices = elig.devices;
+        // Pull every bound account, not just the signed-in one: the drain pushes
+        // all bound scopes, so the pull must cover them too or a second account
+        // bound on this browser never receives the server's ratings.
+        let devices = await store.listDevices();
         if (!devices.length) { setState('unbound'); return { skipped: 'unbound' }; }
         let revokedAny = false;
         let pullFailed = false;

@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.100) The sync pull now covers every account bound on the browser, not
+  only the one the Backloggd session is signed in as. A second account bound on
+  the same browser previously never received the server's ratings because the
+  pull only followed the signed-in session; it now pulls all bound accounts so
+  each gets the ratings the server holds.
 - (2.8.99) The Computers list now shows one card per physical computer instead
   of one row per account binding. This machine's card carries a "This machine"
   indicator and lists every account bound to it, each with its own Remove.
