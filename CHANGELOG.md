@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.89) The personal ratings histogram bars now show the count their filter
+  returns. The site counts a rating at the half star it floors to, so the 2.5
+  column held every 2.75 game too, and the histogram moved your local ratings
+  out of the wrong half bin: the 2.5 bar read 34 while its filter showed 28,
+  and the 2.0 bar picked up the 2.25 games. Each local rating is now moved out
+  of the half bin the site really counted it in, so every bar equals the games
+  its filter shows.
 - (2.8.88) Audit fixes across every surface. The sync server no longer blanks
   your username when a status or reviews page carries a different name, the
   ownership proof matches exact class tokens instead of substrings, a

@@ -3600,10 +3600,16 @@
           // showed one). The local exact values are the fresher truth for this
           // account, so the site counts survive only as the remainder for
           // games with no local value: subtract the local values the site
-          // must have counted (it rounds to the nearest half star) from their
-          // half bin, then place every local exact value into its quarter.
+          // must have counted from their half bin, then place every local
+          // exact value into its quarter. The site counts a rating at the half
+          // star it FLOORS to (submitRating posts stars*2 and backloggd keeps
+          // the floored value, own-profile.js:955/1022), so a local value is
+          // subtracted from floor(v*2), never round(v*2): rounding would leave
+          // a 2.75 game counted in the 2.5 bin and wrongly pull a 2.25 game out
+          // of it, inflating the 2.5 bar past what the 2.5 filter shows (the
+          // foreign renderGraph already moves counts by floor(stars*2)).
           const localHalf = new Array(11).fill(0);
-          exact.forEach(v => { const h = Math.round(v * 2); if (h >= 1 && h <= 10) localHalf[h]++; });
+          exact.forEach(v => { const h = Math.floor(v * 2); if (h >= 1 && h <= 10) localHalf[h]++; });
           for (let h = 1; h <= 10; h++) qc[2 * h] = Math.max(0, siteC[h] - localHalf[h]);
           exact.forEach(v => { const tq = Math.round(v * 4); if (tq >= 1 && tq <= 20) qc[tq]++; });
         }

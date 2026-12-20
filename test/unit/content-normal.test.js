@@ -368,3 +368,77 @@ test('removing the rating-filter picker drops its clone on the next observer-dri
   await rig.settle();
   assert.equal(rig.doc.querySelectorAll('.qs-field[data-qs-filter-widget="1"]').length, 0, 'orphan filter clone removed');
 });
+
+/* ------------------------------------------------------------------ *
+ * 4) Personal-ratings histogram quarter buckets
+ * ------------------------------------------------------------------ */
+
+// The site bins a rating at the half star it FLOORS to (submitRating posts
+// stars*2 and backloggd keeps the floored value), so the site's 2.5 half-bin
+// holds the true 2.5 games PLUS every 2.75 game floored into it. The histogram
+// must subtract each local value from floor(v*2) - the bin the site actually
+// counted it in - or the 2.5 bar keeps the 2.75 games and wrongly pulls the 2.25
+// games out, reading higher than the 2.5 filter shows. Fixture built to the
+// user's real numbers: true 2.5 = 28, true 2.75 = 14, site 2.5 bin = 42, and the
+// buggy round-based bucket read the 2.5 bar as 34.
+test('the personal-ratings histogram buckets each local quarter exactly and never inflates a half-star bar with the quarter above it', async () => {
+  const seed = {};
+  let gid = 100;
+  for (let i = 0; i < 8; i++) seed['bgd_qs_stars_TestUser_' + (gid++)] = 2.5;   // 8 local 2.5
+  for (let i = 0; i < 14; i++) seed['bgd_qs_stars_TestUser_' + (gid++)] = 2.75; // 14 local 2.75
+  for (let i = 0; i < 8; i++) seed['bgd_qs_stars_TestUser_' + (gid++)] = 2.25;  // 8 local 2.25
+
+  const rig = createRig({
+    storage: seed,
+    location: {
+      hostname: 'test.local',
+      pathname: '/u/TestUser/games/by/user-rating/',
+      href: 'http://test.local/u/TestUser/games/by/user-rating/',
+    },
+  });
+  // Identity: the nav "My Profile" link resolves the signed-in account.
+  const nav = rig.doc.createElement('a');
+  nav.textContent = 'My Profile';
+  nav.setAttribute('href', '/u/TestUser');
+  rig.doc.body.appendChild(nav);
+
+  // The site's native half-star histogram columns. Each column carries its count
+  // in data-tippy-content and its half-bin in the rating:N href.
+  const host = rig.doc.createElement('div');
+  host.id = 'ratings-bars-height';
+  rig.doc.body.appendChild(host);
+  const column = (bin, count) => {
+    const col = rig.doc.createElement('div');
+    col.className = 'top-tooltip';
+    col.setAttribute('data-tippy-content', count + ' | ' + (bin / 2) + ' \u2605 Ratings');
+    const a = rig.doc.createElement('a');
+    a.setAttribute('href', '/u/TestUser/games/by/user-rating/rating:' + bin + '/');
+    const bar = rig.doc.createElement('div');
+    bar.className = 'bar-h';
+    a.appendChild(bar);
+    col.appendChild(a);
+    host.appendChild(col);
+    return col;
+  };
+  // Site 2.5 bin (5): 20 site-only + 8 local 2.5 + 14 local 2.75 = 42.
+  // Site 2.0 bin (4): the 8 local 2.25 games the site floored into it.
+  column(5, 42);
+  column(4, 8);
+
+  // Capture the quarter buckets the shared histogram module is handed.
+  let capturedQc = null;
+  rig.windowObj.__bgdQSHistogram = {
+    treatColumns: (cols, qc) => { capturedQc = qc; return 0; },
+    rewriteAxis: () => {},
+  };
+
+  rig.boot(SRC);
+  await rig.settle();
+
+  assert.ok(capturedQc, 'refinePersonalRatings painted the histogram');
+  // qi = stars*4: 8=2.0, 9=2.25, 10=2.5, 11=2.75.
+  assert.equal(capturedQc[10], 28, '2.5 bar = the true 2.5 count, not the floored-bin total');
+  assert.equal(capturedQc[11], 14, '2.75 bar = the local 2.75 count');
+  assert.equal(capturedQc[9], 8, '2.25 bar = the local 2.25 count');
+  assert.equal(capturedQc[8], 0, '2.0 bar must not absorb the 2.25 games');
+});
