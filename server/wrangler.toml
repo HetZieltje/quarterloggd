@@ -34,7 +34,7 @@ crons = ["0 3 * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "qs_sync_db"
-database_id = "your-d1-database-id"
+database_id = "05bfb31b-e88a-4069-9976-ea82a4900dfd"
 migrations_dir = "migrations"
 
 # ---------------------------------------------------------------------------
