@@ -125,7 +125,11 @@ const APPLY_SQL = `INSERT INTO ratings (user_id, game_id, stars, updated_at, rec
      RETURNING stars, updated_at, device_id`;
 
 /**
- * Apply one validated record with clamped LWW, atomically.
+ * Apply one validated record with clamped LWW, atomically, and read the
+ * survivor back. Used by the single-record delete path, whose response
+ * reports the surviving value. The push path runs the same statement for the
+ * whole batch in one env.DB.batch() and counts outcomes from the statements'
+ * RETURNING rows instead of reading survivors back per record.
  * Returns { outcome: 'written' } when this record is now the row, or
  * { outcome: 'stale', stars, updatedAt, deviceId } for the row that won.
  * A missing survivor (the row vanished between the guarded write and the
@@ -256,6 +260,7 @@ export async function handlePostRatings(request, env, now, auth) {
   let existingCount = countRow ? countRow.n : 0;
 
   const seen = new Set();
+  const statements = [];
   for (const { gameId, stars, updatedAt } of valid) {
     // Clamp to server receive time: a stolen device cannot stamp the future.
     const clamped = clampUpdatedAt(updatedAt, now);
@@ -269,18 +274,32 @@ export async function handlePostRatings(request, env, now, auth) {
     }
     seen.add(gameId);
 
-    const applied = await applyRecord(
-      env.DB,
-      userId,
-      gameId,
-      stars,
-      clamped,
-      deviceId,
-      now,
+    statements.push(
+      env.DB.prepare(APPLY_SQL).bind(userId, gameId, stars, clamped, now, deviceId),
+    );
+  }
+
+  // One batch for the whole write phase: the guarded upserts run in a single
+  // transaction instead of one round-trip (and one transaction) per record,
+  // which is what the free-tier ceiling punishes on a full 500-record push.
+  // Each statement's RETURNING rows decide its outcome: a row came back means
+  // this record is now the row ('written'); an empty result means the LWW
+  // guard kept the existing value ('stale'). The push response only counts
+  // outcomes, so the per-record survivor read-back the single-record path
+  // needs is never made here. Statements run in order inside the batch, so a
+  // repeated game_id in one push still sees the earlier record's write.
+  const results = statements.length ? await env.DB.batch(statements) : [];
+  for (const result of results) {
+    // A statement that wrote reports one changed row (and its RETURNING row);
+    // a statement whose LWW guard failed reports zero of both.
+    const wrote = Boolean(
+      result &&
+        ((result.meta && result.meta.changes > 0) ||
+          (Array.isArray(result.results) && result.results.length > 0)),
     );
     // accepted stays "valid record processed" (clients rely on it);
     // stale tells them the server kept an existing newer value instead.
-    if (applied.outcome === 'stale') stale++;
+    if (!wrote) stale++;
     accepted++;
   }
 

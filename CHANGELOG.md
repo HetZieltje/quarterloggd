@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.103) A ratings push now writes the whole batch in one database call
+  instead of one call per record. A full 500-record push used to issue around
+  a thousand statements, which is what the free-tier ceiling punishes; the
+  guarded writes now run as a single batch and the written and stale counts
+  come from the batch results instead of a read-back per record.
 - (2.8.102) A device can no longer take over someone else's account by
   presenting their numeric Backloggd user id. That id is covered only by the
   verify signature, not by the fetched page, so once the anchored account has
