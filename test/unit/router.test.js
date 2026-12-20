@@ -238,7 +238,7 @@ test('qs2_getProfileRatings validates, clamps and caches', async function () {
   const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.equal(first.ok, true);
   assert.deepEqual(first.ratings, [{ gameId: '111', stars: 4.25 }]);
-  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterstar' });
+  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterloggd' });
   assert.equal(second.cached, true);
   assert.equal(calls, 1);
   assert.deepEqual(
@@ -261,7 +261,7 @@ test('profile cache keys on the resolved user id when the read tier returns one'
   const router = makeRouter(rig);
   const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.equal(first.cached, false);
-  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterstar' });
+  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterloggd' });
   assert.equal(second.cached, true);
   assert.equal(calls, 1);
 });
@@ -505,7 +505,7 @@ test('profile 404 -> notShared and negative-cached until the TTL expires', async
   const router = makeRouter(rig);
   const first = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
   assert.deepEqual(first, { ok: true, ratings: [], cached: false, notShared: true });
-  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterstar' });
+  const second = await router.handle({ type: 'qs2_getProfileRatings', username: 'quarterloggd' });
   assert.equal(second.cached, true);
   assert.equal(calls, 1, 'negative entry served from the cache');
   rig.clock.now += 60 * 1000 + 1; // past PROFILE_CACHE_NEGATIVE_MS
