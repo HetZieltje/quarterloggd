@@ -92,6 +92,7 @@
       <h2 id="accounts-title">Your accounts</h2>
       <p class="hint">Open an account to manage it. The buttons below download a copy, restore a file or remove ratings.</p>
       <div id="account-list" tabindex="-1"></div>
+      <p id="account-result" class="result" role="status" aria-live="polite" tabindex="-1"></p>
       <div class="row">
         <button id="export-button" type="button" aria-expanded="false" aria-controls="export-accounts" data-tip="With two or more accounts, first asks which accounts to include; with one account, saves the file straight away.">Download backup</button>
         <label class="file-button" for="import-input" data-tip="With two or more accounts in the file, first asks which accounts to restore. With one, restores straight away. If both the file and this computer have a rating for the same game, the newer one wins. Nothing is sent to Backloggd.">Restore from a file<input id="import-input" type="file" accept=".json,application/json"></label>

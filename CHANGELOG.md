@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.92) The remove-ratings confirmation now lands under the accounts list it
+  acted on, instead of the shared banner sitting between the backup and the
+  delete buttons. The accounts section has its own status line; the shared
+  banner still serves the backup, restore and delete-all actions.
 - (2.8.91) The verify code no longer wears a pink focus ring. The code line is
   a readout, not a control, so focusing it after Get a code no longer draws the
   pink border around it in the popup and the settings page.
