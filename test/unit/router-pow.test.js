@@ -238,16 +238,49 @@ test('qs2_verifyPowComplete redeems and binds the device', async function () {
   assert.ok(account);
 });
 
+test('qs2_verifyPowComplete rejects a nonce or response the worker did not measure', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  const solved = await preparePow(rig, router, {
+    status: 200, body: { userId: 7, username: 'SomeUser' },
+  });
+  assert.deepEqual(await router.handle({
+    type: 'qs2_verifyPowComplete',
+    token: TOKEN,
+    pow: {
+      id: CHALLENGE.id,
+      nonce: String(Number(solved.nonce) + 1),
+      response: solved.response,
+      elapsedTimeMs: 1,
+    },
+  }), { ok: false, error: 'invalid_pow_challenge' });
+  assert.deepEqual(await router.handle({
+    type: 'qs2_verifyPowComplete',
+    token: TOKEN,
+    pow: { id: CHALLENGE.id, nonce: solved.nonce, response: 'f'.repeat(64), elapsedTimeMs: 1 },
+  }), { ok: false, error: 'invalid_pow_challenge' });
+  // The rejected attempts never reached the server; the measured solution still binds.
+  assert.equal(rig.fetchFn.calls.filter(function (c) {
+    return c.url.indexOf('/v1/verify-pow/complete') >= 0;
+  }).length, 0);
+  const res = await router.handle({
+    type: 'qs2_verifyPowComplete',
+    token: TOKEN,
+    pow: { id: CHALLENGE.id, nonce: solved.nonce, response: solved.response, elapsedTimeMs: 1 },
+  });
+  assert.equal(res.ok, true);
+});
+
 test('qs2_verifyPowComplete forwards server errors with retry-after', async function () {
   const rig = createRig();
   const router = makeRouter(rig);
-  await preparePow(rig, router, {
+  const solved = await preparePow(rig, router, {
     status: 503, body: { error: 'anubis_blocked' }, headers: { 'retry-after': '5' },
   });
   const res = await router.handle({
     type: 'qs2_verifyPowComplete',
     token: TOKEN,
-    pow: { id: CHALLENGE.id, nonce: '7', response: 'f'.repeat(64), elapsedTimeMs: 1 },
+    pow: { id: CHALLENGE.id, nonce: solved.nonce, response: solved.response, elapsedTimeMs: 1 },
   });
   assert.equal(res.ok, false);
   assert.equal(res.error, 'anubis_blocked');
@@ -342,8 +375,23 @@ test('the relayed PoW pair resolves siteUserId exactly like /v1/verify', async f
     }
     return { status: 200, body: {} };
   });
-  assert.equal((await router.handle({ type: 'qs2_verifyPowBegin', token: TOKEN })).ok, true);
+  const begun = await router.handle({ type: 'qs2_verifyPowBegin', token: TOKEN });
+  assert.equal(begun.ok, true);
   const pending = await rig.store.getPending();
+  const origin = rig.QS2Identity.normalizeOrigin(pending.serverUrl);
+  // The begin half signs the same five-line canonical as complete: the
+  // server must see one site_user_id anchor across the pair.
+  const beginCall = rig.fetchFn.calls.filter(function (c) {
+    return c.url.indexOf('/v1/verify-pow/begin') >= 0;
+  })[0];
+  const sentBegin = JSON.parse(beginCall.body);
+  assert.equal(sentBegin.siteUserId, 1121379, 'begin carries the resolved anchor');
+  assert.equal(await verifyCanonicalSignature(rig,
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\n' + origin,
+    sentBegin.signature), true, 'begin signs the five-line canonical');
+  assert.equal(await verifyCanonicalSignature(rig,
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n' + origin,
+    sentBegin.signature), false, 'begin does not sign the four-line form');
   const solved = await router.handle({
     type: 'qs2_verifyPowSolve',
     randomData: CHALLENGE.randomData,
@@ -361,7 +409,6 @@ test('the relayed PoW pair resolves siteUserId exactly like /v1/verify', async f
   })[0];
   const sent = JSON.parse(call.body);
   assert.equal(sent.siteUserId, 1121379, 'the PoW pair sends the same anchor as /v1/verify');
-  const origin = rig.QS2Identity.normalizeOrigin(pending.serverUrl);
   assert.equal(await verifyCanonicalSignature(rig,
     'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\n' + origin,
     sent.signature), true, 'the five-line canonical is signed when the anchor resolves');

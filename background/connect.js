@@ -39,8 +39,10 @@
   ];
 
   function isIndeterminateVerifyError(code) {
+    // retry_later is the server's 503 for a transient Backloggd failure: it
+    // must fall through like any other 5xx, never end the run as terminal.
     return code === 'token_not_found' || code === 'anubis_blocked' ||
-      /^http_5\d\d$/.test(code);
+      code === 'retry_later' || /^http_5\d\d$/.test(code);
   }
 
   function failure(code, retryAfterSeconds) {

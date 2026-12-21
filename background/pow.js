@@ -13,10 +13,11 @@
 // crypto.subtle.digest calls are orders of magnitude too slow (measured:
 // per-hash awaits cost microseconds of scheduling each, the whole budget).
 //
-// Fast path: randomData is 128 hex chars = exactly 64 UTF-8 bytes, so the
-// message is block1 (constant) + block2 (nonce + padding). Block1's
-// compression is computed ONCE; every candidate hashes only block2 from that
-// midstate - roughly half the work of a naive per-hash implementation.
+// Fast path: randomData is 128 hex chars (128 UTF-8 bytes, exactly two whole
+// 64-byte blocks), so the message is block1+block2 (constant) + block3 (nonce
+// + padding). The constant head blocks' compression is computed ONCE; every
+// candidate hashes only the tail block from that midstate - roughly half the
+// work of a naive per-hash implementation.
 //
 // Plain script (no bundler): QS2Pow in the service worker, CommonJS in tests.
 
@@ -35,11 +36,12 @@
   // small enough that the SW stays responsive between chunks.
   var CHUNK_SIZE = 20000;
   // Server-supplied bounds. The real Anubis challenge carries 128 hex chars
-  // of randomData at difficulty ~5; difficulty 6 (~16.7M expected hashes) is
-  // the largest that can plausibly finish inside SOLVE_TIMEOUT_MS - anything
-  // higher is a guaranteed full-timeout burn, so reject it up front instead
-  // of spinning. randomData is capped at 4x the real challenge size.
-  var MAX_DIFFICULTY = 6;
+  // of randomData at difficulty ~5, which is also the largest accepted
+  // difficulty: difficulty 6 is ~16.7M expected hashes and lands at or past
+  // SOLVE_TIMEOUT_MS on typical hardware, so it would reliably end in
+  // pow_timeout and strand the wizard. Anything higher is rejected up front
+  // instead of spinning. randomData is capped at 4x the real challenge size.
+  var MAX_DIFFICULTY = 5;
   var MAX_RANDOM_DATA_LENGTH = 512;
 
   var K = new Uint32Array([

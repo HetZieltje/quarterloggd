@@ -23,10 +23,10 @@
     };
     async function setDeviceName(msg) {
       if (typeof store.setDeviceName !== 'function') return { ok: false, error: 'not_bound' };
-      const name = await store.setDeviceName(msg && msg.name);
-      if (name === null && !(msg && typeof msg.name === 'string' && !msg.name.trim())) return { ok: true, name: '' };
-      if (name === null) return { ok: false, error: 'not_bound' };
-      return { ok: true, name: name || '' };
+      // The store's structured result is authoritative: {ok:true,name} when a
+      // name was saved or cleared, {ok:false,error:'not_bound'} when there is
+      // no device to name.
+      return store.setDeviceName(msg && msg.name);
     }
     function alreadyDead(res) {
       return !!(res && res.status === 401 && res.json &&

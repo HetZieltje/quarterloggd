@@ -2,6 +2,18 @@
 
 ### Changed
 
+- (2.8.109) The relayed proof-of-work bind now sends the same numeric user id
+  anchor on its begin half as the plain verify and the complete half, so a
+  rename cannot orphan the old account into a new user row. A revoked-device
+  cleanup that throws no longer defeats the anonymous ratings read. The sender
+  gate rejects prototype key names so they cannot pass as content-script types.
+  Renaming a device reports not_bound when nothing is bound and the saved name
+  only when a name was actually saved. The proof-of-work complete now requires
+  the exact nonce and response the worker measured, so a caller cannot make the
+  worker sign work it never performed. A retry_later 503 is treated as transient
+  and retried instead of ending the connect run. The accepted maximum difficulty
+  drops to 5 so a challenge finishes inside the solve timeout, and the
+  byte-count comment is corrected.
 - (2.8.108) The sync engine no longer lets a local wipe race an in-flight pull,
   so a wipe sticks instead of being partly undone. A second account bound on the
   same browser now migrates and pulls with the rest, and the pull follows the

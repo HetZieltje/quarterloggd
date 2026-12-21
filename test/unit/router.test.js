@@ -443,6 +443,27 @@ test('profile lookup stays anonymous when unbound', async function () {
   assert.equal(lookup.headers['X-QS-Device'], undefined);
 });
 
+test('qs2_setDeviceName reports not_bound when unbound and the saved name when bound', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_setDeviceName', name: 'Laptop' }),
+    { ok: false, error: 'not_bound' },
+  );
+  await rig.bind('acct', { deviceId: 'd1' });
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_setDeviceName', name: '  Laptop  ' }),
+    { ok: true, name: 'Laptop' },
+  );
+  assert.equal((await rig.store.getDevice('acct')).name, 'Laptop');
+  // An empty name clears the custom name instead of failing.
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_setDeviceName', name: '' }),
+    { ok: true, name: '' },
+  );
+  assert.equal((await rig.store.getDevice('acct')).name, undefined);
+});
+
 test('qs2_disconnect best-effort revokes the server device before clearing locally', async function () {
   const calls = [];
   const rig = createRig({
@@ -623,6 +644,31 @@ test('profile lookup degrades to anonymous when the bound device is revoked', as
   assert.equal(anonymousLookups, 1, 'exactly one anonymous retry');
   assert.equal(await rig.store.getDevice('acct'), null, 'stale binding cleared');
   assert.equal(await rig.store.getActiveAccount(), null);
+});
+
+test('profile lookup still reads anonymously when the revoked-device cleanup throws', async function () {
+  let anonymousLookups = 0;
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/') >= 0) {
+        if (call.headers['X-QS-Device'] !== undefined) {
+          return { status: 401, body: { error: 'revoked_device' } };
+        }
+        anonymousLookups++;
+        return { status: 200, body: { userId: 9, ratings: [{ gameId: '42', stars: 4.5 }] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.bind('acct', { deviceId: 'd1' });
+  // The local cleanup is best-effort: a storage failure must not defeat the
+  // anonymous fallback the read promises.
+  rig.store.clearBindingLocal = async function () { throw new Error('storage_down'); };
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_getProfileRatings', username: 'TestUser' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ratings, [{ gameId: '42', stars: 4.5 }]);
+  assert.equal(anonymousLookups, 1, 'the anonymous read still ran');
 });
 
 test('profile lookup is disabled without any fetch when show-others is off', async function () {
@@ -847,6 +893,15 @@ test('getStatus is not available to content senders or sender objects without an
     await router.handle({ type: 'qs2_getStatus' }, {}),
     { ok: false, error: 'invalid_sender' },
   );
+  // Prototype keys are not content-script message types: the sender gate
+  // checks own keys only.
+  for (const type of ['__proto__', 'constructor', 'toString']) {
+    assert.deepEqual(
+      await router.handle({ type: type }, { id: 'not-this-extension', tab: { id: 1 } }),
+      { ok: false, error: 'invalid_sender' },
+      type + ' must not pass the sender gate',
+    );
+  }
 });
 
 test('G3 getStatus carries scopes and per-device identity', async function () {

@@ -69,7 +69,7 @@ test('solve reports progress and honors the hard timeout', async function () {
   const randomData = 'cd'.repeat(64);
   const progress = [];
   await assert.rejects(
-    QS2Pow.solve(randomData, 6, {
+    QS2Pow.solve(randomData, QS2Pow.MAX_DIFFICULTY, {
       timeoutMs: 30,
       chunkSize: 2000,
       onProgress: function (p) { progress.push(p); },
@@ -78,6 +78,14 @@ test('solve reports progress and honors the hard timeout', async function () {
   );
   assert.ok(progress.length > 0, 'onProgress fired before the timeout');
   assert.ok(progress.every(function (p) { return p.hashes > 0; }));
+});
+
+test('the accepted max difficulty stays within the solve timeout budget', function () {
+  // Difficulty 6 is ~16.7M expected hashes, which lands at or past the 20 s
+  // timeout on typical hardware; 5 is the largest difficulty a solve can
+  // plausibly finish, so it is the accepted maximum.
+  assert.equal(QS2Pow.MAX_DIFFICULTY, 5);
+  assert.ok(QS2Pow.SOLVE_TIMEOUT_MS >= 20000);
 });
 
 test('solve rejects out-of-range difficulty/randomData up front instead of burning the timeout', async function () {

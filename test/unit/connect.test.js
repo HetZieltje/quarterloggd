@@ -131,6 +131,21 @@ test('known terminal Read A verdicts do not enter the PoW path', async function 
   }
 });
 
+test('retry_later from Read A is treated as transient and the PoW path still runs', async function () {
+  const timers = createFakeTimers();
+  const { deps, calls } = makeDeps({
+    pollList: async function () { return { ok: true, visible: true }; },
+    verify: async function () { return { ok: false, error: 'retry_later', retryAfterSeconds: 30 }; },
+  });
+  const connect = QS2Connect.createConnect(Object.assign({
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+  }, deps));
+  const run = await settle(connect.runListConnect({ token: TOKEN }), timers);
+  // The 503-class answer must not end the run: the relayed PoW path continues.
+  assert.deepEqual(run, { ok: true, username: 'Someone', via: 'read_b' });
+  assert.equal(calls.powBegin.length, 1);
+});
+
 test('Read A rate-limit wait information is retained for the caller', async function () {
   const timers = createFakeTimers();
   const { deps, calls } = makeDeps({

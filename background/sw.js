@@ -712,7 +712,8 @@
     if (saved && typeof saved.id === 'string' && typeof saved.randomData === 'string' &&
         Number.isFinite(saved.difficulty) && typeof saved.token === 'string' &&
         Number.isFinite(saved.at) && Number.isFinite(saved.solvedAt) &&
-        Number.isFinite(saved.elapsedMs)) {
+        Number.isFinite(saved.elapsedMs) &&
+        typeof saved.nonce === 'string' && typeof saved.response === 'string') {
       issuedPow = saved;
     }
   })();
@@ -729,7 +730,10 @@
     const gated = await loadPendingForVerify(token);
     if (gated.error) return { ok: false, error: gated.error };
     const carrier = msg && msg.carrier === 'list_title' ? 'list_title' : 'bio';
-    const signed = await signVerifyBody(token, gated.pending);
+    // Same anchor resolution as /v1/verify and verifyPowComplete: the begin
+    // and complete halves of the relayed pair must sign the same canonical.
+    const siteUserId = await resolveVerifySiteUserId(gated.pending);
+    const signed = await signVerifyBody(token, gated.pending, siteUserId);
     const res = await http(signed.serverUrl, '/v1/verify-pow/begin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -745,7 +749,7 @@
     if (challenge.randomData.length > (powApi && powApi.MAX_RANDOM_DATA_LENGTH
       ? powApi.MAX_RANDOM_DATA_LENGTH : 512) ||
         difficulty < 1 || difficulty > (powApi && powApi.MAX_DIFFICULTY
-          ? powApi.MAX_DIFFICULTY : 6)) {
+          ? powApi.MAX_DIFFICULTY : 5)) {
       return { ok: false, error: 'invalid_pow_challenge' };
     }
     const nextPow = {
@@ -785,7 +789,7 @@
     const randomData = msg && typeof msg.randomData === 'string' ? msg.randomData : '';
     const difficulty = msg && Number(msg.difficulty);
     const maxRandomDataLength = powApi.MAX_RANDOM_DATA_LENGTH || 512;
-    const maxDifficulty = powApi.MAX_DIFFICULTY || 6;
+    const maxDifficulty = powApi.MAX_DIFFICULTY || 5;
     if (!randomData || randomData.length > maxRandomDataLength) return { ok: false, error: 'invalid_pow_challenge' };
     if (!Number.isFinite(difficulty) || difficulty < 1 || difficulty > maxDifficulty) {
       return { ok: false, error: 'invalid_pow_challenge' };
@@ -807,6 +811,8 @@
       if (!issuedPow || issuedPow.id !== solvingId) return { ok: false, error: 'invalid_pow_challenge' };
       const solvedAt = now();
       const updated = Object.assign({}, issuedPow, {
+        nonce: solved.nonce,
+        response: solved.response,
         solvedAt: solvedAt,
         elapsedMs: Math.max(1, solvedAt - issuedPow.at),
       });
@@ -852,6 +858,12 @@
       return { ok: false, error: 'invalid_pow_challenge' };
     }
     if (issuedPow.token !== token || pow.id !== issuedPow.id || !issuedPow.solvedAt) {
+      return { ok: false, error: 'invalid_pow_challenge' };
+    }
+    // The solution must be exactly the one this worker measured: a caller
+    // cannot make the worker sign and burn a nonce/rate-limit slot on work it
+    // never performed.
+    if (pow.nonce !== issuedPow.nonce || pow.response !== issuedPow.response) {
       return { ok: false, error: 'invalid_pow_challenge' };
     }
     const elapsedTimeMs = Math.max(1, issuedPow.elapsedMs);
@@ -1278,11 +1290,15 @@
       // the stale binding so the engine stops retrying 401s. Same cleanup
       // the drain's revoked-device path runs (clearBindingLocal also drops
       // the active-scope pointer and session sid hint).
-      if (account && typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
-      else if (account) await store.clearDevice(account);
-      const activeNow = await store.getActiveAccount();
-      if (account && activeNow === account) await store.setActiveAccount(null);
-      await engine.refreshMode();
+      // The cleanup is best-effort: the anonymous read is the promise of this
+      // branch, so a storage failure must never turn it into an error.
+      try {
+        if (account && typeof store.clearBindingLocal === 'function') await store.clearBindingLocal(account);
+        else if (account) await store.clearDevice(account);
+        const activeNow = await store.getActiveAccount();
+        if (account && activeNow === account) await store.setActiveAccount(null);
+        await engine.refreshMode();
+      } catch (_) {}
       res = await http(settings.serverUrl, path, { method: 'GET' });
     } else if (device && (res.status === 401 || res.status === 429 || res.status === 0)) {
       // Signed-tier failures that say nothing about the binding (bad
@@ -1499,7 +1515,7 @@
 
   async function handle(msg, sender) {
     const type = msg && msg.type;
-    if (!isExtensionSender(sender) && !CONTENT_SCRIPT_TYPES[type]) {
+    if (!isExtensionSender(sender) && !Object.prototype.hasOwnProperty.call(CONTENT_SCRIPT_TYPES, type)) {
       return { ok: false, error: 'invalid_sender' };
     }
     // Never dispatch against a half-built registry: adoption/repair settles
