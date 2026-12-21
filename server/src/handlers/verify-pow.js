@@ -56,7 +56,10 @@ import {
 
 const POW_RESPONSE_RE = /^[0-9a-f]{64}$/;
 const POW_NONCE_RE = /^\d{1,20}$/;
-const MAX_POW_DIFFICULTY = 6;
+// Kept equal to the extension solver's cap (background/pow.js MAX_DIFFICULTY):
+// a higher challenge would be stored here and then refused by the only client
+// that can solve it, so connect would fail with no retry path.
+const MAX_POW_DIFFICULTY = 5;
 
 /** The pinned target page for a carrier (always worker-chosen). */
 function targetUrlFor(env, carrier, usernameKey, token) {
@@ -228,7 +231,7 @@ export async function handleVerifyPowComplete(request, env, now) {
   const db = env.DB;
   const gate = await gateRelayed(request, env, now);
   if (gate.error) return gate.error;
-  const { ip, carrier, token, deviceId, challenge, pubkeyJwk, body, siteUserId } = gate;
+  const { ip, carrier, token, deviceId, challenge, pubkeyJwk, body } = gate;
   const usernameKey = challenge.username_key;
 
   // The solution to redeem.
@@ -278,8 +281,10 @@ export async function handleVerifyPowComplete(request, env, now) {
     return jsonError('invalid_pow', request, env, 400);
   }
 
-  // Device conflict pre-check before the outbound fetches.
-  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId);
+  // Device conflict pre-check before the outbound fetches. Its siteUserId is
+  // the id this verify may use: an id held by another row is dropped, never
+  // moved.
+  const pre = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, gate.siteUserId);
   if (!pre.ok) {
     return jsonError(pre.response.code, request, env, pre.response.status);
   }
@@ -424,6 +429,6 @@ export async function handleVerifyPowComplete(request, env, now) {
     deviceUser: pre.deviceUser,
     pubkeyJwk,
     claimNewAccount: body && body.claimNewAccount === true,
-    siteUserId,
+    siteUserId: pre.siteUserId,
   });
 }

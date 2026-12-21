@@ -14,17 +14,27 @@ export async function handleDeleteDevice(request, env, now, auth, params) {
   }
 
   const device = await env.DB
-    .prepare('SELECT id, user_id FROM devices WHERE device_id = ?')
+    .prepare('SELECT id, user_id, revoked_at FROM devices WHERE device_id = ?')
     .bind(deviceId)
     .first();
   if (!device || device.user_id !== auth.device.user_id) {
     return jsonError('device_not_found', request, env, 404);
   }
 
-  await env.DB
-    .prepare('UPDATE devices SET revoked_at = ? WHERE device_id = ? AND user_id = ?')
-    .bind(now, deviceId, auth.device.user_id)
-    .run();
+  if (device.revoked_at != null) {
+    // Already revoked: the per-user cap counts live devices, so a repeat
+    // revoke frees the row instead of keeping a dead slot forever. Same
+    // owner scope as the revoke itself.
+    await env.DB
+      .prepare('DELETE FROM devices WHERE device_id = ? AND user_id = ?')
+      .bind(deviceId, auth.device.user_id)
+      .run();
+  } else {
+    await env.DB
+      .prepare('UPDATE devices SET revoked_at = ? WHERE device_id = ? AND user_id = ?')
+      .bind(now, deviceId, auth.device.user_id)
+      .run();
+  }
 
   return json({ ok: true }, request, env, 200);
 }

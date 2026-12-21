@@ -152,6 +152,13 @@ export async function redeemAndFetch(opts) {
       cache: 'no-store',
       signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
+    // The worker chose this URL: a redirect must never steer the challenge.
+    // Same host guard as the cleared fetch below; a challenge minted by an
+    // arbitrary host must never be parsed or stored.
+    const landed = new URL(first.url || targetUrl);
+    if (landed.host !== pinned.host) {
+      return { ok: false, reason: 'target_guard', status: first.status };
+    }
     firstBody = await readTextCapped(first);
   } catch {
     return { ok: false, reason: 'network' };

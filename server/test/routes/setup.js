@@ -19,6 +19,8 @@ import ratingsTombstoneSql from '../../migrations/0007-ratings-tombstone-receive
 import ratelimitPurgeSql from '../../migrations/0008-ratelimit-purge-index.sql?raw';
 import siteUserIdSql from '../../migrations/0009-site-user-id.sql?raw';
 import challengesExpirySql from '../../migrations/0010-challenges-by-expiry.sql?raw';
+import ratingsGameIdSql from '../../migrations/0011-ratings-game-id-check.sql?raw';
+import ratingsCountSql from '../../migrations/0012-user-ratings-count.sql?raw';
 
 function splitStatements(sql) {
   return sql
@@ -29,7 +31,7 @@ function splitStatements(sql) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql, ratingsFloorSql, publicIdSql, ratingsReceivedSql, ratingsTombstoneSql, ratelimitPurgeSql, siteUserIdSql, challengesExpirySql]) {
+  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql, ratingsFloorSql, publicIdSql, ratingsReceivedSql, ratingsTombstoneSql, ratelimitPurgeSql, siteUserIdSql, challengesExpirySql, ratingsGameIdSql, ratingsCountSql]) {
     for (const stmt of splitStatements(sql)) {
       await env.DB.prepare(stmt).run();
     }

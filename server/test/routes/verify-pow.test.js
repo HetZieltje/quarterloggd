@@ -54,7 +54,9 @@ async function seedList(username, listOpts = {}) {
 /** Drive begin for a seeded challenge; returns { seeded, res, data }. */
 async function beginFor(seeded, carrier) {
   const body = {
-    ...(await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair)),
+    ...(await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair, undefined, {
+      carrier: carrier || 'bio',
+    })),
     ...(carrier ? { carrier } : {}),
   };
   const res = await postJson('/v1/verify-pow/begin', body);
@@ -79,7 +81,10 @@ async function beginAndSolve(seeded, carrier) {
 async function completeFor(run, bodyExtra, powOverride) {
   const carrier = bodyExtra && bodyExtra.carrier ? bodyExtra.carrier : undefined;
   const body = {
-    ...(await signVerifyBody(run.seeded.token, run.seeded.deviceId, run.seeded.keyPair)),
+    ...(await signVerifyBody(run.seeded.token, run.seeded.deviceId, run.seeded.keyPair, undefined, {
+      carrier: carrier || 'bio',
+      claimNewAccount: Boolean(bodyExtra && bodyExtra.claimNewAccount),
+    })),
     ...(carrier ? { carrier } : {}),
     pow:
       powOverride === undefined
@@ -180,6 +185,16 @@ describe('POST /v1/verify-pow/begin', () => {
       .bind(seeded.token)
       .first();
     expect(row.pow_id).toBeNull();
+  });
+
+  it('503s anubis_blocked at difficulty 6 (the extension solver caps at 5)', async () => {
+    const username = nextUsername('powcapdifficulty');
+    const seeded = await seedList(username, { anubis: { difficulty: 6 } });
+    const { res, data } = await beginFor(seeded, 'list_title');
+
+    expect(res.status).toBe(503);
+    expect(data.error).toBe('anubis_blocked');
+    expect(res.headers.get('retry-after')).toBe('5');
   });
 
   it('503s anubis_blocked when the challenge exceeds the extension solver limit', async () => {

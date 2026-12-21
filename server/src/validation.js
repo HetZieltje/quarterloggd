@@ -5,8 +5,8 @@
 /** Username charset, applied before any URL interpolation (section 5.1). */
 export const USERNAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
-/** game_id: 1 to 12 digits (section 7). */
-export const GAME_ID_RE = /^[0-9]{1,12}$/;
+/** game_id: canonical decimal, 1 to 12 digits, no leading zeros (section 7). */
+export const GAME_ID_RE = /^(?:0|[1-9][0-9]{0,11})$/;
 
 /** Client-generated device id: conservative charset, bounded length. */
 export const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;

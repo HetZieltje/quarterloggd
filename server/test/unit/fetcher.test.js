@@ -5,7 +5,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { extractOwnedText, fetchTurboListMatches } from '../../src/fetcher.js';
+import {
+  extractOwnedText,
+  fetchProfileForToken,
+  fetchTurboListMatches,
+} from '../../src/fetcher.js';
+import { redeemAndFetch } from '../../src/anubis.js';
+
+const BASE = 'https://backloggd.test';
+const FAST_ENV = {
+  QS_BACKLOGGD_BASE_URL: BASE,
+  QS_FETCH_ATTEMPTS: '1',
+  QS_FETCH_RETRY_BASE_MS: '1',
+};
+
+/** A fetch Response double carrying a final URL (res.url). */
+function page(status, url, html) {
+  return { status, url, text: async () => html };
+}
 
 test('owner bio and status containers are owned text', () => {
   const html =
@@ -67,4 +84,67 @@ test('fetchTurboListMatches reports httpError on non-200 status', async () => {
     fetchImpl: async () => new Response('unavailable', { status: 503 }),
   });
   assert.deepEqual(result, { matches: [], fetches: 1, anubis: false, httpError: true });
+});
+
+test('a profile redirect off the pinned host is never parsed as content', async () => {
+  const result = await fetchProfileForToken({
+    env: FAST_ENV,
+    username: 'victim',
+    token: 'BQDQS-SECRET01',
+    fetchImpl: async () =>
+      page(200, 'https://evil.example/u/victim/', '<div class="user-bio">BQDQS-SECRET01</div>'),
+  });
+  assert.equal(result.found, false);
+  assert.equal(result.blocked, true);
+});
+
+test('a profile redirect to another path under the pinned username is blocked', async () => {
+  const result = await fetchProfileForToken({
+    env: FAST_ENV,
+    username: 'victim',
+    token: 'BQDQS-SECRET01',
+    fetchImpl: async () =>
+      page(200, `${BASE}/u/someone-else/`, '<div class="user-bio">BQDQS-SECRET01</div>'),
+  });
+  assert.equal(result.found, false);
+  assert.equal(result.blocked, true);
+});
+
+test('a profile redirect that stays under the pinned path is followed', async () => {
+  const result = await fetchProfileForToken({
+    env: FAST_ENV,
+    username: 'victim',
+    token: 'BQDQS-SECRET01',
+    fetchImpl: async () =>
+      page(200, `${BASE}/u/victim/status/`, '<div class="user-status">BQDQS-SECRET01</div>'),
+  });
+  assert.equal(result.found, true);
+});
+
+test('a turbo search redirect off the pinned host is an http error', async () => {
+  const result = await fetchTurboListMatches({
+    env: FAST_ENV,
+    token: 'BQDQS-TEST0001',
+    fetchImpl: async () =>
+      page(200, 'https://evil.example/search/results.turbo_stream', '<a href="/u/x/list/y/">x</a>'),
+  });
+  assert.deepEqual(result, { matches: [], fetches: 1, anubis: false, httpError: true });
+});
+
+test('the Anubis first fetch never parses a challenge from an off-host redirect', async () => {
+  const result = await redeemAndFetch({
+    env: FAST_ENV,
+    targetUrl: `${BASE}/u/victim/`,
+    pow: { id: 'id', nonce: '1', response: 'a'.repeat(64), elapsedTimeMs: 1 },
+    fetchImpl: async () =>
+      page(
+        200,
+        'https://evil.example/u/victim/',
+        '<script id="anubis_challenge" type="application/json">{"challenge":{"id":"x","randomData":"' +
+          'a'.repeat(128) +
+          '"},"rules":{"difficulty":1}}</script>',
+      ),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'target_guard');
 });

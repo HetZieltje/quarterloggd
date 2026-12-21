@@ -88,12 +88,14 @@ describe('read tier semantics', () => {
     expect(plainData).not.toHaveProperty('siteUserId');
   });
 
-  it('follows a re-anchored siteUserId to the presenting username and drops it from the released holder', async () => {
+  it('keeps a siteUserId with its holder when another username presents it', async () => {
     const siteUserId = 8_877_6656;
     const holderName = nextUsername('readHolder');
     const holder = await bindDevice({ username: holderName, canonical: holderName, siteUserId });
     expect(holder.verifyResponse.status).toBe(200);
 
+    // Token proof of another username never moves the id: the bind succeeds
+    // without it (soft fallback) and the holder keeps it.
     const ownerName = nextUsername('readOwner');
     const owner = await bindDevice({ username: ownerName, canonical: ownerName, siteUserId });
     expect(owner.verifyResponse.status).toBe(200);
@@ -105,7 +107,7 @@ describe('read tier semantics', () => {
     expect(ownerRes.status).toBe(200);
     const ownerData = await ownerRes.json();
     expect(ownerData.userId).toBe(owner.userId);
-    expect(ownerData.siteUserId).toBe(siteUserId);
+    expect(ownerData).not.toHaveProperty('siteUserId');
 
     const holderRes = await anonRead(holder.username.toLowerCase(), '', {
       'cf-connecting-ip': '5.5.5.64',
@@ -113,7 +115,7 @@ describe('read tier semantics', () => {
     expect(holderRes.status).toBe(200);
     const holderData = await holderRes.json();
     expect(holderData.userId).toBe(holder.userId);
-    expect(holderData).not.toHaveProperty('siteUserId');
+    expect(holderData.siteUserId).toBe(siteUserId);
   });
 
   it('unregistered, unverified and share-off all return the same 404-shaped emptiness', async () => {
@@ -254,6 +256,26 @@ describe('read tier rate limits', () => {
     const data = await over.json();
     expect(data.error).toBe('too_many_reads');
     expect(data.retryAfterSeconds).toBe(Number(over.headers.get('retry-after')));
+  });
+
+  it('parallel reads cannot overshoot the counter at the limit', async () => {
+    const bound = await sharerWithRating();
+    const ip = '6.6.6.9';
+    const now = Date.now();
+    const hourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+    await testEnv.DB.prepare(
+      `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
+       ON CONFLICT(bucket) DO UPDATE SET count = ?`,
+    )
+      .bind(`r:${ip}:${hourStart}`, hourStart, READ_ANON_PER_HOUR - 1, READ_ANON_PER_HOUR - 1)
+      .run();
+
+    const [a, b] = await Promise.all([
+      anonRead(bound.username.toLowerCase(), '', { 'cf-connecting-ip': ip }),
+      anonRead(bound.username.toLowerCase(), '', { 'cf-connecting-ip': ip }),
+    ]);
+    // Exactly one of the two takes the last slot, whichever order they run in.
+    expect([a.status, b.status].sort()).toEqual([200, 429]);
   });
 
   it('anonymous IPs get 30 distinct usernames/hour; repeats are free', async () => {

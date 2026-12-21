@@ -160,6 +160,41 @@ describe('DELETE /v1/devices/{deviceId}', () => {
     expect(ok.status).toBe(200);
   });
 
+  it('a repeat revoke hard-deletes the already-revoked row', async () => {
+    const bound = await makeUser();
+    const second = await bindDevice({
+      username: (await testEnv.DB.prepare('SELECT username FROM users WHERE id = ?').bind(bound.userId).first()).username,
+      deviceId: nextDeviceId('dv3'),
+      keyPair: bound.keyPair,
+    });
+    expect(second.verifyResponse.status).toBe(200);
+
+    const pathAndQuery = `/v1/devices/${second.deviceId}`;
+    const revoke = await signedFetch({
+      method: 'DELETE',
+      pathAndQuery,
+      body: null,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(revoke.status).toBe(200);
+
+    // The row is already revoked: a second owner-scoped delete frees it.
+    const again = await signedFetch({
+      method: 'DELETE',
+      pathAndQuery,
+      body: null,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(again.status).toBe(200);
+    const row = await testEnv.DB
+      .prepare('SELECT 1 FROM devices WHERE device_id = ?')
+      .bind(second.deviceId)
+      .first();
+    expect(row).toBeFalsy();
+  });
+
   it('404s for another user device and for malformed ids', async () => {
     const a = await makeUser();
     const b = await makeUser();
@@ -292,6 +327,34 @@ describe('DELETE /v1/account', () => {
         .prepare('SELECT 1 FROM verify_challenges WHERE token = ?')
         .bind(pendingToken)
         .first(),
+    ).toBeFalsy();
+  });
+
+  it('purges challenges a deleted device created under another name', async () => {
+    const bound = await makeUser();
+    const deviceRow = await testEnv.DB
+      .prepare('SELECT pubkey_jwk FROM devices WHERE device_id = ?')
+      .bind(bound.deviceId)
+      .first();
+    const otherName = nextUsername('doomOther');
+    const token = freshToken();
+    await testEnv.DB.prepare(
+      `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+       VALUES (?, ?, ?, 'test', ?, ?, NULL)`,
+    )
+      .bind(token, otherName.toLowerCase(), deviceRow.pubkey_jwk, Date.now(), Date.now() + 900_000)
+      .run();
+
+    const res = await signedFetch({
+      method: 'DELETE',
+      pathAndQuery: '/v1/account',
+      body: null,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(res.status).toBe(200);
+    expect(
+      await testEnv.DB.prepare('SELECT 1 FROM verify_challenges WHERE token = ?').bind(token).first(),
     ).toBeFalsy();
   });
 

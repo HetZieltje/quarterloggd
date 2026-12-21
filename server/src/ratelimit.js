@@ -1,9 +1,9 @@
 // D1-backed rate-limit counters (ARCHITECTURE.md sections 5.2, 7, 9).
 //
 // Fixed-window counters keyed by bucket in the rate_counters table, plus a
-// membership table for "N distinct usernames per hour" limits. Counters are
-// best-effort under concurrency (read-then-write), which is fine for abuse
-// resistance at this scale.
+// membership table for "N distinct usernames per hour" limits. The counter
+// increment is a single upsert, so parallel requests cannot both read the old
+// value and write the same +1.
 
 export const HOUR_MS = 60 * 60 * 1000;
 
@@ -46,31 +46,26 @@ export function retryAfterSeconds(now, windowMs = HOUR_MS) {
  */
 export async function checkAndIncrement(db, bucket, now, limit, windowMs = HOUR_MS) {
   const ws = windowStart(now, windowMs);
+  // One statement: the upsert increments the row in place, and the RETURNING
+  // value is the count including this request, so two parallel requests are
+  // serialized by the row instead of both acting on the same old count.
   const row = await db
-    .prepare('SELECT window_start, count FROM rate_counters WHERE bucket = ?')
-    .bind(bucket)
+    .prepare(
+      `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, 1)
+       ON CONFLICT(bucket) DO UPDATE SET
+         count = CASE WHEN rate_counters.window_start = excluded.window_start
+                      THEN rate_counters.count + 1 ELSE 1 END,
+         window_start = excluded.window_start
+       RETURNING count`,
+    )
+    .bind(bucket, ws)
     .first();
-
-  if (!row || row.window_start !== ws) {
-    await db
-      .prepare(
-        `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, 1)
-         ON CONFLICT(bucket) DO UPDATE SET window_start = excluded.window_start, count = 1`,
-      )
-      .bind(bucket, ws)
-      .run();
-    return { allowed: true, count: 1, retryAfter: retryAfterSeconds(now, windowMs) };
-  }
-
-  if (row.count >= limit) {
-    return { allowed: false, count: row.count, retryAfter: retryAfterSeconds(now, windowMs) };
-  }
-
-  await db
-    .prepare('UPDATE rate_counters SET count = count + 1 WHERE bucket = ?')
-    .bind(bucket)
-    .run();
-  return { allowed: true, count: row.count + 1, retryAfter: retryAfterSeconds(now, windowMs) };
+  const count = row ? row.count : 1;
+  return {
+    allowed: count <= limit,
+    count,
+    retryAfter: retryAfterSeconds(now, windowMs),
+  };
 }
 
 /**

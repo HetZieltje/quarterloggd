@@ -43,7 +43,8 @@ test('username rejects charset injection attempts', () => {
   assert.ok(!isValidUsername(42));
 });
 
-test('game_id is 1 to 12 digits only', () => {
+test('game_id is canonical: 1 to 12 digits, no leading zeros', () => {
+  assert.ok(isValidGameId('0'));
   assert.ok(isValidGameId('1'));
   assert.ok(isValidGameId('12345'));
   assert.ok(isValidGameId('9'.repeat(12)));
@@ -54,7 +55,10 @@ test('game_id is 1 to 12 digits only', () => {
   assert.ok(!isValidGameId('-1'));
   assert.ok(!isValidGameId("1'; DROP TABLE ratings;--"));
   assert.ok(!isValidGameId(null));
-  assert.ok(GAME_ID_RE.test('000123')); // leading zeros allowed by the regex
+  // "01" would store the same game twice under a different key.
+  assert.ok(!isValidGameId('01'));
+  assert.ok(!isValidGameId('000123'));
+  assert.ok(!GAME_ID_RE.test('000123'));
 });
 
 test('device_id and nonce formats', () => {

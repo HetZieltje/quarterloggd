@@ -8,8 +8,8 @@
 --                   (NULL -> 1 in one UPDATE; 0 rows changed = double submit)
 -- begin overwrites the three pow_* columns and resets pow_spent to NULL, so
 -- each begin's solution is redeemable at most once. random data is public
--- challenge material, never a secret; it is purged with the row (used rows
--- within 24 h, expired by the daily cron).
+-- challenge material, never a secret; it is purged with the row (always
+-- within the 15-minute challenge TTL, via the daily cron's expiry delete).
 
 ALTER TABLE verify_challenges ADD COLUMN pow_id TEXT;
 ALTER TABLE verify_challenges ADD COLUMN pow_random_data TEXT;

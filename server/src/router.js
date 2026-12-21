@@ -57,8 +57,12 @@ export async function route(request, env, ctx) {
   }
 
   // Opportunistic purge of stale rate rows (the daily cron is the backstop;
-  // this keeps a flood from retaining a day of rows at once).
-  await maybePurgeRateLimits(env.DB, now);
+  // this keeps a flood from retaining a day of rows at once). Best effort:
+  // a purge failure must never fail the request, so it runs after the
+  // response when the runtime offers waitUntil and swallows its errors.
+  const purge = maybePurgeRateLimits(env.DB, now).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(purge);
+  else await purge;
 
   if (segments[0] !== 'v1') {
     return jsonError('not_found', request, env, 404);

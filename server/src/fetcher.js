@@ -84,6 +84,27 @@ function sleep(ms) {
 }
 
 /**
+ * True when a followed redirect stayed where the worker pinned it: the final
+ * URL keeps the pinned URL's host and, when given, sits under pathPrefix.
+ * A fetch that follows redirects parses whatever document came back, so
+ * without this an off-host redirect could hand attacker HTML to the token
+ * search (and satisfy the challenge under any username).
+ */
+function landedOnPinned(res, url, pathPrefix) {
+  let pinned;
+  let landed;
+  try {
+    pinned = new URL(url);
+    landed = new URL((res && res.url) || url);
+  } catch {
+    return false;
+  }
+  if (landed.host !== pinned.host) return false;
+  if (pathPrefix && !landed.pathname.startsWith(pathPrefix)) return false;
+  return true;
+}
+
+/**
  * Extract the canonical display case of the username from a profile page.
  * Candidate extractors, in order:
  *   1. <meta name="username" content="...">
@@ -221,6 +242,7 @@ export function extractOwnedText(html, username) {
  *   found: boolean,
  *   notFound?: boolean,        // profile resolves to nothing (rename/unverified)
  *   networkError?: boolean,    // every attempt failed at the network level
+ *   blocked?: boolean,         // anti-bot/5xx exhausted or an off-host redirect
  *   anubis?: boolean,          // Anubis challenge page (clearance missing/expired)
  *   canonicalUsername?: string,// canonical display case when found
  *   lastStatus?: number|string // last non-200 status seen
@@ -245,6 +267,12 @@ export async function fetchProfileForToken(opts) {
   let lastStatus = null;
   let networkAttempts = 0;
   let fetches = 0;
+  // A redirect off the pinned profile, or a 403/429/5xx retried to exhaustion,
+  // is a blocked read, not a clean miss: the handler answers retryable 503.
+  let blocked = false;
+  const profilePathPrefix = new URL(
+    base + '/u/' + encodeURIComponent(username) + '/',
+  ).pathname;
   // Surfaces that already answered cleanly (200 token-absent, or a 404 on an
   // alternate surface): retry rounds skip them so the backoff ladder only
   // spends fetches on surfaces that failed or were blocked, and a clean miss
@@ -276,6 +304,12 @@ export async function fetchProfileForToken(opts) {
           cache: 'no-store', // never persisted, never cached
           signal: AbortSignal.timeout(timeoutMs),
         });
+        if (!landedOnPinned(res, url, profilePathPrefix)) {
+          // Redirected off the pinned profile: never parse the document.
+          blocked = true;
+          lastStatus = res.status;
+          continue;
+        }
         if (res.status === 200) html = await readTextCapped(res);
       } catch {
         // Network-level failure (connect, headers or body read): retry.
@@ -330,11 +364,15 @@ export async function fetchProfileForToken(opts) {
 
       // 403 anti-bot or 5xx: retry this surface on the next round.
       lastStatus = res.status;
+      if (res.status === 403 || res.status === 429 || res.status >= 500) blocked = true;
     }
   }
 
   if (fetches > 0 && networkAttempts === fetches) {
     return { found: false, networkError: true, lastStatus };
+  }
+  if (blocked) {
+    return { found: false, blocked: true, lastStatus };
   }
   return { found: false, notFound: false, lastStatus };
 }
@@ -397,6 +435,11 @@ export async function fetchTurboListMatches(opts) {
         cache: 'no-store', // never persisted, never cached
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (!landedOnPinned(res, url)) {
+        // Redirected off the pinned host: never parse the document.
+        lastNetwork = false;
+        return { matches: [], fetches, anubis: false, httpError: true };
+      }
       if (res.status === 200) html = await readTextCapped(res);
     } catch {
       lastNetwork = true;

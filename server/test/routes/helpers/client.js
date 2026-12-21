@@ -7,6 +7,7 @@ import worker from '../../../src/index.js';
 import {
   buildRequestCanonical,
   buildVerifyCanonical,
+  buildVerifyCanonicalBound,
   generateKeyPair,
   exportPublicJwk,
   signCanonical,
@@ -239,7 +240,16 @@ export async function bindDevice(opts) {
     });
   }
 
-  const verifyCanonical = buildVerifyCanonical(challengeToken, deviceId, WORKER_BASE, siteUserId);
+  // The bound canonical covers the carrier and the claim flag; bindDevice
+  // only ever sends the default carrier.
+  const verifyCanonical = buildVerifyCanonicalBound(
+    challengeToken,
+    deviceId,
+    WORKER_BASE,
+    siteUserId,
+    'bio',
+    claimNewAccount === true,
+  );
   const signature = await signCanonical(kp.privateKey, verifyCanonical);
   const verifyRes = await postJson('/v1/verify', {
     token: challengeToken,
@@ -289,12 +299,34 @@ export async function seedChallenge(username, opts = {}) {
   return { token, deviceId, keyPair, publicJwk };
 }
 
-/** The verify-shaped signed body shared by /v1/verify and /v1/verify-pow/*. */
-export async function signVerifyBody(token, deviceId, keyPair, siteUserId) {
-  const signature = await signCanonical(
-    keyPair.privateKey,
-    buildVerifyCanonical(token, deviceId, WORKER_BASE, siteUserId),
-  );
+/**
+ * The verify-shaped signed body shared by /v1/verify and /v1/verify-pow/*.
+ * Signs the bound canonical (carrier + claim covered) by default; opts.legacy
+ * signs an older form for the transition-window tests:
+ *   'origin'     origin-bearing, no carrier/claim
+ *   'originless' three lines, or four with the site id
+ */
+export async function signVerifyBody(token, deviceId, keyPair, siteUserId, opts = {}) {
+  const carrier = opts.carrier || 'bio';
+  const claimNewAccount = opts.claimNewAccount === true;
+  let canonical;
+  if (opts.legacy === 'originless') {
+    const lines = ['QS-VERIFY', String(token), String(deviceId)];
+    if (siteUserId != null) lines.push(String(siteUserId));
+    canonical = lines.join('\n');
+  } else if (opts.legacy === 'origin') {
+    canonical = buildVerifyCanonical(token, deviceId, WORKER_BASE, siteUserId);
+  } else {
+    canonical = buildVerifyCanonicalBound(
+      token,
+      deviceId,
+      WORKER_BASE,
+      siteUserId,
+      carrier,
+      claimNewAccount,
+    );
+  }
+  const signature = await signCanonical(keyPair.privateKey, canonical);
   const body = { token, deviceId, signature };
   if (siteUserId != null) body.siteUserId = siteUserId;
   return body;

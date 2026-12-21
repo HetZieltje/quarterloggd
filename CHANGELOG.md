@@ -2,6 +2,18 @@
 
 ### Changed
 
+- (2.8.113) The sync worker no longer moves a numeric Backloggd user id off its
+  holder on token proof alone: a mismatched id is dropped and the bind proceeds
+  without it instead of a blocking conflict, the real owner can still take the id
+  back, and an authenticated row can replace its own id once the token validates.
+  The verify signature now binds the carrier and the claim flag, so a captured
+  verify cannot be replayed with either changed. A blocked profile read answers a
+  retryable try-again instead of an empty not-found. The proof-of-work difficulty
+  ceiling drops to 5 to match the extension solver, the per-user rating cap reads
+  a maintained count instead of counting the whole corpus on every push, a future
+  since watermark degrades to a full pull instead of skipping rows, rate-limit
+  counters are one atomic upsert so parallel requests cannot overshoot, and a game
+  id must be canonical decimal so one game cannot be stored twice.
 - (2.8.112) The options and popup pages now show the signed-in site account and the
   device list against the live status payload instead of a stale snapshot: the device
   rows carry the account name and computer name, a signed-out or failed status hides

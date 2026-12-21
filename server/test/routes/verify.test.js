@@ -17,6 +17,7 @@ import {
   freshToken,
   resetRateCounters,
   seedChallenge,
+  signRequest,
   signVerifyBody,
   fetchWorker,
   fetchWorkerStreamed,
@@ -26,6 +27,7 @@ import {
   exportPublicJwk,
   signCanonical,
   buildVerifyCanonical,
+  buildVerifyCanonicalBound,
 } from '../../src/canonical.js';
 import { MAX_FETCHES_PER_VERIFY } from '../../src/fetcher.js';
 import { MAX_UNAUTH_BODY_BYTES } from '../../src/http.js';
@@ -205,6 +207,90 @@ describe('POST /v1/verify', () => {
     expect((await res2.json()).error).toBe('invalid_signature');
   });
 
+  it('uses one origin resolver for signed requests and verify', async () => {
+    const origin = 'https://public.example';
+    const bound = await bindDevice({ username: nextUsername('proxyorig') });
+    expect(bound.verifyResponse.status).toBe(200);
+    const username = nextUsername('proxyverify');
+    const seeded = await seedChallenge(username);
+    await profileWithToken(username, seeded.token);
+
+    testEnv.QS_SERVER_ORIGIN = origin;
+    try {
+      // A proxy-rewritten deployment: the client signs the public origin.
+      const { headers } = await signRequest({
+        method: 'GET',
+        pathAndQuery: '/v1/me',
+        body: null,
+        deviceId: bound.deviceId,
+        keyPair: bound.keyPair,
+        origin,
+      });
+      const me = await fetchWorker('GET', '/v1/me', { headers });
+      expect(me.status).toBe(200);
+
+      const signature = await signCanonical(
+        seeded.keyPair.privateKey,
+        buildVerifyCanonicalBound(seeded.token, seeded.deviceId, origin, undefined, 'bio', false),
+      );
+      const verify = await postJson('/v1/verify', {
+        token: seeded.token,
+        deviceId: seeded.deviceId,
+        signature,
+      });
+      expect(verify.status).toBe(200);
+    } finally {
+      delete testEnv.QS_SERVER_ORIGIN;
+    }
+  });
+
+  it('accepts the legacy verify canonicals during the transition window', async () => {
+    const cases = [
+      { legacy: 'origin' },
+      { legacy: 'originless' },
+      { legacy: 'originless', siteUserId: 7_700_001 },
+    ];
+    for (const opts of cases) {
+      const username = nextUsername('legacycanon');
+      const seeded = await seedChallenge(username);
+      await profileWithToken(username, seeded.token);
+      const body = await signVerifyBody(
+        seeded.token,
+        seeded.deviceId,
+        seeded.keyPair,
+        opts.siteUserId,
+        { legacy: opts.legacy },
+      );
+      const res = await postJson('/v1/verify', body);
+      expect(res.status, `${opts.legacy} ${opts.siteUserId || ''}`).toBe(200);
+    }
+  });
+
+  it('binds claimNewAccount and the carrier into the signature', async () => {
+    const username = nextUsername('canonbound');
+    const seeded = await seedChallenge(username);
+    await profileWithToken(username, seeded.token);
+
+    // A captured bio verify replayed with the destructive claim flag...
+    const signed = await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair);
+    const claimed = await postJson('/v1/verify', { ...signed, claimNewAccount: true });
+    expect(claimed.status).toBe(401);
+    expect((await claimed.json()).error).toBe('invalid_signature');
+
+    // ...or with another carrier is rejected, and neither replay consumes
+    // the challenge.
+    const resigned = await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair);
+    const recarried = await postJson('/v1/verify', { ...resigned, carrier: 'list_title' });
+    expect(recarried.status).toBe(401);
+    expect((await recarried.json()).error).toBe('invalid_signature');
+
+    const row = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(seeded.token)
+      .first();
+    expect(row.used_at).toBeNull();
+  });
+
   it('404s when the token is not on the pinned profile (pasted elsewhere)', async () => {
     const username = nextUsername('pasted');
     const token = freshToken();
@@ -322,8 +408,10 @@ describe('POST /v1/verify', () => {
     });
 
     const bound = await bindDevice({ username, token });
-    expect(bound.verifyResponse.status).toBe(404);
-    expect((await bound.verifyResponse.json()).error).toBe('token_not_found');
+    // Every surface answered anti-bot: blocked, not a clean miss.
+    expect(bound.verifyResponse.status).toBe(503);
+    expect((await bound.verifyResponse.json()).error).toBe('retry_later');
+    expect(bound.verifyResponse.headers.get('retry-after')).toBeTruthy();
 
     const requests = await adminRequests();
     expect(
@@ -1110,17 +1198,16 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
     expect(String(insertErr && insertErr.message)).toMatch(/UNIQUE/i);
 
     // A verify presenting the same site id from a device NOT bound to the
-    // anchored row can no longer re-anchor it under a free different name
-    // (the takeover guard): rejected before the token is consumed, and no
-    // second claimant row is created.
+    // anchored row never moves the id: it succeeds under its own name with
+    // the id dropped (soft fallback), and no second claimant row is created.
     const attach = await bindDevice({ username: nextUsername('anchorUniqueC'), siteUserId });
-    expect(attach.verifyResponse.status).toBe(409);
-    expect(attach.verifyData.error).toBe('username_taken');
-    const attachChallenge = await testEnv.DB
-      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
-      .bind(attach.token)
+    expect(attach.verifyResponse.status).toBe(200);
+    expect(attach.userId).not.toBe(first.userId);
+    const attachRow = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(attach.userId)
       .first();
-    expect(attachChallenge.used_at).toBeNull();
+    expect(attachRow.site_user_id).toBeNull();
     const count = await testEnv.DB
       .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
       .bind(siteUserId)
@@ -1144,7 +1231,7 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
     expect(countAfter.n).toBe(1);
   });
 
-  it('rejects a fresh keypair presenting a renamed-away siteUserId instead of re-anchoring the row', async () => {
+  it('does not let a fresh keypair take a renamed-away siteUserId from its holder', async () => {
     const victim = nextUsername('anchorVic');
     const siteUserId = nextSiteUserId();
     const first = await bindDevice({ username: victim, canonical: victim, siteUserId });
@@ -1166,29 +1253,22 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
     expect(recovered.userId).toBe(first.userId);
 
     // An attacker with a fresh keypair presents the victim's siteUserId plus
-    // the now-free old name: the row must not re-anchor to the attacker.
+    // a free name: the bind succeeds, but the id stays with the victim.
     const attackerName = nextUsername('anchorAtt');
     const attack = await bindDevice({ username: attackerName, canonical: attackerName, siteUserId });
-    expect(attack.verifyResponse.status).toBe(409);
-    expect(attack.verifyData.error).toBe('username_taken');
-
-    // The attacker's token was never consumed and the row is untouched.
-    const attackChallenge = await testEnv.DB
-      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
-      .bind(attack.token)
+    expect(attack.verifyResponse.status).toBe(200);
+    const attackerRow = await testEnv.DB
+      .prepare('SELECT site_user_id FROM users WHERE id = ?')
+      .bind(attack.userId)
       .first();
-    expect(attackChallenge.used_at).toBeNull();
+    expect(attackerRow.site_user_id).toBeNull();
+
     const row = await testEnv.DB
       .prepare('SELECT username, username_key, site_user_id FROM users WHERE id = ?')
       .bind(first.userId)
       .first();
     expect(row.username).toBe(victimNew);
     expect(row.site_user_id).toBe(siteUserId);
-    const attackerRows = await testEnv.DB
-      .prepare('SELECT COUNT(*) AS n FROM users WHERE username_key = ?')
-      .bind(attackerName.toLowerCase())
-      .first();
-    expect(attackerRows.n).toBe(0);
   });
 
   it('rejects a device bound to another user presenting the anchored siteUserId', async () => {
@@ -1211,8 +1291,10 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
       deviceId: own.deviceId,
       keyPair: own.keyPair,
     });
+    // The id is dropped, then the device's own binding rejects the second
+    // account: the id is never taken from the victim.
     expect(attack.verifyResponse.status).toBe(409);
-    expect(attack.verifyData.error).toBe('username_taken');
+    expect(attack.verifyData.error).toBe('device_conflict');
 
     // The victim's row is untouched and still holds exactly one claimant.
     const row = await testEnv.DB
@@ -1228,7 +1310,7 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
     expect(count.n).toBe(1);
   });
 
-  it('re-anchors a squatted siteUserId onto the real owner and nulls the previous holder', async () => {
+  it('keeps a squatted siteUserId with its holder and lets the holder correct its own id', async () => {
     // Trust-on-first-use: an attacker binds a fresh username and presents the
     // victim's numeric site id first, so the attacker row holds it.
     const attackerName = nextUsername('anchorSquat');
@@ -1245,9 +1327,9 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
       .first();
     expect(attackerHeld.site_user_id).toBe(siteUserId);
 
-    // The real owner then verifies under their own username with the same
-    // site id. The id moves; the attacker is not permanently locked out of
-    // re-claiming (their row reverts to NULL).
+    // The real owner verifies under their own username with the same site
+    // id: token proof never moves the id, so the owner binds without it and
+    // the holder keeps it.
     const victimName = nextUsername('anchorOwner');
     const victim = await bindDevice({
       username: victimName,
@@ -1265,42 +1347,37 @@ describe('POST /v1/verify siteUserId anchor (Backloggd numeric user id)', () => 
       .first();
     expect(victimRow.username).toBe(victimName);
     expect(victimRow.username_key).toBe(victimName.toLowerCase());
-    expect(victimRow.site_user_id).toBe(siteUserId);
+    expect(victimRow.site_user_id).toBeNull();
 
     const attackerRow = await testEnv.DB
       .prepare('SELECT username_key, site_user_id FROM users WHERE id = ?')
       .bind(attacker.userId)
       .first();
     expect(attackerRow.username_key).toBe(attackerName.toLowerCase());
-    expect(attackerRow.site_user_id).toBeNull();
+    expect(attackerRow.site_user_id).toBe(siteUserId);
 
-    const holders = await testEnv.DB
-      .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
-      .bind(siteUserId)
-      .first();
-    expect(holders.n).toBe(1);
-
-    // Reversible: the previous holder can re-claim the same id later, which
-    // moves it back and nulls the victim row.
-    const reclaim = await bindDevice({
+    // The holder's own bound device can correct its row's id after the token
+    // validates: the old id is released and the new one adopted.
+    const correctedSiteUserId = nextSiteUserId();
+    const corrected = await bindDevice({
       username: attackerName,
       canonical: attackerName,
-      siteUserId,
+      siteUserId: correctedSiteUserId,
       deviceId: attacker.deviceId,
       keyPair: attacker.keyPair,
     });
-    expect(reclaim.verifyResponse.status).toBe(200);
-    expect(reclaim.userId).toBe(attacker.userId);
-    const reclaimed = await testEnv.DB
+    expect(corrected.verifyResponse.status).toBe(200);
+    expect(corrected.userId).toBe(attacker.userId);
+    const correctedRow = await testEnv.DB
       .prepare('SELECT site_user_id FROM users WHERE id = ?')
       .bind(attacker.userId)
       .first();
-    expect(reclaimed.site_user_id).toBe(siteUserId);
-    const released = await testEnv.DB
-      .prepare('SELECT site_user_id FROM users WHERE id = ?')
-      .bind(victim.userId)
+    expect(correctedRow.site_user_id).toBe(correctedSiteUserId);
+    const oldHolders = await testEnv.DB
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE site_user_id = ?')
+      .bind(siteUserId)
       .first();
-    expect(released.site_user_id).toBeNull();
+    expect(oldHolders.n).toBe(0);
   });
 });
 // Release 2.3.0 "two-reader verify": the list_title carrier (Read A). The
@@ -1314,7 +1391,10 @@ describe('POST /v1/verify carrier list_title (Read A)', () => {
       await adminList({ owner: username, title: seeded.token, ...listOpts });
     }
     const body = {
-      ...(await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair)),
+      ...(await signVerifyBody(seeded.token, seeded.deviceId, seeded.keyPair, undefined, {
+        carrier: 'list_title',
+        claimNewAccount: Boolean(bodyExtra && bodyExtra.claimNewAccount),
+      })),
       carrier: 'list_title',
       ...bodyExtra,
     };

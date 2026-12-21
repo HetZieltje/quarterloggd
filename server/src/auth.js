@@ -29,6 +29,7 @@ import {
   verifySignature,
   sha256Hex,
   bodyToBytes,
+  normalizeOrigin,
   MAX_SIGNATURE_B64_LENGTH,
 } from './canonical.js';
 import {
@@ -66,6 +67,18 @@ export function hasSigningHeaders(request) {
 /** The path+query exactly as the client must sign it. */
 export function pathAndQueryOf(url) {
   return url.pathname + url.search;
+}
+
+/**
+ * The origin both canonical builders bind to. One resolver for the signed
+ * request and the verify canonical: QS_SERVER_ORIGIN is the public origin
+ * when a proxy rewrites the request URL, otherwise the request's own origin.
+ * Using it in only one of the two makes a proxy deployment pass one flow and
+ * fail the other.
+ */
+export function serverOriginOf(request, env) {
+  if (env && env.QS_SERVER_ORIGIN) return normalizeOrigin(String(env.QS_SERVER_ORIGIN));
+  return new URL(request.url).origin;
 }
 
 // last_seen_at is bookkeeping, not security: refresh it at most every few
@@ -193,7 +206,7 @@ export async function authenticate(request, env, now) {
   // over different field values.
   let signatureOk = await verifySignature(
     pubkeyJwk,
-    await buildRequestCanonical({ ...canonicalParts, origin: url.origin }),
+    await buildRequestCanonical({ ...canonicalParts, origin: serverOriginOf(request, env) }),
     signature,
   );
   if (!signatureOk) {

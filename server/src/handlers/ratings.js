@@ -52,8 +52,10 @@ export async function handleGetRatings(request, env, now, auth, query) {
       return jsonError('invalid_since', request, env, 400);
     }
     // A future since (skewed client clock) would hide every row until real
-    // time catches up: clamp it to now instead.
-    since = parsed > now ? now : parsed;
+    // time catches up, so degrade to a full pull exactly like the retention
+    // gap: clamping it to now would silently skip rows received between the
+    // real last pull and that window.
+    since = parsed > now ? null : parsed;
   }
   if (shouldFullPull(since, now)) since = null;
 
@@ -182,8 +184,10 @@ export async function handlePostRatings(request, env, now, auth) {
   }
 
   // Unverified (renamed) accounts cannot push until they re-verify.
+  // ratings_count is the per-user row count, maintained by the writes here
+  // and by the cron's tombstone purge, so the cap never counts the corpus.
   const user = await env.DB
-    .prepare('SELECT username_key FROM users WHERE id = ?')
+    .prepare('SELECT username_key, ratings_count FROM users WHERE id = ?')
     .bind(userId)
     .first();
   if (!user || user.username_key == null) {
@@ -252,12 +256,11 @@ export async function handlePostRatings(request, env, now, auth) {
     for (const row of rows.results) existingIds.add(row.game_id);
   }
 
-  // Per-user cap accounting: count existing rows once, then track inserts.
-  const countRow = await env.DB
-    .prepare('SELECT COUNT(*) AS n FROM ratings WHERE user_id = ?')
-    .bind(userId)
-    .first();
-  let existingCount = countRow ? countRow.n : 0;
+  // Per-user cap accounting: the maintained row count on the user row, read
+  // only when this push can insert (a push that only updates existing games
+  // can never grow the corpus).
+  const needsCapCheck = valid.some((r) => !existingIds.has(r.gameId));
+  const existingCount = user.ratings_count || 0;
 
   const seen = new Set();
   const statements = [];
@@ -266,7 +269,7 @@ export async function handlePostRatings(request, env, now, auth) {
     const clamped = clampUpdatedAt(updatedAt, now);
 
     if (!existingIds.has(gameId) && !seen.has(gameId)) {
-      if (existingCount + newRows >= USER_RATINGS_CAP) {
+      if (needsCapCheck && existingCount + newRows >= USER_RATINGS_CAP) {
         rejected.push({ gameId, reason: 'user_cap' });
         continue;
       }
@@ -288,8 +291,18 @@ export async function handlePostRatings(request, env, now, auth) {
   // outcomes, so the per-record survivor read-back the single-record path
   // needs is never made here. Statements run in order inside the batch, so a
   // repeated game_id in one push still sees the earlier record's write.
+  // Keep the user row's count in the same transaction as the inserts, so a
+  // failed push never leaves the count ahead of the corpus.
+  const ratingStatementCount = statements.length;
+  if (newRows > 0) {
+    statements.push(
+      env.DB
+        .prepare('UPDATE users SET ratings_count = ratings_count + ? WHERE id = ?')
+        .bind(newRows, userId),
+    );
+  }
   const results = statements.length ? await env.DB.batch(statements) : [];
-  for (const result of results) {
+  for (const result of results.slice(0, ratingStatementCount)) {
     // A statement that wrote reports one changed row (and its RETURNING row);
     // a statement whose LWW guard failed reports zero of both.
     const wrote = Boolean(
@@ -322,7 +335,7 @@ export async function handleDeleteRating(request, env, now, auth, params) {
   // state. A tombstone here is stamped updated_at = now, so it would win LWW
   // against every honest row and propagate to peers on their next pull.
   const user = await env.DB
-    .prepare('SELECT username_key FROM users WHERE id = ?')
+    .prepare('SELECT username_key, ratings_count FROM users WHERE id = ?')
     .bind(userId)
     .first();
   if (!user || user.username_key == null) {
@@ -336,14 +349,8 @@ export async function handleDeleteRating(request, env, now, auth, params) {
     .prepare('SELECT 1 FROM ratings WHERE user_id = ? AND game_id = ?')
     .bind(userId, gameId)
     .first();
-  if (!existing) {
-    const countRow = await env.DB
-      .prepare('SELECT COUNT(*) AS n FROM ratings WHERE user_id = ?')
-      .bind(userId)
-      .first();
-    if (countRow && countRow.n >= USER_RATINGS_CAP) {
-      return jsonError('user_cap', request, env, 409);
-    }
+  if (!existing && (user.ratings_count || 0) >= USER_RATINGS_CAP) {
+    return jsonError('user_cap', request, env, 409);
   }
 
   // Tombstone: stars = 0, never removes the row (peers must see the clear).
@@ -351,6 +358,13 @@ export async function handleDeleteRating(request, env, now, auth, params) {
   // loses the tie (or lands behind a newer row) must not claim the row is 0.
   const clamped = clampUpdatedAt(now, now);
   const applied = await applyRecord(env.DB, userId, gameId, 0, clamped, deviceId, now);
+  if (applied.outcome === 'written' && !existing) {
+    // The tombstone added a row: keep the cap's row count in step.
+    await env.DB
+      .prepare('UPDATE users SET ratings_count = ratings_count + 1 WHERE id = ?')
+      .bind(userId)
+      .run();
+  }
   const stars = applied.outcome === 'written' ? 0 : (applied.stars ?? null);
 
   // tombstoneWon tells the caller whether the delete actually took: a tombstone

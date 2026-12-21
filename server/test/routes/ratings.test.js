@@ -99,6 +99,7 @@ describe('ratings push/pull', () => {
     const res = await pushRatings(bound, [
       { gameId: 'abc', stars: 4, updatedAt: now }, // invalid game id
       { gameId: '1234567890123', stars: 4, updatedAt: now }, // 13 digits
+      { gameId: '01', stars: 4, updatedAt: now }, // non-canonical leading zero
       { gameId: '301', stars: 0.1, updatedAt: now }, // off-grid stars
       { gameId: '302', stars: 5.5, updatedAt: now }, // out of range
       { gameId: '303', stars: 4, updatedAt: 0 }, // bad timestamp
@@ -109,7 +110,7 @@ describe('ratings push/pull', () => {
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.accepted).toBe(1);
-    expect(data.rejected).toHaveLength(7);
+    expect(data.rejected).toHaveLength(8);
     const reasons = data.rejected.map((r) => r.reason);
     expect(reasons).toContain('invalid_game_id');
     expect(reasons).toContain('invalid_stars');
@@ -452,6 +453,16 @@ describe('pull semantics: since, cursor, caps', () => {
     expect(games).toEqual(['905', '906']);
   });
 
+  it('a future since degrades to a full pull instead of skipping rows', async () => {
+    const bound = await makeUser();
+    await pushRatings(bound, [{ gameId: '907', stars: 4, updatedAt: Date.now() - 1000 }]);
+
+    // Clamping to now would hide this row; a full pull re-delivers it.
+    const res = await pullRatings(bound, `?since=${Date.now() + 3_600_000}`);
+    const data = await res.json();
+    expect(data.ratings.map((r) => r.gameId)).toContain('907');
+  });
+
   it('rejects a malformed since parameter', async () => {
     const bound = await makeUser();
     const res = await pullRatings(bound, '?since=abc');
@@ -494,12 +505,17 @@ describe('pull semantics: since, cursor, caps', () => {
 
   it('enforces the 100,000-ratings per-user cap', async () => {
     const bound = await makeUser();
-    // Seed exactly 100,000 rows via a recursive CTE.
+    // Seed exactly 100,000 rows via a recursive CTE. The per-user count is
+    // maintained by the write paths, so a direct seed must set it too.
     await testEnv.DB.prepare(
       `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x < 100000)
        INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
        SELECT ?, printf('2000000%05d', x), 4, 1000, 1000, 'seed' FROM seq`,
     )
+      .bind(bound.userId)
+      .run();
+    await testEnv.DB
+      .prepare('UPDATE users SET ratings_count = 100000 WHERE id = ?')
       .bind(bound.userId)
       .run();
 
@@ -510,11 +526,17 @@ describe('pull semantics: since, cursor, caps', () => {
     expect(data.rejected).toHaveLength(1);
     expect(data.rejected[0].reason).toBe('user_cap');
 
-    // ...but updating an existing game still works.
+    // ...but updating an existing game still works and does not grow the
+    // maintained count.
     const upd = await pushRatings(bound, [
       { gameId: '200000000001', stars: 5, updatedAt: Date.now() },
     ]);
     expect((await upd.json()).accepted).toBe(1);
+    const count = await testEnv.DB
+      .prepare('SELECT ratings_count FROM users WHERE id = ?')
+      .bind(bound.userId)
+      .first();
+    expect(count.ratings_count).toBe(100_000);
   });
 });
 

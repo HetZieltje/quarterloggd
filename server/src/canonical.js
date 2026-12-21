@@ -122,6 +122,34 @@ export function buildVerifyCanonical(token, deviceId, serverOrigin, siteUserId) 
   return lines.join('\n');
 }
 
+/**
+ * Verify canonical with the two destructive unsigned body fields bound in:
+ *
+ *   "QS-VERIFY" \n token \n deviceId [\n siteUserId] \n carrier \n claim \n serverOrigin
+ *
+ * carrier selects the reader and claimNewAccount forks a new account, but
+ * neither was covered by the original canonical, so a captured verify could
+ * be replayed with either field changed. claim is '1' when set, '0'
+ * otherwise. Legacy origin-bearing and origin-less forms stay accepted only
+ * for a default request (bio carrier, no claim), where neither field can
+ * change behavior.
+ */
+export function buildVerifyCanonicalBound(
+  token,
+  deviceId,
+  serverOrigin,
+  siteUserId,
+  carrier,
+  claimNewAccount,
+) {
+  const lines = ['QS-VERIFY', String(token), String(deviceId)];
+  if (isValidSiteUserId(siteUserId)) lines.push(String(siteUserId));
+  lines.push(String(carrier));
+  lines.push(claimNewAccount ? '1' : '0');
+  lines.push(normalizeOrigin(serverOrigin));
+  return lines.join('\n');
+}
+
 function base64ToBytes(b64) {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
