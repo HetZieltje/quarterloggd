@@ -3668,6 +3668,124 @@
     } catch (_) { /* storage unavailable: leave the native histogram standing */ }
   }
 
+  /* ---------------- stale capture reconciliation ---------------- */
+  // A rating deleted on the site itself is never delivered as a storage change,
+  // so its capture would stay local (and keep counting in the histogram)
+  // forever. The site's own renders are the evidence: a card that shows no
+  // rating, or a complete rating:N page that no longer lists a game.
+  let captureReconcileKey = '';
+  // True when this list links to another page of itself: the visible cards are
+  // then only a slice and absence proves nothing.
+  function paginationHasOtherPage() {
+    let here;
+    try { here = new URL(location.href); } catch (_) { return true; }
+    const herePage = here.searchParams.get('page') || '1';
+    return [...document.querySelectorAll('nav.pagy a[href], .pagination a[href]')].some(a => {
+      try {
+        const u = new URL(a.getAttribute('href') || '', here.href);
+        if (u.pathname !== here.pathname) return false; // another list's pager
+        return (u.searchParams.get('page') || '1') !== herePage;
+      } catch (_) { return true; } // unreadable link: assume another page
+    });
+  }
+  function ratingPageBin() {
+    if (!collectionScope()) return null;
+    // The rating filter is honoured only on a status tab: the all-games view
+    // serves the whole list for rating:N, which would read as one huge bin.
+    if (!/^\/u\/[^/]+\/games\/(?:played|playing|backlog|wishlist)(?:\/|$)/.test(location.pathname)) return null;
+    const m = /(?:^|[;\/])rating:(\d+)(?::[a-z]+)?(?:[;\/]|$)/.exec(location.pathname);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    return n >= 1 && n <= 10 ? n : null;
+  }
+  // The card's SERVER rating: data-rating is ours once we wrote it, and the
+  // preserved original then lives in data-qs-server-rating.
+  function cardServerStars(card) {
+    const cur = card.getAttribute('data-rating') || '0';
+    const raw = card.dataset && card.dataset.qsLocalWritten != null && card.dataset.qsLocalWritten === cur
+      ? card.dataset.qsServerRating
+      : cur;
+    const v = parseFloat(raw);
+    return Number.isFinite(v) && v > 0 ? v / 2 : 0;
+  }
+  function reconcileStaleCaptures() {
+    if (!collectionScope()) return;
+    const grid = document.getElementById('user_games');
+    if (!grid) return;
+    const cols = [...grid.querySelectorAll('.col-cus-user-games')];
+    if (!cols.length) return;
+    const scope = accountKey();
+    const cards = cols.map(col => {
+      const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
+      if (!card) return null;
+      const gid = card.getAttribute('game_id');
+      return /^\d+$/.test(String(gid)) ? { gid: String(gid), server: cardServerStars(card) } : null;
+    }).filter(Boolean);
+    if (!cards.length) return;
+    // One pass per rendered grid state: a Turbo page with a new grid re-runs,
+    // the same grid after our own removal does not loop.
+    const runKey = scope + '|' + location.pathname + location.search + '|' +
+      cards.map(c => c.gid + ':' + c.server).join(',');
+    if (captureReconcileKey === runKey) return;
+    captureReconcileKey = runKey;
+    const epoch = interactionEpoch;
+    try {
+      chrome.storage.local.get(null, items => {
+        if (epoch !== interactionEpoch) return; // navigated away: the next scan re-runs
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+          captureReconcileKey = ''; // failed read: retry on the next scan
+          return;
+        }
+        if (accountKey() !== scope) return; // account switched mid-read
+        const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
+        const logPrefix = 'bgd_qs_log_' + (scope ? scope + '_' : '');
+        const stale = new Map(); // gameId -> captured value
+        // A rendered card with no site rating proves its capture stale.
+        cards.forEach(c => {
+          if (c.server > 0) return;
+          const v = validStoredStars(items ? items[prefix + c.gid] : null);
+          if (v != null) stale.set(c.gid, v);
+        });
+        // A rating:N page that fits one page lists every game the site rates N.
+        // An unidentifiable column leaves the set incomplete, so the bin rule
+        // waits for a fully readable page.
+        const bin = ratingPageBin();
+        if (bin != null && cards.length === cols.length && !paginationHasOtherPage()) {
+          const present = new Set(cards.map(c => c.gid));
+          Object.keys(items || {}).forEach(k => {
+            if (!k.startsWith(prefix)) return;
+            if (!scope && !/^bgd_qs_stars_\d+$/.test(k)) return; // harness legacy keys
+            const gid = k.slice(prefix.length);
+            if (!/^\d+$/.test(gid) || present.has(gid)) return;
+            const v = validStoredStars(items[k]);
+            if (v == null || Math.floor(v * 2) !== bin) return;
+            // Only a capture the site itself produced is retired here: a value
+            // seeded or pulled from the sync server has no site log to judge.
+            if (items[logPrefix + gid] == null) return;
+            stale.set(gid, v);
+          });
+        }
+        if (!stale.size) return;
+        // Read-compare-remove: a submit landing between the read above and the
+        // removal owns the newer value and must not be deleted.
+        const ids = [...stale.keys()];
+        chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
+          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
+          if (accountKey() !== scope) return;
+          ids.forEach(gid => {
+            const s = state.get(gid);
+            if (s && s.busy) return;
+            const now = validStoredStars(again ? again[prefix + gid] : null);
+            if (now == null || now !== stale.get(gid)) return;
+            // The removal is the tombstone signal: the worker's onChanged
+            // handler queues 0 and pushes it, so a later pull cannot revive it.
+            storageRemove(prefix + gid);
+          });
+        });
+      });
+    } catch (_) { captureReconcileKey = ''; }
+  }
+
   /* ---------------- own server-rating seed (v2.8.41) ---------------- */
   // On a fresh install the logged-in user's own quarter ratings may already live
   // on the sync server (from another computer) while this computer's local
@@ -3866,6 +3984,7 @@
       // server's % widths to px (the fallback would otherwise read nothing).
       guardRender('sort refine', refineNativeSort); // v1.6.0: quarter-aware refinement of the site's own sort, no new UI
       guardRender('profile cards', upgradeProfileCards);
+      guardRender('capture reconcile', reconcileStaleCaptures);
       guardRender('static rows', fixStaticRows);
       guardRender('recent rows', healRecentRows);
       guardRender('log id adoption', adoptRenderedLogIds); // Surface NEW-1: recover log ids the site knows but we never captured

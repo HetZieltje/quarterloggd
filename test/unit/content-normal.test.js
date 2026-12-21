@@ -442,3 +442,87 @@ test('the personal-ratings histogram buckets each local quarter exactly and neve
   assert.equal(capturedQc[9], 8, '2.25 bar = the local 2.25 count');
   assert.equal(capturedQc[8], 0, '2.0 bar must not absorb the 2.25 games');
 });
+
+/* ------------------------------------------------------------------ *
+ * 5) Stale capture reconciliation against the site's own listing
+ * ------------------------------------------------------------------ */
+
+// Boots the own-profile surface on a collection page with a #user_games grid.
+// cards are [gameId, site data-rating] pairs; pager is a link to another page.
+function bootCollection(seed, cards, opts) {
+  const o = opts || {};
+  const pathname = o.pathname || '/u/TestUser/games/played/rating:9/';
+  const rig = createRig({
+    storage: seed,
+    location: {
+      hostname: 'test.local',
+      pathname,
+      search: o.search || '',
+      href: 'http://test.local' + pathname + (o.search || ''),
+    },
+  });
+  // Identity: the nav "My Profile" link resolves the signed-in account.
+  const nav = rig.doc.createElement('a');
+  nav.textContent = 'My Profile';
+  nav.setAttribute('href', '/u/TestUser');
+  rig.doc.body.appendChild(nav);
+  const grid = rig.doc.createElement('div');
+  grid.id = 'user_games';
+  rig.doc.body.appendChild(grid);
+  cards.forEach(([gid, rating]) => {
+    const col = rig.doc.createElement('div');
+    col.className = 'col-cus-user-games';
+    const card = rig.doc.createElement('div');
+    card.className = 'user-rating';
+    card.setAttribute('game_id', gid);
+    card.setAttribute('data-rating', rating);
+    col.appendChild(card);
+    grid.appendChild(col);
+  });
+  if (o.pager) {
+    const pager = rig.doc.createElement('nav');
+    pager.className = 'pagy nav';
+    const next = rig.doc.createElement('a');
+    next.setAttribute('href', o.pager);
+    pager.appendChild(next);
+    rig.doc.body.appendChild(pager);
+  }
+  rig.boot(SRC);
+  return rig;
+}
+
+test('a complete rating page retires captures the site no longer rates, keeping server-seeded values', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001', // gone from the page
+    bgd_qs_stars_TestUser_102: 4.5, bgd_qs_log_TestUser_102: '9002', // still rated 4.5
+    bgd_qs_stars_TestUser_103: 3, bgd_qs_log_TestUser_103: '9003',   // card shows no rating
+    bgd_qs_stars_TestUser_104: 4.5,                                 // no site log: seeded
+  }, [['102', '9'], ['103', '0']]);
+  await rig.settle();
+
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_101'), false, 'missing from a complete bin: retired');
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_103'), false, 'card proves no site rating: retired');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_102'), 4.5, 'listed capture kept');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_104'), 4.5, 'seeded value without a site log kept');
+  // The retirement is a removal, so the worker sees it as a clear and queues
+  // the tombstone push.
+  assert.equal(rig.storage.data.has('bgd_qs_log_TestUser_101'), true, 'log id untouched by the capture pass');
+});
+
+test('a paginated rating page retires nothing it cannot see', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001',
+  }, [['102', '9']], { pager: '?page=2' });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_101'), 4.5, 'other pages may hold it: kept');
+});
+
+test('a rating filter the all-games view ignores retires nothing', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001',
+  }, [['102', '9']], { pathname: '/u/TestUser/games/rating:9/' });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_101'), 4.5, 'the all-games view is not one bin');
+});

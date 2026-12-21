@@ -473,6 +473,29 @@ test('an exact LWW tie with different values applies the server value', async fu
   assert.equal(await rig.store.getStars('acct', '111'), 4);
 });
 
+test('an exact LWW tie does not resurrect a tombstoned capture', async function () {
+  const rig = createRig({
+    fetch: async function () {
+      return {
+        status: 200,
+        body: { ratings: [{ gameId: '111', stars: 4, updatedAt: rig.clock.now, deviceId: 'd1' }] },
+      };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  // A site-side deletion landed as a tombstone carrying the same stamp as the
+  // server copy: the tie must keep the deletion instead of re-populating it.
+  await rig.store.apply('acct', '111', 0, {
+    updatedAt: rig.clock.now, deviceId: 'd1', syncedAt: null,
+  });
+  await rig.engine.pull();
+  assert.equal(await rig.store.getStars('acct', '111'), undefined);
+  assert.deepEqual(await rig.store.getMeta('acct', '111'), {
+    updatedAt: rig.clock.now, deviceId: 'd1', syncedAt: null,
+  });
+});
+
 test('revoked migration clears its binding without scheduling a drain', async function () {
   const rig = createRig({
     fetch: async function () { return { status: 401, body: { error: 'revoked_device' } }; },

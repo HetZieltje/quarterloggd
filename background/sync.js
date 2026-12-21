@@ -973,7 +973,10 @@
         if (meta && updatedAt === meta.updatedAt && deviceId === String(meta.deviceId || '')) {
           const raw = ctx && ctx.stars ? ctx.stars[gameId] : await store.getStars(dev.account, gameId);
           const localStars = raw === undefined || raw === null ? 0 : validStars(raw);
-          tieDiffers = localStars !== null && localStars !== stars;
+          // A tombstone (absent capture or 0) is never overwritten by an exact
+          // tie: the tie-break compares two live values only, so a deleted
+          // capture cannot be re-populated from the server copy it deleted.
+          tieDiffers = localStars !== null && localStars > 0 && localStars !== stars;
         }
         if (isNewer({ updatedAt: updatedAt, deviceId: deviceId }, meta) || tieDiffers) {
           const appliedMeta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: now() };

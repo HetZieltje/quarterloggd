@@ -2,6 +2,11 @@
 
 ### Changed
 
+- (2.8.110) Deleting a game on the website now evicts its captured rating so the
+  personal ratings histogram stops counting it. A card that shows no rating, or a
+  complete rating page that no longer lists a game, retires the stale local capture
+  through the existing tombstone path, and an exact last-write tie can no longer
+  resurrect a deleted capture from the server copy it deleted.
 - (2.8.109) The relayed proof-of-work bind now sends the same numeric user id
   anchor on its begin half as the plain verify and the complete half, so a
   rename cannot orphan the old account into a new user row. A revoked-device
