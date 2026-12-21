@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.119) The static-row rating renderer no longer skips a row whose .stars-top
+  container reports zero width: at the half-star minimum and inside the tippy
+  template the container starts at the site's width:0% while its spans are fully
+  laid out, which is exactly the case the helper rewrites, so the pin loop now
+  runs and the quarter clip paints. The span-width checks still reject a hidden or
+  not-yet-laid-out row.
 - (2.8.118) Importing a backup file in the wrong format now shows the invalid-format
   message instead of the generic invalid-import message: the error matcher had a
   stray leading quote that never matched the validator's actual text, so wrong-format

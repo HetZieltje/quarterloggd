@@ -351,9 +351,11 @@
     if (topSpans.length <= k) return false;
     // Measure everything first, then write (the paintWidget pattern): every
     // pin width is read here so the pin loop below performs no
-    // read-after-write layout flushes per span.
-    const topRect = top.getBoundingClientRect();
-    if (topRect.width <= 0) return false;
+    // read-after-write layout flushes per span. No guard on .stars-top's own
+    // width: at the 0.5 minimum (and in the tippy template) it starts at the
+    // site's "width:0%" while its spans are fully laid out, and this helper is
+    // exactly what rewrites that width - the span checks below already reject
+    // a hidden/not-yet-laid-out row.
     const topRects = topSpans.map(s => s.getBoundingClientRect());
     if (topRects.some(r => r.width <= 0)) return false;
     const baseWidths = baseSpans.map(s => s.getBoundingClientRect().width);

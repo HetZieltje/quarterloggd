@@ -4113,6 +4113,13 @@
       document.querySelectorAll('.star-rating-field').forEach(f => {
         if (f.classList.contains('qs-field')) return; // our clone, not a native field
         const isFilter = !!f.querySelector('input[name="filters[rating]"]');
+        // The shared log modal (#modal-rating) is owned by scanModal()/
+        // upgradeModal(), not this loop: its radios carry no .star-radio class,
+        // so gameIdOf() returns null and ensureLiveClone() can never match its
+        // clone. Without this skip the block below strips the modal's
+        // qsUpgraded flag (upgradeField then early-returns on the missing
+        // radios), leaving an upgraded, hidden field with no flag.
+        if (f.querySelector('input[name="rating_modal"]')) return;
         if (f.dataset.qsUpgraded || f.dataset.qsFilterUpgraded) {
           // Reuse the live clone from anywhere under the owning container (or
           // anywhere for the singleton filter picker) and move it back if a

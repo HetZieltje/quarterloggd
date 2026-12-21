@@ -137,8 +137,8 @@
       const t = rec.target;
       if (identityLink) {
         if (subtreeTouches(t, identityLink)) return true;
-        for (const n of rec.addedNodes) if (subtreeTouches(n, identityLink)) return true;
-        for (const n of rec.removedNodes) if (subtreeTouches(n, identityLink)) return true;
+        for (const n of rec.addedNodes || []) if (subtreeTouches(n, identityLink)) return true;
+        for (const n of rec.removedNodes || []) if (subtreeTouches(n, identityLink)) return true;
         // Still in the document: unrelated additions cannot become the identity
         // link until it goes away.
         if (identityLink.isConnected !== false) return false;
@@ -149,8 +149,8 @@
       // full scan on every body-level batch. Added/removed nodes are checked
       // for an anchor of their own.
       if (t && t.nodeType === 1 && (t.tagName === 'A' || (t.closest && t.closest('a')))) return true;
-      for (const n of rec.addedNodes) if (nodeTouchesIdentity(n)) return true;
-      for (const n of rec.removedNodes) if (nodeTouchesIdentity(n)) return true;
+      for (const n of rec.addedNodes || []) if (nodeTouchesIdentity(n)) return true;
+      for (const n of rec.removedNodes || []) if (nodeTouchesIdentity(n)) return true;
       return false;
     });
   }
