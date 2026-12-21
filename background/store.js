@@ -765,13 +765,18 @@
         pruneApplies(list);
         // De-duplicate by (key, stars): a resumed/replayed apply of the
         // same value must not grow the persisted FIFO (idempotent dump).
+        // Newest first, so the surviving marker is the freshest apply: the
+        // cap below evicts from the oldest end, and keeping an older
+        // occurrence would make the replay's own echo disappear first.
         const seen = {};
         const deduped = [];
-        list.forEach(function (m) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          const m = list[i];
           const kk = m.key + '|' + m.stars;
-          if (seen[kk]) return;
+          if (seen[kk]) continue;
           seen[kk] = true; deduped.push(m);
-        });
+        }
+        deduped.reverse();
         list.length = 0;
         deduped.forEach(function (m) { list.push(m); });
         while (list.length > ECHO_RECENT_MAX) list.shift();
@@ -1363,12 +1368,37 @@
         return !!(p && p.account === account);
       }).sort();
     }
+    // Per-account wipe generation, persisted with the wipe and mirrored in
+    // memory for the rest of this worker's life. A pull captures it before
+    // preloading its merge caches and compares it again under the account
+    // lock: a wipe landing between two merges aborts the rest instead of
+    // merging pre-wipe caches back in and restoring the watermark.
+    const wipeGenerations = new Map();
+    function wipeGenerationKey(account) { return PREFIX + 'wipegen_' + account; }
+    async function getWipeGeneration(account) {
+      const k = wipeGenerationKey(account);
+      const value = Number((await get(k))[k]);
+      const gen = Number.isFinite(value) && value > 0 ? value : 0;
+      wipeGenerations.set(account, gen);
+      return gen;
+    }
+    function peekWipeGeneration(account) {
+      return wipeGenerations.get(account) || 0;
+    }
     // Caller holds the registry lock and the account lock (the pull-apply
     // holds the same account lock, so a wipe cannot interleave with it). The
     // meta pass includes every wiped game's meta key explicitly: apply()
     // stamps meta for games that had stars without meta, and those keys are
     // not in the snapshot.
     async function wipeCaptureForAccount(all, account) {
+      // Bump before removing anything: a pull already in flight sees the new
+      // generation under this same account lock and drops its stale caches.
+      const genKey = wipeGenerationKey(account);
+      const storedGen = Number(all[genKey]);
+      const gen = Math.max(Number.isFinite(storedGen) ? storedGen : 0,
+        wipeGenerations.get(account) || 0) + 1;
+      wipeGenerations.set(account, gen);
+      await set({ [genKey]: gen });
       const games = starsGamesFor(all, account);
       const stamp = { updatedAt: now(), deviceId: null, syncedAt: null };
       for (let i = 0; i < games.length; i++) {
@@ -1411,7 +1441,7 @@
         });
         // The apply marker counts as an account key for scope listing, so a
         // forgotten scope must drop it too or the row never leaves the list.
-        const removals = [lastPullKey(account), migratedKey(account), applyKey(account), siteUserIdKey(account)];
+        const removals = [lastPullKey(account), migratedKey(account), applyKey(account), siteUserIdKey(account), wipeGenerationKey(account)];
         // Proof records are not an account-key family, so nothing else would
         // remove them: the non-expiring bind proof would outlive the scope.
         const proofNameKeys = new Set();
@@ -2226,6 +2256,8 @@
       withAccountLock: withAccountLock,
       withPendingLock: withPendingLock,
       withRegistryLock: withRegistryLock,
+      getWipeGeneration: getWipeGeneration,
+      peekWipeGeneration: peekWipeGeneration,
       getScopeByName: getScopeByName,
       getUidScope: getUidScope,
       getPubScope: getPubScope,

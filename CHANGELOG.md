@@ -2,6 +2,19 @@
 
 ### Changed
 
+- (2.8.114) A local rating wipe now sticks instead of being partly undone by an
+  in-flight pull: the wipe bumps a per-account generation, the pull captures that
+  generation with its watermark, and the merge aborts and skips its watermark write
+  when the generation changed under the account lock. An edit made mid-pull re-reads
+  only the game that was actually edited, tracked per game, so one re-read no longer
+  marks the whole preload fresh. A tombstone the server reports as stale stays in the
+  queue for a short retry instead of being dropped, the first migration includes
+  meta-only games and queues absent-capture clears, and the migration clamps stamps
+  against the server clock. The sync fetch reduces a path-carrying server URL to its
+  bare origin so it requests the path it signs, the drain stops when the proof that
+  authorized it disappears or expires, and the share check clears its error on success
+  and records it alone. The status device rows now carry the account name and the
+  computer name separately.
 - (2.8.113) The sync worker no longer moves a numeric Backloggd user id off its
   holder on token proof alone: a mismatched id is dropped and the bind proceeds
   without it instead of a blocking conflict, the real owner can still take the id

@@ -453,6 +453,36 @@ test('persisted echo FIFO keeps only the newest sixteen applies', async function
   assert.equal(await store2.isEcho('acct', 'bgd_qs_stars_acct_20', 4), true);
 });
 
+test('a replayed apply keeps the newest echo marker, not the oldest', async function () {
+  const rig = createRig();
+  const starsKey = 'bgd_qs_stars_acct_111';
+  await rig.store.apply('acct', '111', 4, { updatedAt: 1, deviceId: 'd', syncedAt: null });
+  for (let i = 2; i <= 16; i++) {
+    rig.clock.now += 10;
+    await rig.store.apply('acct', String(i), 4, { updatedAt: i, deviceId: 'd', syncedAt: null });
+  }
+  rig.clock.now += 10;
+  const replayAt = rig.clock.now;
+  await rig.store.apply('acct', '111', 4, { updatedAt: 2, deviceId: 'd', syncedAt: null });
+  const marker = (await rig.store.get(null))[QS2Store.applyKey('acct')];
+  assert.equal(marker.recent.length, 16);
+  const hits = marker.recent.filter(function (m) { return m.key === starsKey && m.stars === 4; });
+  assert.equal(hits.length, 1, 'the replay marker survives the cap');
+  assert.equal(hits[0].at, replayAt, 'and it is the freshest occurrence');
+});
+
+test('a rating wipe bumps the per-account wipe generation', async function () {
+  const rig = createRig();
+  await rig.seed({ 'bgd_qs_stars_acct_111': 4 });
+  assert.equal(await rig.store.getWipeGeneration('acct'), 0);
+  await rig.store.deleteRatingsForAccount('acct');
+  assert.equal(await rig.store.getWipeGeneration('acct'), 1);
+  assert.equal(rig.store.peekWipeGeneration('acct'), 1);
+  await rig.store.deleteRatingsForAccount('acct');
+  assert.equal(await rig.store.getWipeGeneration('acct'), 2);
+  assert.equal(await rig.store.getWipeGeneration('other'), 0, 'per account');
+});
+
 test('queue merge keeps live entries pushable on equal stamps and prefers a live destination', async function () {
   const rig = createRig();
   const t = rig.clock.now;

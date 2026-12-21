@@ -89,7 +89,15 @@
     const o = opts || {};
     const fetchFn = o.fetchImpl || (typeof fetch === 'function' ? fetch : null);
     if (!fetchFn) throw new Error('fetch_unavailable');
-    const base = String(serverUrl || '').replace(/\/+$/, '');
+    // The signed canonical reduces the server origin to scheme://host[:port]
+    // (identity.normalizeOrigin), so the request must use that same origin: a
+    // configured URL carrying a path would otherwise send /api/v1/... while
+    // signing /v1/..., and the worker would never route or verify it.
+    let base = String(serverUrl || '').replace(/\/+$/, '');
+    try {
+      const origin = new URL(base).origin;
+      if (origin && origin !== 'null') base = origin;
+    } catch (_) { /* not an absolute URL: keep the stripped form */ }
     const rel = String(path || '/');
     const url = base + (rel.charAt(0) === '/' ? rel : '/' + rel);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -218,6 +226,27 @@
     return identityCompatibleIds(id, dev);
   }
 
+  // The no-proof bridge for pre-registry installs: a fresh session plus
+  // exactly one name-matching device may drive sync for the device-proof TTL.
+  // Shared by eligibility and the drain's in-loop re-check so the two cannot
+  // disagree.
+  function bridgeProof(session, devices, nowMs) {
+    if (!session || !session.signedIn || !normalizeName(session.username)) return null;
+    const fresh = Number.isFinite(session.at) && session.at > 0 &&
+      nowMs - session.at >= 0 && nowMs - session.at < PROOF_DEVICE_TTL_MS;
+    if (!fresh) return null;
+    const named = devices.filter(function (d) { return deviceNameMatches(d, session.username); });
+    if (named.length !== 1) return null;
+    if (!Number.isSafeInteger(Number(named[0].userId)) || Number(named[0].userId) <= 0) return null;
+    return {
+      userId: Number(named[0].userId),
+      publicId: named[0].publicId || null,
+      username: named[0].username || session.username,
+      at: nowMs,
+      source: 'device',
+    };
+  }
+
   // State after a mode (re)arm. No session ever reported -> legacy rule.
   function syncStateFor(devices, session, proof, nowMs) {
     if (!session) return devices.length ? 'idle' : 'unbound';
@@ -263,7 +292,19 @@
     // Per-account edit generation: a pull preloads merge caches before it takes
     // the account lock per record, so an edit landing in between must make the
     // merge re-read that game instead of judging it against the stale cache.
+    // editedGames keeps the generation of each game's last edit, so a second
+    // edit to another game during the same pull is re-read too and one re-read
+    // never declares the whole preload current. markEdited runs INSIDE the
+    // account lock, next to the meta write, so a merge holding the lock cannot
+    // re-read the pre-edit meta and consume the generation.
     const editEpochs = {};
+    const editedGames = {};
+    function markEdited(account, gameId) {
+      const next = (editEpochs[account] || 0) + 1;
+      editEpochs[account] = next;
+      const games = editedGames[account] || (editedGames[account] = {});
+      games[gameId] = next;
+    }
     // Bumped by disableSync(): in-flight pull/drain loops capture the epoch
     // when they start and abort at their next checkpoint when it moved, so
     // switching to local mode stops not only future but also pending work
@@ -310,9 +351,16 @@
       const explicitlyResolved = !!(resolvedCode && current === resolvedCode);
       let owner = null;
       Object.keys(lastErrorRecords).forEach(function (key) {
-        if (!owner && lastErrorRecords[key].code === current) owner = key;
+        const rec = lastErrorRecords[key];
+        if (rec.code !== current) return;
+        if (!owner || rec.at > lastErrorRecords[owner].at) owner = key;
       });
-      if (!owner && prev && prev.code === current) owner = source;
+      // The record this subsystem just dropped owns the visible error only
+      // when nothing newer carries the same code: an older same-code record
+      // must not pin a subsystem that has already moved on.
+      if (prev && prev.code === current && (!owner || prev.at >= lastErrorRecords[owner].at)) {
+        owner = source;
+      }
       const known = !!owner;
       if (!owner) owner = inferErrorSource(current);
       if (protectedLastError(current) && !explicitlyResolved && owner !== source) return;
@@ -357,15 +405,7 @@
         try { proof = await store.getProof(session.username); } catch (_) { proof = null; }
       }
       if (!proof) {
-        const named = devices.filter(function (d) { return deviceNameMatches(d, session.username); });
-        const fresh = Number.isFinite(session.at) && session.at > 0 &&
-          now() - session.at >= 0 && now() - session.at < PROOF_DEVICE_TTL_MS;
-        if (fresh && named.length === 1 && Number.isSafeInteger(Number(named[0].userId)) && Number(named[0].userId) > 0) {
-          proof = {
-            userId: Number(named[0].userId), publicId: named[0].publicId || null,
-            username: named[0].username || session.username, at: now(), source: 'device',
-          };
-        }
+        proof = bridgeProof(session, devices, now());
       }
       const id = sessionIdentity(session, proof, now());
       if (!id) return { session: session, devices: [], legacy: false, proof: proof };
@@ -733,9 +773,9 @@
         await recordSubsystemError('invalid_rating', 'storage');
         return;
       }
-      // Bumped before the meta write below: a pull that preloaded its caches
-      // earlier re-reads this game inside mergeRecord's account lock.
-      editEpochs[account] = (editEpochs[account] || 0) + 1;
+      // Bumped inside the account lock below, next to the meta write: a pull
+      // that preloaded its caches earlier re-reads this game inside
+      // mergeRecord's account lock instead of consuming the generation early.
       try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('rating.captured', { account: account, gameId: gameId, from: oldValue, to: stars, at: now() }); } catch (_) {}
       const dev = account ? await store.getDevice(account) : null;
       const meta = {
@@ -756,6 +796,7 @@
         const settings = await store.getSettings();
         if (settings.storageMode !== 'sync') {
           await store.setMeta(account, gameId, meta);
+          markEdited(account, gameId);
           return false;
         }
         const res = await store.upsertQueue(account, gameId, {
@@ -769,9 +810,11 @@
           // null) so the re-queue sweep retries this game when room frees up.
           await store.setMeta(account, gameId, meta);
           await recordSubsystemError('queue_full', 'push');
+          markEdited(account, gameId);
           return false;
         }
         await store.setMeta(account, gameId, meta);
+        markEdited(account, gameId);
         return true;
       });
       if (queued) scheduleDrain(DEBOUNCE_MS);
@@ -955,14 +998,24 @@
       // Shared per-account lock with handleEdit: the read-decide-write below
       // must not interleave with a user edit's meta write.
       return store.withAccountLock(dev.account, async function () {
+        // A wipe landed after the pull preloaded: every cached value is gone
+        // from storage, so stop here and let the caller skip the watermark.
+        if (ctx && ctx.wipeGen !== undefined && typeof store.peekWipeGeneration === 'function' &&
+            store.peekWipeGeneration(dev.account) !== ctx.wipeGen) {
+          return { applied: false, wiped: true };
+        }
         // An edit landed since the pull preloaded: the cached meta/stars/queue
-        // for this game are stale, so re-read them under the lock before the
+        // for THIS game are stale, so re-read them under the lock before the
         // LWW decision (an older server record must not overwrite the edit).
-        if (ctx && ctx.metas && (editEpochs[dev.account] || 0) !== ctx.editEpoch) {
-          ctx.editEpoch = editEpochs[dev.account] || 0;
-          ctx.metas[gameId] = await store.getMeta(dev.account, gameId);
-          if (ctx.stars) ctx.stars[gameId] = await store.getStars(dev.account, gameId);
-          if (ctx.queue) ctx.queue = await store.getQueue(dev.account);
+        // Per game, not per account: another game's re-read never marks this
+        // one fresh.
+        if (ctx && ctx.metas) {
+          const editedAt = (editedGames[dev.account] || {})[gameId] || 0;
+          if (editedAt > (ctx.editEpoch || 0)) {
+            ctx.metas[gameId] = await store.getMeta(dev.account, gameId);
+            if (ctx.stars) ctx.stars[gameId] = await store.getStars(dev.account, gameId);
+            if (ctx.queue) ctx.queue = await store.getQueue(dev.account);
+          }
         }
         // Bulk ctx (pull preloads listMeta/listStars/getQueue once per
         // device): avoids one getMeta round-trip per record on a cold
@@ -1071,6 +1124,10 @@
           setState('pulling');
           const startedAt = now();
           const lastPull = await store.getLastPullMeta(dev.account);
+          // Captured with the watermark: the wipe generation this pull's
+          // preload belongs to. A wipe during the merge changes it.
+          const wipeGen = typeof store.getWipeGeneration === 'function'
+            ? await store.getWipeGeneration(dev.account) : 0;
           // An empty local capture means this browser never received the
           // batch or was just wiped, so ignore the watermark and pull
           // everything the server holds; the incremental window would
@@ -1126,6 +1183,9 @@
           const serverNow = Number(page.serverNow);
           setState('merging');
           const serverClockAt = Number(page.serverClockAt);
+          // Captured BEFORE the preload reads: an edit landing during the
+          // reads must still count as newer than the snapshot.
+          const editEpochAtPreload = editEpochs[dev.account] || 0;
           const mergeCtx = (typeof store.listMeta === 'function' && typeof store.listStars === 'function')
             ? {
                 metas: await store.listMeta(dev.account),
@@ -1134,17 +1194,20 @@
                 // Server-frame clock for the merge clamp (0 = unknown).
                 serverAt: Number.isFinite(serverClockAt) && serverClockAt > 0 ? serverClockAt : 0,
                 // Edit generation at preload: mergeRecord re-reads a game when
-                // an edit landed in between.
-                editEpoch: editEpochs[dev.account] || 0,
+                // that game was edited in between.
+                editEpoch: editEpochAtPreload,
+                wipeGen: wipeGen,
               }
             : null;
           let mergeQueueFull = false;
           let invalidRecords = 0;
+          let wipeAborted = false;
           for (const rec of page.records) {
             // Re-check inside the merge: disabling sync must stop applying
             // the rest of a 100k-record pull, not just the next page.
             if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
             const merged = await mergeRecord(dev, rec, mergeCtx);
+            if (merged && merged.wiped) { wipeAborted = true; break; }
             if (merged && merged.invalid) invalidRecords++;
             if (merged && merged.queueFull) {
               mergeQueueFull = true;
@@ -1174,10 +1237,22 @@
           const watermark = Number.isFinite(serverNow) && serverNow > 0
             ? Math.max(lastPull.serverAt, serverNow)
             : lastPull.serverAt;
-          await store.setLastPullMeta(dev.account, watermark, now());
-          if (mergeQueueFull) await requeueUnpushed(dev.account);
+          if (!wipeAborted) {
+            // Compare-and-set under the same account lock the wipe holds: a
+            // wipe either finished before this write (generation changed, so
+            // skip it and keep the next pull full) or runs after it and
+            // removes the watermark itself.
+            const wrote = await store.withAccountLock(dev.account, async function () {
+              if (typeof store.peekWipeGeneration === 'function' &&
+                  store.peekWipeGeneration(dev.account) !== wipeGen) return false;
+              await store.setLastPullMeta(dev.account, watermark, now());
+              return true;
+            });
+            if (!wrote) wipeAborted = true;
+          }
+          if (!wipeAborted && mergeQueueFull) await requeueUnpushed(dev.account);
           const currentError = (await store.getSettings()).lastError;
-          if (!pullErrorRaised && !revokedAny && !pullFailed &&
+          if (!wipeAborted && !pullErrorRaised && !revokedAny && !pullFailed &&
               currentError !== 'queue_full' && currentError !== 'device_revoked') {
             await clearSubsystemError('pull');
           }
@@ -1318,9 +1393,24 @@
       });
       // mergeRecord takes the per-account lock itself; it must stay OUTSIDE
       // the lock held below (the lock is not reentrant).
+      // The migration fetch carries the server clock: merging with the client
+      // clock would store stamps below the server's for a behind-clock client
+      // and the next pull would re-apply them.
+      const mergeCtx = {
+        serverAt: Number.isFinite(Number(server.serverClockAt)) && Number(server.serverClockAt) > 0
+          ? Number(server.serverClockAt) : 0,
+      };
+      let mergeQueueFull = false;
       for (const rec of byGame.values()) {
         if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
-        await mergeRecord(dev, rec);
+        const merged = await mergeRecord(dev, rec, mergeCtx);
+        if (merged && merged.queueFull) mergeQueueFull = true;
+      }
+      if (mergeQueueFull) {
+        // Leave the migration unmarked: the next pass retries instead of
+        // skipping a local-newer game whose re-queue was refused.
+        await recordSubsystemError('queue_full', 'pull');
+        return { ok: false, reason: 'queue_full' };
       }
       // Stamp + queue + setMigrated under the shared per-account lock so a
       // concurrent handleEdit cannot interleave its meta write between ours.
@@ -1330,17 +1420,34 @@
       const completed = await store.withAccountLock(account, async function () {
         if (syncEpoch !== epoch) return null;
         const local = await store.listStars(account);
+        const metas = await store.listMeta(account);
         const queue = await store.getQueue(account);
-        for (const gameId of Object.keys(local)) {
+        const games = {};
+        Object.keys(local).forEach(function (g) { games[g] = true; });
+        Object.keys(metas).forEach(function (g) { games[g] = true; });
+        for (const gameId of Object.keys(games)) {
           if (syncEpoch !== epoch) return null;
-          if (byGame.has(gameId)) continue;
-          const stars = validStars(local[gameId]);
-          if (stars === null || stars === 0) continue;
           // Already queued (a prior handleEdit or a failed migration pass):
-          // nothing to do. Otherwise a stamped meta from a local-mode edit must
-          // still be queued or the rating never reaches the server.
+          // nothing to do.
           if (queue[gameId]) continue;
-          const meta = await store.getMeta(account, gameId);
+          const meta = metas[gameId] || null;
+          const hasLocal = Object.prototype.hasOwnProperty.call(local, gameId);
+          let stars;
+          if (hasLocal) {
+            // Server wins for a game it knows: only queue a live local
+            // capture the server never returned.
+            if (byGame.has(gameId)) continue;
+            stars = validStars(local[gameId]);
+            if (stars === null || stars === 0) continue;
+          } else {
+            // No capture key: only an intentional local clear (meta with
+            // syncedAt null) becomes a tombstone, even for a game the server
+            // still has - otherwise the clear never leaves this browser.
+            if (!meta || (Number.isFinite(meta.syncedAt) && meta.syncedAt > 0)) continue;
+            stars = 0;
+          }
+          // A stamped meta from a local-mode edit must still be queued or the
+          // value never reaches the server.
           const stamp = meta && Number.isFinite(meta.updatedAt) && meta.updatedAt > 0
             ? meta.updatedAt
             : now();
@@ -1421,6 +1528,10 @@
         let nextRetryAt = 0;
         const revokedAccounts = new Set();
         const rejectionReasons = new Set();
+        // Whether the session had a real proof when this drain started: a
+        // drain that started on the no-proof bridge may keep it, one that
+        // started with a proof must stop when that proof disappears.
+        let hadProof = null;
         for (;;) {
           // Mode re-checks INSIDE the loop: disableSync() while a POST is in
           // flight must stop the NEXT POST from going out (the in-flight
@@ -1445,6 +1556,15 @@
             let proofNow = null;
             try { proofNow = typeof store.getProof === 'function' ? await store.getProof(sessionNow.username) : null; } catch (_) { proofNow = null; }
             const idNow = sessionIdentity(sessionNow, proofNow, now());
+            if (hadProof === null) hadProof = !!proofNow;
+            // A proof that vanished or expired mid-drain stops the next POST:
+            // the pre-resolved device is no longer provable. A drain that
+            // started on the no-proof bridge keeps it only while the bridge
+            // still holds.
+            if (!idNow && (hadProof || !bridgeProof(sessionNow, devices, now()))) {
+              setState('unbound');
+              return { ok: false, skipped: 'unbound' };
+            }
             if (idNow && !devices.some(function (d) { return identityCompatibleIds(idNow, d); })) {
               setState('unbound');
               return { ok: false, skipped: 'unbound' };
@@ -1502,6 +1622,9 @@
               return { ok: false };
             }
             const pushClock = pushServerClock(res);
+            // The worker only counts records whose guarded upsert kept an
+            // existing row; it names no ids.
+            const staleCount = Number(pushBody.stale) || 0;
             // The server rejects with [{gameId, reason}]; key retries by the
             // actual game id, not String(object) -> "[object Object]".
             const rejectedByGame = new Map();
@@ -1522,6 +1645,22 @@
               const snapshot = { stars: e.stars, updatedAt: e.updatedAt, deviceId: e.deviceId };
               const reason = rejectedByGame.get(gameId);
               if (reason === undefined) {
+                // A tombstone that tied the server row loses on deviceId in
+                // the guarded upsert, so it is never written and would be
+                // dropped here, leaving the server rating alive forever.
+                // Keep every tombstone of a stale batch and retry it with a
+                // stamp that breaks the tie.
+                if (staleCount > 0 && snapshot.stars === 0) {
+                  const bumped = Math.max(snapshot.updatedAt, now());
+                  const retryAt = now() + entryBackoffMs(1);
+                  if (!nextRetryAt || retryAt < nextRetryAt) nextRetryAt = retryAt;
+                  retries.push({
+                    gameId: gameId,
+                    entry: snapshot,
+                    patch: { updatedAt: bumped, retryAt: retryAt },
+                  });
+                  return;
+                }
                 done.push({
                   gameId: gameId,
                   entry: snapshot,
@@ -1684,6 +1823,7 @@
           }
           if (res.ok) {
             await store.setSharePushPending(false);
+            await clearSubsystemError('share');
             return { ok: true };
           } else {
             const error = res.json && typeof res.json.error === 'string'
@@ -1714,9 +1854,10 @@
           await recordSubsystemError(error, 'share');
           return { error: error };
         }
+        if (res.ok) await clearSubsystemError('share');
         return { ok: true };
       } catch (err) {
-        await recordError(err, 'share_reconcile_failed');
+        await recordError(err, 'share_reconcile_failed', 'share');
         return { error: String(err && err.message || err || 'share_reconcile_failed') };
       }
     }
@@ -1747,10 +1888,9 @@
       await pull();
       await drain();
       if (shareResult && shareResult.error) {
-        const currentError = (await store.getSettings()).lastError;
-        const combined = currentError && currentError !== shareResult.error
-          ? shareResult.error + '; ' + currentError : shareResult.error;
-        await recordSubsystemError(combined, 'share');
+        // Record the share failure alone: folding the current error into its
+        // code would unprotect queue_full and skip the requeue sweep.
+        await recordSubsystemError(shareResult.error, 'share');
       }
     }
 
@@ -1828,6 +1968,12 @@
             // The account scope: the popup's Remembered list and the options
             // device labels (and per-device revoke) need it, not just a name.
             account: d.account,
+            // The Backloggd account name and the user-chosen computer name are
+            // separate fields on the device record; the options device list and
+            // the popup read them explicitly so the computer-name input can be
+            // prefilled and the account label stays the account name.
+            username: d.username || '',
+            computerName: d.name || '',
             name: d.username,
             createdAt: d.boundAt,
             userId: Number.isSafeInteger(Number(d.userId)) ? Number(d.userId) : null,
