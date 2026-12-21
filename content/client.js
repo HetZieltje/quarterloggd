@@ -367,9 +367,11 @@
   function armAuthMo() {
     const body = document.body;
     if (!body || body === authTarget) return;
-    // observe() on the new body without disconnecting the old one: the old body
-    // is detached after a Turbo swap, and an observer may watch several targets.
     if (!authMo) authMo = new MutationObserver(() => resetIdentity());
+    // An observer may watch several targets, but the previous body is detached
+    // after a Turbo swap: disconnecting releases it instead of retaining every
+    // old body for the tab's lifetime.
+    else authMo.disconnect();
     authTarget = body;
     authMo.observe(body, { attributes: true, attributeFilter: ['data-authenticated'] });
   }

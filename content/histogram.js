@@ -430,16 +430,6 @@
       const orig = axisRow.__qsOriginalAxis || [];
       orig.forEach(el => axisRow.appendChild(el));
       [...axisRow.children].forEach(el => { if (orig.indexOf(el) === -1) el.remove(); });
-      axisRow.style.position = '';
-      axisRow.style.display = '';
-      axisRow.style.marginTop = '';
-      const centCol = axisRow.parentElement;
-      if (centCol && centCol.__qsCentred) {
-        centCol.style.display = '';
-        centCol.style.flexDirection = '';
-        centCol.style.justifyContent = '';
-        delete centCol.__qsCentred;
-      }
       delete axisRow.__qsNativeAxis;
       delete axisRow.__qsOriginalAxis;
       return;

@@ -1041,17 +1041,23 @@
     // would flatten the site's own chart to 1% bars under an "empty" class.
     // Leave the native widget untouched instead of destroying it silently.
     if (!parsed) return 0;
-    if (!quarterDirect) fetched.forEach(stars => {
-      const sq = 2 * Math.floor(stars * 2); // where the server counted it
-      const tq = Math.round(stars * 4); // nearest quarter
-      if (sq < 1 || sq > 20 || tq < 1 || tq > 20) return;
-      if (tq !== sq && qc[sq] > 0) {
-        qc[sq]--; qc[tq]++;
-      } else if (qc[sq] === 0) {
-        // The native chart omitted this exact quarter; give it its own count.
-        qc[tq]++;
-      }
-    });
+    if (!quarterDirect) {
+      // The site counts a rating at the half star it floors to. Subtract the
+      // fetched values per half bin ONCE: draining value by value would let an
+      // earlier fetched value empty a bin that a later one then re-adds at its
+      // exact quarter, inventing a count the site never had. The remainder is
+      // then topped up with every exact quarter.
+      const fetchedHalf = new Array(11).fill(0);
+      fetched.forEach(stars => {
+        const h = Math.floor(stars * 2);
+        if (h >= 1 && h <= 10) fetchedHalf[h]++;
+      });
+      for (let h = 1; h <= 10; h++) qc[2 * h] = Math.max(0, qc[2 * h] - fetchedHalf[h]);
+      fetched.forEach(stars => {
+        const tq = Math.round(stars * 4);
+        if (tq >= 1 && tq <= 20) qc[tq]++;
+      });
+    }
     if (!hist) return 0; // shared module missing: leave the native widget untouched
     const painted = hist.treatColumns(cols, qc);
     // The axis legend must start at the real minimum (0.5-star), not 1-star

@@ -1971,8 +1971,16 @@
     return [...document.querySelectorAll('.user-rating[game_id]')]
       .filter(card => card.getAttribute('game_id') === id);
   }
+  // Preserve the site's rendered value across our patch. A zero read from the
+  // site is kept for the sort (it is the server's value); only a committed
+  // value of our own refreshes it.
+  function noteCardServerRating(card, cur) {
+    if (card.dataset.qsLocalWritten === cur) return;
+    card.setAttribute('data-qs-server-rating', cur);
+  }
   function patchProfileCardsFor(gameId, stars) {
     if (!isOwnProfileSurface()) return;
+    siteZeroGames.delete(String(gameId)); // our committed value supersedes a site zero reading
     guardRender('paint profile cards', () => {
       profileCardsFor(gameId).forEach(card => {
         const exact = String(stars * 2); // our value on the site's 0-10 scale
@@ -1980,7 +1988,10 @@
         // later scans never compare local against itself. A value we did not write
         // ourselves is the server's (site re-render, clear, new submit).
         const cur = card.getAttribute('data-rating') || '0';
-        if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
+        // Our committed value is the server's now: refresh the preserved
+        // reading so a later reconcile cannot read a pre-submit zero as a
+        // deleted rating.
+        card.setAttribute('data-qs-server-rating', exact);
         if (cur !== exact) card.setAttribute('data-rating', exact);
         card.dataset.qsLocalWritten = exact;
         const row = card.querySelector('.star-ratings-static');
@@ -2001,6 +2012,7 @@
   // rating — zero the cards' data-rating so tippy renders empty like the site.
   function zeroProfileCardsFor(gameId) {
     if (!isOwnProfileSurface()) return;
+    siteZeroGames.delete(String(gameId)); // a cleared card is not deletion evidence
     guardRender('zero profile cards', () => {
       profileCardsFor(gameId).forEach(card => {
         // v1.9.5: a clear is a server fact too - keep the preserved value honest.
@@ -2148,7 +2160,13 @@
       // v1.9.4/1.9.5: keep the SERVER-rendered value accurate before patching. A
       // value we did not write ourselves is the server's.
       const cur = card.getAttribute('data-rating') || '0';
-      if (card.dataset.qsLocalWritten !== cur) card.setAttribute('data-qs-server-rating', cur);
+      if (card.dataset.qsLocalWritten !== cur) {
+        // A zero the site actually rendered is deletion evidence; a zero
+        // carried over our own mark is not.
+        if (cur === '0') siteZeroGames.add(gameId);
+        else siteZeroGames.delete(gameId);
+      }
+      noteCardServerRating(card, cur);
       if (cur !== exact) card.setAttribute('data-rating', exact);
       card.dataset.qsLocalWritten = exact;
       // The site re-renders cards from its own data (Turbo cache / quick-access
@@ -2391,6 +2409,9 @@
   tipMo.observe(document.documentElement, { childList: true, subtree: true });
 
   const staticRowStars = new Map(); // gameId -> stars|null, resolved once per page
+  // Game ids whose card the SITE rendered with no rating: positive deletion
+  // evidence for the capture reconcile. Our own patches never add one.
+  const siteZeroGames = new Set();
   const RECENT_ROW_MS = 3000;
   // row -> {at, gameId, stars}. Bounded by AGE (the old Set kept every row ever
   // painted alive for the document's lifetime and re-measured it on every scan).
@@ -3671,8 +3692,9 @@
   /* ---------------- stale capture reconciliation ---------------- */
   // A rating deleted on the site itself is never delivered as a storage change,
   // so its capture would stay local (and keep counting in the histogram)
-  // forever. The site's own renders are the evidence: a card that shows no
-  // rating, or a complete rating:N page that no longer lists a game.
+  // forever. The site's own renders are the evidence: a card the site rendered
+  // with no rating. Absence from a filtered listing is not evidence, because a
+  // rating that moved to another bin is absent from the old one too.
   let captureReconcileKey = '';
   // True when this list links to another page of itself: the visible cards are
   // then only a slice and absence proves nothing.
@@ -3683,7 +3705,9 @@
     return [...document.querySelectorAll('nav.pagy a[href], .pagination a[href]')].some(a => {
       try {
         const u = new URL(a.getAttribute('href') || '', here.href);
-        if (u.pathname !== here.pathname) return false; // another list's pager
+        // A path-style pager changes the pathname instead of the page param,
+        // so any path or page difference is another page of this list.
+        if (u.pathname !== here.pathname) return true;
         return (u.searchParams.get('page') || '1') !== herePage;
       } catch (_) { return true; } // unreadable link: assume another page
     });
@@ -3692,21 +3716,39 @@
     if (!collectionScope()) return null;
     // The rating filter is honoured only on a status tab: the all-games view
     // serves the whole list for rating:N, which would read as one huge bin.
-    if (!/^\/u\/[^/]+\/games\/(?:played|playing|backlog|wishlist)(?:\/|$)/.test(location.pathname)) return null;
-    const m = /(?:^|[;\/])rating:(\d+)(?::[a-z]+)?(?:[;\/]|$)/.exec(location.pathname);
-    if (!m) return null;
-    const n = parseInt(m[1], 10);
-    return n >= 1 && n <= 10 ? n : null;
+    const base = /^\/u\/[^/]+\/games\/(played|playing|backlog|wishlist)(?:\/(.*))?$/.exec(location.pathname);
+    if (!base) return null;
+    const segs = (base[2] || '').split('/').filter(Boolean);
+    let bin = null;
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      // An optional sort pair: by/<sort>.
+      if (seg === 'by') {
+        const sort = segs[i + 1];
+        if (!sort || /^rating:/.test(sort)) return null;
+        i++;
+        continue;
+      }
+      const m = /^rating:(\d+)(?::[a-z]+)?$/.exec(seg);
+      if (m && bin == null) { bin = parseInt(m[1], 10); continue; }
+      // Any other segment is another active filter (platform, year, genre, a
+      // sub-status) that narrows the list while the page still looks whole.
+      return null;
+    }
+    return bin != null && bin >= 1 && bin <= 10 ? bin : null;
   }
   // The card's SERVER rating: data-rating is ours once we wrote it, and the
-  // preserved original then lives in data-qs-server-rating.
+  // preserved original then lives in data-qs-server-rating. A saved zero is
+  // only "the site had no rating at load", so while our mark is displayed it
+  // is unknown, never proof that the rating is gone.
   function cardServerStars(card) {
     const cur = card.getAttribute('data-rating') || '0';
-    const raw = card.dataset && card.dataset.qsLocalWritten != null && card.dataset.qsLocalWritten === cur
-      ? card.dataset.qsServerRating
-      : cur;
+    const ours = card.dataset && card.dataset.qsLocalWritten != null && card.dataset.qsLocalWritten === cur;
+    const raw = ours ? card.dataset.qsServerRating : cur;
+    if (ours && (raw == null || raw === '' || parseFloat(raw) === 0)) return null;
     const v = parseFloat(raw);
-    return Number.isFinite(v) && v > 0 ? v / 2 : 0;
+    if (!Number.isFinite(v)) return ours ? null : 0;
+    return v > 0 ? v / 2 : 0;
   }
   function reconcileStaleCaptures() {
     if (!collectionScope()) return;
@@ -3719,32 +3761,36 @@
       const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
       if (!card) return null;
       const gid = card.getAttribute('game_id');
-      return /^\d+$/.test(String(gid)) ? { gid: String(gid), server: cardServerStars(card) } : null;
+      return /^\d+$/.test(String(gid)) ? { gid: String(gid), server: cardServerStars(card), siteZero: siteZeroGames.has(String(gid)) } : null;
     }).filter(Boolean);
     if (!cards.length) return;
     // One pass per rendered grid state: a Turbo page with a new grid re-runs,
     // the same grid after our own removal does not loop.
     const runKey = scope + '|' + location.pathname + location.search + '|' +
-      cards.map(c => c.gid + ':' + c.server).join(',');
+      cards.map(c => c.gid + ':' + c.server + (c.siteZero ? ':z' : '')).join(',');
     if (captureReconcileKey === runKey) return;
     captureReconcileKey = runKey;
     const epoch = interactionEpoch;
     try {
       chrome.storage.local.get(null, items => {
-        if (epoch !== interactionEpoch) return; // navigated away: the next scan re-runs
+        if (epoch !== interactionEpoch) { captureReconcileKey = ''; return; } // navigated away: retry next scan
         if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
           captureReconcileKey = ''; // failed read: retry on the next scan
           return;
         }
-        if (accountKey() !== scope) return; // account switched mid-read
+        if (accountKey() !== scope) { captureReconcileKey = ''; return; } // account switched mid-read
         const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
         const logPrefix = 'bgd_qs_log_' + (scope ? scope + '_' : '');
         const stale = new Map(); // gameId -> captured value
-        // A rendered card with no site rating proves its capture stale.
+        // A rendered card with no site rating proves its capture stale. An
+        // unknown reading (our value displayed over a saved zero) proves
+        // nothing, and neither does a seed or pull with no site log.
         cards.forEach(c => {
-          if (c.server > 0) return;
+          if (c.server !== 0 && !c.siteZero) return;
           const v = validStoredStars(items ? items[prefix + c.gid] : null);
-          if (v != null) stale.set(c.gid, v);
+          if (v == null) return;
+          if (items[logPrefix + c.gid] == null) return;
+          stale.set(c.gid, v);
         });
         // A rating:N page that fits one page lists every game the site rates N.
         // An unidentifiable column leaves the set incomplete, so the bin rule
@@ -3762,6 +3808,12 @@
             // Only a capture the site itself produced is retired here: a value
             // seeded or pulled from the sync server has no site log to judge.
             if (items[logPrefix + gid] == null) return;
+            // Absence from bin N only means the site no longer lists the game
+            // there: its rating may have moved to another bin. Re-read the
+            // game's card before removing; only a zero site rating proves the
+            // rating is gone.
+            const card = document.querySelector('.user-rating[game_id="' + gid + '"]');
+            if (!card || cardServerStars(card) !== 0) return;
             stale.set(gid, v);
           });
         }
@@ -3817,7 +3869,13 @@
         ownSeedScope = scopeNow;
         if (accountKey() !== scopeNow) return; // account switched mid-read: next scan re-seeds
         const prefix = 'bgd_qs_stars_' + (scopeNow ? scopeNow + '_' : '');
-        const localCount = Object.keys(items || {}).filter(k => k.startsWith(prefix)).length;
+        // A null tombstone is not local data: counting it would block the seed
+        // forever after a server-side deletion or a delete-all (same rule as
+        // listAccountsWithData).
+        const localCount = Object.keys(items || {})
+          .filter(k => k.startsWith(prefix))
+          .filter(k => validStoredStars(items[k]) != null)
+          .length;
         if (localCount > 0) return; // already has local quarter ratings; nothing to seed
         chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username: self }, resp => {
           if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
@@ -3991,10 +4049,9 @@
       guardRender('personal ratings', refinePersonalRatings); // v1.6.7: exact values appended to the site's own ratings tooltips
       guardRender('own server seed', seedOwnServerRatings); // v2.8.41: seed own server ratings on a fresh install
       guardRender('active filter chip', refineActiveFilterChip); // v1.10.6: the active-filter chip shows the exact quarter
-      // NOTE (v1.3.17, race N5): cancelledReqIds is deliberately NOT pruned. A late
-      // response can still run bridgeRespond after any age-based forget, and ids
-      // are monotonic so remembering them costs a tiny entry per call and is the
-      // only thing that keeps late restamps suppressed. Memory is negligible.
+      // cancelledReqIds is bounded like the bridge dedup state: a cancel can
+      // only match a req id still in bridgeReqNonces, so an evicted id can no
+      // longer be cancelled and a late response for it cannot restamp.
       diagModal();
       diagListing();
       diagSearch();
@@ -4194,6 +4251,7 @@
     // (the same one-shot class as the engine's migrated skip).
     migrationAttemptedWithAccount = false;
     interactionEpoch++;
+    captureReconcileKey = ''; // a dropped reconcile pass must retry on the new page
     writeBoundaryEpoch++;
     // Caches keyed to the previous document/account generation: a restored
     // Turbo snapshot brings back markup, not observations.
@@ -4216,6 +4274,7 @@
     // native-cancel hook, or re-armed by popstate); real navigations away drop it.
     if (filterClearedKey && filterClearedKey !== location.pathname + location.search) filterClearedKey = '';
     staticRowStars.clear(); // v1.9.5: row cache must not survive a navigation
+    siteZeroGames.clear(); // a restored snapshot brings markup, not observations
     // v2.8.62: heal bookkeeping is keyed to rows of the previous document —
     // expire it with them so old rows do not stay "recent" for the new page.
     recentlyFixedRows.clear();
@@ -4526,9 +4585,8 @@
    * Callers verify completion by polling state / the network log. */
   // Race#10: reqIds the caller cancelled (timeout). bridgeRespond refuses to
   // stamp them, so a late response cannot recreate a removed data-qs-resp-* attr.
-  // Map id -> cancelled-at kept for diagnostics; entries are intentionally never
-  // dropped (v1.3.17 N5: forgetting an id reopens the late-restamp window, and
-  // monotonic ids make the memory cost trivial).
+  // Bounded like the dedup state below: a cancel only matches a req id still in
+  // bridgeReqNonces, so an evicted oldest id can no longer be cancelled.
   const cancelledReqIds = new Map();
   // The MAIN-world bridge stamps its protocol version on <html>
   // (data-qs-proto); read it so the two halves can never silently disagree
@@ -4609,7 +4667,10 @@
     if (d.op === 'cancel') {
       if (typeof d.nonce !== 'string' || !d.nonce ||
           bridgeReqNonces.get(rid) !== d.nonce) return;
-      cancelledReqIds.set(rid, Date.now()); // never prune: forgetting reopens the late-restamp window
+      cancelledReqIds.set(rid, Date.now());
+      while (cancelledReqIds.size > BRIDGE_DEDUP_CAP) {
+        cancelledReqIds.delete(cancelledReqIds.keys().next().value);
+      }
       try { document.documentElement.removeAttribute('data-qs-resp-' + rid); } catch (_) {}
       return;
     }

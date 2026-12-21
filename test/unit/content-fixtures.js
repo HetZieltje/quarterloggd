@@ -373,9 +373,9 @@ class ContentElement {
 function createObserverController() {
   const instances = [];
   class FakeMutationObserver {
-    constructor(cb) { this.cb = cb; this.target = null; this.options = null; this.disconnected = false; instances.push(this); }
-    observe(target, options) { this.target = target; this.options = options || {}; }
-    disconnect() { this.disconnected = true; }
+    constructor(cb) { this.cb = cb; this.target = null; this.options = null; this.disconnected = false; this.disconnectCount = 0; instances.push(this); }
+    observe(target, options) { this.target = target; this.options = options || {}; this.disconnected = false; }
+    disconnect() { this.disconnected = true; this.disconnectCount++; }
     takeRecords() { return []; }
     emit(records) { if (!this.disconnected && typeof this.cb === 'function') this.cb(records, this); }
   }

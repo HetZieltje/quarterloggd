@@ -22,6 +22,7 @@ const {
 
 const CLIENT_SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'content', 'client.js'), 'utf8');
 const OWN_SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'content', 'own-profile.js'), 'utf8');
+const HIST_SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'content', 'histogram.js'), 'utf8');
 // Boot order matters (geometry stub is pre-installed by the rig): the shared
 // client first (surface detection + registry), then the own-profile surface.
 const SRC = CLIENT_SRC + '\n;\n' + OWN_SRC;
@@ -448,7 +449,8 @@ test('the personal-ratings histogram buckets each local quarter exactly and neve
  * ------------------------------------------------------------------ */
 
 // Boots the own-profile surface on a collection page with a #user_games grid.
-// cards are [gameId, site data-rating] pairs; pager is a link to another page.
+// cards are [gameId, site data-rating, optional extra attributes] triples;
+// pager is a link to another page.
 function bootCollection(seed, cards, opts) {
   const o = opts || {};
   const pathname = o.pathname || '/u/TestUser/games/played/rating:9/';
@@ -469,13 +471,14 @@ function bootCollection(seed, cards, opts) {
   const grid = rig.doc.createElement('div');
   grid.id = 'user_games';
   rig.doc.body.appendChild(grid);
-  cards.forEach(([gid, rating]) => {
+  cards.forEach(([gid, rating, attrs]) => {
     const col = rig.doc.createElement('div');
     col.className = 'col-cus-user-games';
     const card = rig.doc.createElement('div');
     card.className = 'user-rating';
     card.setAttribute('game_id', gid);
     card.setAttribute('data-rating', rating);
+    Object.keys(attrs || {}).forEach(k => card.setAttribute(k, attrs[k]));
     col.appendChild(card);
     grid.appendChild(col);
   });
@@ -491,7 +494,7 @@ function bootCollection(seed, cards, opts) {
   return rig;
 }
 
-test('a complete rating page retires captures the site no longer rates, keeping server-seeded values', async () => {
+test('a zero site rating retires its capture; absence from a bin does not', async () => {
   const rig = bootCollection({
     bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001', // gone from the page
     bgd_qs_stars_TestUser_102: 4.5, bgd_qs_log_TestUser_102: '9002', // still rated 4.5
@@ -500,13 +503,49 @@ test('a complete rating page retires captures the site no longer rates, keeping 
   }, [['102', '9'], ['103', '0']]);
   await rig.settle();
 
-  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_101'), false, 'missing from a complete bin: retired');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_101'), 4.5, 'absent from the bin is not proof of deletion');
   assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_103'), false, 'card proves no site rating: retired');
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_102'), 4.5, 'listed capture kept');
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_104'), 4.5, 'seeded value without a site log kept');
   // The retirement is a removal, so the worker sees it as a clear and queues
   // the tombstone push.
   assert.equal(rig.storage.data.has('bgd_qs_log_TestUser_101'), true, 'log id untouched by the capture pass');
+});
+
+test('a saved zero from before our own submit is not deletion evidence', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_102: 4.5, bgd_qs_log_TestUser_102: '9002',
+  }, [['102', '9', { 'data-qs-server-rating': '0', 'data-qs-local-written': '9' }]]);
+  await rig.settle();
+
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_102'), 4.5, 'unknown server reading: kept');
+});
+
+test('a zero card does not retire a capture with no site log', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_105: 4.5, // seeded from the server: no site log to judge
+  }, [['105', '0']]);
+  await rig.settle();
+
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_105'), 4.5, 'seeded capture kept');
+});
+
+test('a rating page with another active filter is not treated as the whole bin', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001',
+  }, [['102', '9']], { pathname: '/u/TestUser/games/played/rating:9/platform:1/' });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_101'), 4.5, 'narrowed page: kept');
+});
+
+test('a path-style pager marks the page as partial', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001',
+  }, [['102', '9']], { pager: '/u/TestUser/games/played/rating:9/page/2' });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_101'), 4.5, 'other pages may hold it: kept');
 });
 
 test('a paginated rating page retires nothing it cannot see', async () => {
@@ -525,4 +564,81 @@ test('a rating filter the all-games view ignores retires nothing', async () => {
   await rig.settle();
 
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_101'), 4.5, 'the all-games view is not one bin');
+});
+
+/* ------------------------------------------------------------------ *
+ * 6. Tombstones must not block the own server seed
+ * ------------------------------------------------------------------ */
+
+test('a tombstone does not block the own server seed', async () => {
+  const rig = bootCollection({ bgd_qs_stars_TestUser_101: null }, [['102', '9']]);
+  await rig.settle();
+
+  assert.ok(rig.chrome.runtime._send.some(m => m.type === 'qs2_getProfileRatings'),
+    'a null tombstone is not local data: the seed still runs');
+});
+
+test('a live local quarter still blocks the own server seed', async () => {
+  const rig = bootCollection({ bgd_qs_stars_TestUser_101: 3 }, [['102', '9']]);
+  await rig.settle();
+
+  assert.equal(rig.chrome.runtime._send.some(m => m.type === 'qs2_getProfileRatings'), false,
+    'local ratings already exist: nothing to seed');
+});
+
+/* ------------------------------------------------------------------ *
+ * 7. The auth observer follows the body without keeping the old one
+ * ------------------------------------------------------------------ */
+
+test('a Turbo body swap disconnects the auth observer from the old body', async () => {
+  const rig = createRig({ location: { hostname: 'test.local', pathname: '/', href: 'http://test.local/' } });
+  rig.boot(CLIENT_SRC, 'client.js');
+  await rig.settle();
+
+  const authObs = rig.observers.instances.find(o =>
+    o.options && Array.isArray(o.options.attributeFilter) && o.options.attributeFilter.indexOf('data-authenticated') >= 0);
+  assert.ok(authObs, 'auth observer armed on the body');
+  assert.equal(authObs.target, rig.doc.body);
+
+  const newBody = rig.doc.createElement('body');
+  rig.doc.documentElement.appendChild(newBody);
+  rig.doc.body = newBody;
+  rig.doc.fire('turbo:load');
+  await wait(10);
+
+  assert.equal(authObs.disconnectCount, 1, 'the detached body is released');
+  assert.equal(authObs.target, newBody, 'the observer follows the new body');
+});
+
+/* ------------------------------------------------------------------ *
+ * 8. The axis undo restores only what the module changed
+ * ------------------------------------------------------------------ */
+
+test('the axis undo leaves the site inline styles alone', async () => {
+  const rig = createRig({ location: { hostname: 'test.local', pathname: '/', href: 'http://test.local/' } });
+  rig.boot(HIST_SRC, 'histogram.js');
+
+  const parent = rig.doc.createElement('div');
+  parent.style.display = 'flex';
+  parent.style.flexDirection = 'column';
+  parent.style.justifyContent = 'center';
+  parent.__qsCentred = true;
+  const axisRow = rig.doc.createElement('div');
+  axisRow.style.position = 'relative';
+  axisRow.style.marginTop = '4px';
+  const orig = rig.doc.createElement('div');
+  orig.className = 'subtitle-text';
+  axisRow.appendChild(orig);
+  axisRow.__qsNativeAxis = true;
+  axisRow.__qsOriginalAxis = [orig];
+  parent.appendChild(axisRow);
+
+  rig.windowObj.__bgdQSHistogram.restoreAxis(axisRow);
+
+  assert.equal(axisRow.style.position, 'relative', 'site position kept');
+  assert.equal(axisRow.style.marginTop, '4px', 'site margin kept');
+  assert.equal(parent.style.display, 'flex', 'site display kept');
+  assert.equal(parent.style.flexDirection, 'column', 'site direction kept');
+  assert.equal(parent.style.justifyContent, 'center', 'site justification kept');
+  assert.equal(axisRow.__qsNativeAxis, undefined, 'the module marker is dropped');
 });

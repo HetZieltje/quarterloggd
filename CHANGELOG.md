@@ -2,6 +2,17 @@
 
 ### Changed
 
+- (2.8.111) The stale-capture reconcile now treats a rating page as the whole bin
+  only when the path carries nothing but the status tab, an optional sort pair and
+  the rating segment, so an active platform, year or genre filter no longer retires
+  the captures it excluded, and a path-style pager link counts as another page. A
+  game missing from one rating page is only retired after a rendered card shows a
+  zero site rating, and a saved zero that predates our own submit is treated as
+  unknown, so a moved or just-made rating survives. The foreign histogram subtracts
+  the fetched per-half-bin totals once before placing exact quarters, the axis undo
+  no longer wipes the site's own inline styles, the auth observer disconnects before
+  re-observing a new body, a leftover tombstone no longer blocks the own server
+  seed, and page-chosen bridge ids are capped.
 - (2.8.110) Deleting a game on the website now evicts its captured rating so the
   personal ratings histogram stops counting it. A card that shows no rating, or a
   complete rating page that no longer lists a game, retires the stale local capture
