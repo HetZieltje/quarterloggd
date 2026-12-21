@@ -227,10 +227,36 @@
     return d + (d === 1 ? ' day ago' : ' days ago');
   }
 
+  // A device row's account name. Newer worker builds send username explicitly
+  // and use name for the computer; older ones put the username in name.
+  function deviceUsername(device) {
+    if (!device) return null;
+    if (typeof device.username === 'string' && device.username) return device.username;
+    if (device.computerName === undefined && typeof device.name === 'string' && device.name) return device.name;
+    return null;
+  }
+
+  // Only storage the popup renders refreshes it. Debug logging writes
+  // bgd_qs2_debuglog every 250 ms while verbose debug is on; reacting to that
+  // would refresh, and sign server requests, in a loop.
+  var WATCHED_STORAGE_KEYS = ['bgd_qs2_settings', 'bgd_qs2_pending_challenge', 'bgd_qs2_active_account', 'bgd_qs2_active_scope', 'bgd_qs2_session'];
+  function isWatchedStorageKey(key) {
+    if (WATCHED_STORAGE_KEYS.indexOf(key) >= 0) return true;
+    return key.indexOf('bgd_qs2_dev_') === 0;
+  }
+  function hasWatchedStorageChange(changes) {
+    var keys = Object.keys(changes || {});
+    for (var i = 0; i < keys.length; i++) if (isWatchedStorageKey(keys[i])) return true;
+    return false;
+  }
+
   function boundUser() {
     var status = state.status || {};
     if (status.device && status.device.username) return status.device.username;
-    if (status.devices && status.devices.length && status.devices[0].name) return status.devices[0].name;
+    if (status.devices && status.devices.length) {
+      var first = deviceUsername(status.devices[0]);
+      if (first) return first;
+    }
     // Legacy/hybrid worker that only reports the documented boundUser field.
     if (typeof status.boundUser === 'string' && status.boundUser) return status.boundUser;
     return null;
@@ -262,10 +288,7 @@
     var devices = status && Array.isArray(status.devices) ? status.devices : [];
     for (var i = 0; i < devices.length; i++) {
       var device = devices[i] || {};
-      if (device.account === account) {
-        return typeof device.username === 'string' && device.username ? device.username
-          : (typeof device.name === 'string' && device.name ? device.name : null);
-      }
+      if (device.account === account) return deviceUsername(device);
     }
     return null;
   }
@@ -326,8 +349,7 @@
       var account = device && typeof device.account === 'string' ? device.account : '';
       if (!account || seen[account]) return;
       seen[account] = true;
-      var display = (typeof device.username === 'string' && device.username ? device.username
-        : (typeof device.name === 'string' && device.name ? device.name : account));
+      var display = deviceUsername(device) || account;
       if (exclude && (display === exclude || account === exclude)) return;
       out.push({ name: display, lastUpdated: lastUpdatedForAccount(status, account, display) });
     });
@@ -676,6 +698,13 @@
   // One delete attempt at a time: a late tab answer must not repaint over a
   // newer attempt, and the timeout only re-enables the button once.
   var deleteGen = 0;
+  // Content-script codes for the delete-list action: the user gets a plain
+  // sentence and the code never prints.
+  function deleteListErrorText(code) {
+    var c = String(code || '');
+    if (c === 'form_not_found' || c === 'missing_slug') return 'The list could not be found. Delete it from its edit page.';
+    return 'The list could not be deleted. Delete it on the edit page.';
+  }
   function deleteCodeList(slug, username) {
     if (!slug) return;
     var my = ++deleteGen;
@@ -708,7 +737,7 @@
       try {
         chrome.tabs.sendMessage(tab.id, { type: 'bgd_qs_delete_list', slug: slug, username: username }, function (res) {
           if (chrome.runtime.lastError) { finish(false); return; }
-          finish(res && res.ok, res && res.error);
+          finish(res && res.ok, res && res.error ? deleteListErrorText(res.error) : '');
         });
       } catch (_) { finish(false); }
     });
@@ -947,6 +976,9 @@
       var statusGen = ++loadGen;
       guard(send({ type: 'qs2_getStatus' }).then(function (st) {
         if (statusGen !== loadGen) return; // a newer refresh owns the state
+        // The user may have clicked Local while this read was in flight: do
+        // not reopen the wizard or start a verify run against that choice.
+        if (state.settings.storageMode !== 'sync' || !state.wizardOpen) return;
         if (st && st.ok) state.status = st.status || st;
         adoptPending();
         showWizard();
@@ -954,6 +986,7 @@
       return;
     }
     if (mode === 'local') {
+      loadGen++; // drop any in-flight Cloud continuation
       // An explicit Local click paints the Local surface before the settings
       // round-trip. It deliberately does NOT discard the stored challenge: the
       // code lives in the service worker until it verifies, expires, or is
@@ -992,6 +1025,8 @@
       return;
     }
     els.start.disabled = true;
+    // A status refresh already in flight must not clear this fresh challenge.
+    loadGen++;
     guard(send({ type: 'qs2_startChallenge', username: username }).then(function (response) {
       els.start.disabled = false;
       if (!response.ok) {
@@ -1262,7 +1297,7 @@
     var pendingRefresh = null;
     if (chrome.storage && chrome.storage.onChanged) {
       chrome.storage.onChanged.addListener(function (changes, areaName) {
-        if (areaName !== 'local' || !changes || !Object.keys(changes).length) return;
+        if (areaName !== 'local' || !hasWatchedStorageChange(changes)) return;
         if (pendingRefresh) clearTimeout(pendingRefresh);
         pendingRefresh = setTimeout(function () { pendingRefresh = null; loadAll(); }, 150);
       });

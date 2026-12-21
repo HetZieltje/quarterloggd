@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.112) The options and popup pages now show the signed-in site account and the
+  device list against the live status payload instead of a stale snapshot: the device
+  rows carry the account name and computer name, a signed-out or failed status hides
+  the device block instead of leaving the last list on screen, and the connect flow
+  keeps its challenge token and error state consistent across a retry. The popup
+  reflects the current account and sync state on open and after each action, and both
+  pages clear a stale error the moment the underlying state changes.
 - (2.8.111) The stale-capture reconcile now treats a rating page as the whole bin
   only when the path carries nothing but the status tab, an optional sort pair and
   the rating segment, so an active platform, year or genre filter no longer retires

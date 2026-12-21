@@ -29,6 +29,7 @@ const ERRORS_SRC = script('options/error-copy.js');
 
 const flush = dom.flush;
 const callsOf = dom.callsOfType;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Messages are built in the vm realm, so their prototypes differ from the
 // host's; compare through a JSON round-trip instead of deepStrictEqual.
@@ -210,7 +211,8 @@ function bootOptions(opts) {
     }
   };
   const made = dom.createDocument(optionsSpec());
-  const chrome = dom.createFakeChrome({ handler: handler, manifestVersion: '2.0.0' });
+  const chrome = dom.createFakeChrome(Object.assign(
+    { handler: handler, manifestVersion: '2.0.0' }, o.chromeOptions || {}));
   const page = dom.bootPage(Object.assign({
     document: made.document,
     chrome: chrome,
@@ -1677,4 +1679,265 @@ test('shared error copy: server and proof-of-work codes have plain options copy'
     assert.equal(typeof ex[1], 'string', code + ' has a next step');
     assert.ok(ex[1].length > 0, code + ' next step is not empty');
   }
+});
+
+/* ----------------------------------------- options/popup: batch, storage, rows */
+
+test('options bulk remove reports one failed account and re-enables both bulk buttons', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        boundUser: 'Alice',
+        accountsWithData: [
+          { account: 'Alice', name: 'Alice', ratings: 2, queued: 0, bound: true },
+          { account: 'Bob', name: 'Bob', ratings: 1, queued: 0, bound: false },
+        ],
+      }),
+    },
+    bootOptions: { confirm: function () { return true; } },
+    override: function (msg) {
+      if (msg.type === 'qs2_forgetScope' && msg.account === 'Bob') return { ok: false, error: 'not_bound' };
+      return undefined;
+    },
+  });
+  await flush();
+  const remove = ctx.els['delete-all-accounts'];
+  remove.click();
+  assert.equal(remove.disabled, true);
+  assert.equal(ctx.els['delete-cloud'].disabled, true);
+  await flush();
+  assert.equal(remove.disabled, false);
+  assert.equal(ctx.els['delete-cloud'].disabled, false);
+  // One failed account still settles the batch, and the failure reads as words.
+  assert.match(ctx.els['attention'].textContent, /not set up for sync/i);
+  assert.doesNotMatch(ctx.els['attention'].textContent, /not_bound/);
+});
+
+test('options bulk cloud delete reports a failure and keeps the buttons usable', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        boundUser: 'Alice',
+        accountsWithData: [
+          { account: 'Alice', name: 'Alice', ratings: 2, queued: 0, bound: true },
+          { account: 'Bob', name: 'Bob', ratings: 1, queued: 0, bound: false },
+        ],
+      }),
+    },
+    bootOptions: { confirm: function () { return true; } },
+    override: function (msg) {
+      if (msg.type === 'qs2_deleteCloudAccount' && msg.account === 'Bob') {
+        return { ok: false, error: 'delete_account_failed' };
+      }
+      return undefined;
+    },
+  });
+  await flush();
+  const del = ctx.els['delete-cloud'];
+  assert.equal(del.classList.contains('hidden'), false);
+  del.click();
+  assert.equal(del.disabled, true);
+  assert.equal(ctx.els['delete-all-accounts'].disabled, true);
+  await flush();
+  assert.equal(del.disabled, false);
+  assert.equal(ctx.els['delete-all-accounts'].disabled, false);
+  assert.match(ctx.els['attention'].textContent, /could not be deleted from the server/);
+  assert.doesNotMatch(ctx.els['attention'].textContent, /delete_account_failed/);
+});
+
+test('options device rows show the saved computer name and a resolved account label', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        boundUser: 'Alice X',
+        device: { account: 'Alice%20X', username: 'Alice X', deviceId: 'd1' },
+        devices: [{ deviceId: 'd1', account: 'Alice%20X', username: 'Alice X', computerName: 'Work laptop', current: true }],
+        serverDevices: [{ deviceId: 'srv1', account: 'Alice%20X', name: 'Home PC', lastSeenAt: 10 }],
+        serverLookup: 'ok',
+      }),
+    },
+  });
+  await flush();
+  const list = ctx.els['device-list'];
+  // The name box holds the saved computer name, never the account username.
+  assert.equal(list.querySelector('.device-name-input').value, 'Work laptop');
+  // The server row's name is the machine heading; the account reads as a name.
+  assert.match(list.textContent, /Home PC/);
+  assert.match(list.textContent, /Alice X/);
+  assert.doesNotMatch(list.textContent, /Alice%20X/);
+});
+
+test('options ignores debug-log storage changes but refreshes for watched keys', async function () {
+  const ctx = bootOptions({});
+  await flush();
+  const statusCalls = callsOf(ctx.chrome, 'qs2_getStatus').length;
+  ctx.chrome.storage.local.set({ bgd_qs2_debuglog: [{ t: 1, ev: 'tick' }] });
+  await wait(220);
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, statusCalls,
+    'debug log writes must not refresh the page');
+  ctx.chrome.storage.local.set({ bgd_qs2_settings: { storageMode: 'local' } });
+  await wait(220);
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, statusCalls + 1);
+});
+
+test('popup ignores debug-log storage changes but refreshes for watched keys', async function () {
+  const ctx = bootPopup({});
+  await flush();
+  const statusCalls = callsOf(ctx.chrome, 'qs2_getStatus').length;
+  ctx.chrome.storage.local.set({ bgd_qs2_debuglog: [{ t: 1, ev: 'tick' }] });
+  await wait(220);
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, statusCalls,
+    'debug log writes must not refresh the popup');
+  ctx.chrome.storage.local.set({ bgd_qs2_settings: { storageMode: 'local' } });
+  await wait(220);
+  await flush();
+  assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, statusCalls + 1);
+});
+
+test('options Check sync status keeps the other computers in the list', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        boundUser: 'Alice',
+        device: { account: 'Alice', username: 'Alice', deviceId: 'd1' },
+        devices: [{ deviceId: 'd1', account: 'Alice', username: 'Alice', current: true }],
+        serverDevices: [{ deviceId: 'srv1', account: 'Alice', name: 'Home PC', lastSeenAt: 5 }],
+        serverLookup: 'ok',
+      }),
+    },
+  });
+  await flush();
+  assert.match(ctx.els['device-list'].textContent, /Home PC/);
+  // A check-sync reply carries no server device list; the list must survive it.
+  ctx.fixtures.statusResponse = {
+    ok: true,
+    status: baseStatus({
+      boundUser: 'Alice',
+      devices: [{ deviceId: 'd1', account: 'Alice', username: 'Alice', current: true }],
+    }),
+  };
+  ctx.els['refresh-status'].click();
+  await flush();
+  assert.match(ctx.els['device-list'].textContent, /Home PC/);
+});
+
+test('options server lookup notes never print raw codes', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        serverDevices: [],
+        serverLookup: 'ok',
+        serverLookupErrors: ['Alice: invalid_signature', 'Bob: http_503'],
+      }),
+    },
+  });
+  await flush();
+  const text = ctx.els['device-list'].textContent;
+  assert.match(text, /no longer recognises this computer/);
+  assert.match(text, /temporarily unavailable/);
+  assert.doesNotMatch(text, /invalid_signature|http_503/);
+});
+
+test('options username prefill reads a Backloggd tab, not the options tab', async function () {
+  const ctx = bootOptions({
+    chromeOptions: { tabsQueryResult: [{ id: 7 }], tabsSendMessageResult: { username: 'Zed' } },
+  });
+  await flush();
+  assert.equal(ctx.els['username-input'].value, 'Zed');
+  assertDeep(ctx.chrome._calls.tabsQuery[0].url,
+    ['https://backloggd.com/*', 'https://www.backloggd.com/*']);
+  assert.equal(ctx.chrome._calls.tabsSendMessage[0].tabId, 7);
+});
+
+test('options start challenge keeps the retry wait for a rate limit', async function () {
+  const ctx = bootOptions({
+    fixtures: { startResponse: { ok: false, error: 'rate_limited', retryAfterSeconds: 120 } },
+  });
+  await flush();
+  ctx.els['username-input'].value = 'Alice';
+  ctx.els['start-challenge'].click();
+  await flush();
+  assert.match(ctx.els['connect-result'].textContent, /about 2 minutes/);
+  assert.doesNotMatch(ctx.els['connect-result'].textContent, /rate_limited/);
+});
+
+test('popup delete-list failure shows plain text, not the content code', async function () {
+  const ctx = bootPopup({
+    fixtures: { verify: { ok: false, error: 'token_not_found' } },
+    chromeOptions: {
+      tabsQueryResult: [{ id: 5 }],
+      tabsSendMessageResult: { ok: false, error: 'form_not_found' },
+    },
+  });
+  await drivePopupToTokenFailure(ctx);
+  ctx.fixtures.verify = { ok: true, username: 'Alice' };
+  ctx.fixtures.status = popupConnectedStatus('Alice');
+  ctx.els['pp-retry'].click();
+  await flush(24);
+  assert.equal(ctx.els['pp-cleanup-delete'].classList.contains('hidden'), false);
+  ctx.els['pp-cleanup-delete'].click();
+  await flush();
+  assert.equal(ctx.els['pp-cleanup-text'].textContent, 'The list could not be found. Delete it from its edit page.');
+  assert.doesNotMatch(ctx.els['pp-cleanup-text'].textContent, /form_not_found/);
+});
+
+test('options account rows use the resolved username and match the badge without case', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      settings: baseSettings({ storageMode: 'sync' }),
+      status: baseStatus({
+        boundUser: 'Alice',
+        accountsWithData: [{ account: 'alice', name: 'Alice', ratings: 1, queued: 0, bound: true }],
+      }),
+    },
+  });
+  await flush();
+  const row = ctx.els['account-list'].querySelector('.acct-row');
+  assert.ok(row.querySelector('.device-badge'), 'the signed-in row carries its badge');
+  assert.match(row.textContent, /Alice/);
+  assert.doesNotMatch(row.textContent, /alice/);
+});
+
+test('options keeps the open export picker selection across storage changes', async function () {
+  const ctx = bootOptions({
+    fixtures: {
+      exportScopes: [
+        { account: 'Alice', count: 1, usernameHint: 'Alice' },
+        { account: 'Bob', count: 1, usernameHint: 'Bob' },
+      ],
+    },
+  });
+  await flush();
+  ctx.els['export-button'].click();
+  await flush();
+  const boxes = pickerBoxes(ctx.els['export-accounts-rows']);
+  boxes[1].checked = false;
+  boxes[1].fire('change');
+  ctx.chrome.storage.local.set({ bgd_qs2_settings: { storageMode: 'local' } });
+  await wait(220);
+  await flush();
+  const after = pickerBoxes(ctx.els['export-accounts-rows']);
+  assert.equal(after.length, 2);
+  assert.equal(after[1], boxes[1], 'the open picker was not rebuilt');
+  assert.equal(after[1].checked, false);
+});
+
+test('popup Cloud then Local does not reopen the wizard or start a check', async function () {
+  const ctx = bootPopup({});
+  await flush();
+  ctx.els['pp-mode-cloud'].click();
+  ctx.els['pp-mode-local'].click();
+  await flush(24);
+  assert.equal(ctx.els['pp-wizard'].classList.contains('hidden'), true);
+  assert.equal(ctx.els['pp-main'].classList.contains('hidden'), false);
+  assert.equal(callsOf(ctx.chrome, 'qs2_verify').length, 0);
+  assert.equal(ctx.els['pp-mode-local'].classList.contains('on'), true);
 });

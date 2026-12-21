@@ -391,6 +391,16 @@ test('runBio: pow begin says token_not_found -> that verdict surfaces', async fu
   assert.deepEqual(res, { ok: false, error: 'token_not_found' });
 });
 
+test('friendlyError sends bio users to the profile text when rate limited', function () {
+  const bio = Flow.friendlyError('rate_limited', 60, { carrier: 'bio', hasToken: true });
+  assert.match(bio, /profile text/);
+  assert.match(bio, /Check profile text/);
+  assert.doesNotMatch(bio, /list title/);
+  const list = Flow.friendlyError('rate_limited', 60, { carrier: 'list', hasToken: true });
+  assert.match(list, /list title/);
+  assert.doesNotMatch(list, /profile text/);
+});
+
 // Wire the suite into the shared runner (run.js) too.
 if (require.main === module) {
   harness.run();

@@ -68,7 +68,13 @@
     if (code === 'verify_failed') return 'The check could not finish. Check your connection, then try again.';
     if (code === 'rate_limited') {
       var mins = retryAfterSeconds > 0 ? Math.max(1, Math.round(retryAfterSeconds / 60)) : null;
-      return 'The server is limiting new codes right now' + (mins ? '. Try again in about ' + mins + ' minutes.' : '. Try again in a moment.') + (o.hasToken ? ' Your code is still valid: use it as the list title, then check.' : '');
+      var stillValid = '';
+      if (o.hasToken) {
+        stillValid = o.carrier === 'bio'
+          ? ' Your code is still valid in your profile text: press Check profile text.'
+          : ' Your code is still valid: use it as the list title, then check.';
+      }
+      return 'The server is limiting new codes right now' + (mins ? '. Try again in about ' + mins + ' minutes.' : '. Try again in a moment.') + stillValid;
     }
     if (code === 'device_rate_limited' || code === 'too_many_reads' || code === 'too_many_usernames' || code === 'batch_too_large') {
       var wait = retryAfterSeconds > 0 ? ' Try again in about ' + (Math.max(1, Math.round(retryAfterSeconds / 60))) + ' minutes.' : ' Try again in a moment.';
