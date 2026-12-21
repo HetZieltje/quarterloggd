@@ -194,11 +194,13 @@ request.
   clamped; revocation), **identity correctness** (challenge binding, rename handling) and
   **abuse resistance** (rate limits, validation, no bulk endpoints) - not confidentiality.
 - The server must NEVER store: Backloggd cookies or passwords, tokens after use (used
-  challenge rows are purged by the daily cron after 24 h; on account deletion pending
-  challenges are purged immediately for both `username_key` and `lower(username)`, along
-  with all nonces), fetched page content, or log ids. IPs appear in short-lived hourly
-  rate-limit buckets and in `verify_challenges.created_ip` (retained while pending and for
-  up to 24 h after use until the daily cron purges the row).
+  challenge rows are purged by the daily cron's expiry delete, since a used row always
+  expires within 15 min of issuance and no separate used-at purge exists; on account
+  deletion pending challenges are purged immediately for both `username_key` and
+  `lower(username)`, along with all nonces), fetched page content, or log ids. IPs appear
+  in short-lived hourly rate-limit buckets and in `verify_challenges.created_ip`
+  (retained while pending and for up to 15 min after use until the expiry delete purges
+  the row).
   Lookup (viewer, target-username) pairs are never logged beyond the rate-limit window.
 - Nightly encrypted `d1 export`: the encryption key lives in a separate secret from the
   Worker's runtime secrets and is documented as such (backup custody).
@@ -297,7 +299,7 @@ Migration (runs once, on first sync-mode enable, after the account is resolved):
       token           TEXT PRIMARY KEY,
       username_key    TEXT NOT NULL,
       pubkey_jwk      TEXT NOT NULL,
-      created_ip      TEXT,                    -- kept while pending + up to 24 h after use
+      created_ip      TEXT,                    -- kept while pending + up to 15 min after use
       created_at      INTEGER NOT NULL,
       expires_at      INTEGER NOT NULL,
       used_at         INTEGER,
@@ -476,8 +478,10 @@ included.
 
 - `server/`: wrangler config, `src/` (router, auth middleware, handlers, profile
   fetcher), `migrations/` numbered SQL files.
-- D1 primary; rate-limit counters in D1. Cron trigger purges expired challenges, used
-  challenge rows (> 24 h), and nonces (> 15 min) daily.
+- D1 primary; rate-limit counters in D1. Cron trigger purges expired challenges,
+  tombstones past the 90-day retention, nonces (> 15 min) and stale rate-limit windows
+  daily. A used challenge row always expires within 15 min of issuance, so the expiry
+  delete covers it; there is no separate used-at purge.
 - Environments: local (`wrangler dev`), staging, production; secrets via `wrangler
   secret`; backup encryption key held separately (5.3).
 - Observability: structured logs without usernames where avoidable; read-volume anomaly

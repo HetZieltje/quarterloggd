@@ -26,8 +26,8 @@ QS_BACKLOGGD_BASE_URL = "https://backloggd.com"
 # by CORS (backloggd.com is always allowed).
 # QS_CORS_ORIGINS = "chrome-extension://<id>"
 
-# Daily cron stub (section 9): purges expired challenges, used challenge rows
-# older than 24 h, nonces older than 15 min, and stale rate-limit windows.
+# Daily cron stub (section 9): purges expired challenges, tombstones past the
+# 90-day retention, nonces older than 15 min, and stale rate-limit windows.
 [triggers]
 crons = ["0 3 * * *"]
 
