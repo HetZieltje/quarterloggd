@@ -86,9 +86,11 @@ function optionsSpec() {
     'import-result': Object.assign({}, hidden),
     'backup-result': Object.assign({}, hidden),
     'account-list': {},
+    'account-result': Object.assign({}, hidden),
     'account-data-list': { tag: 'ul' },
     'delete-all-data': { tag: 'button' },
     'delete-all-local': { tag: 'button' },
+    'delete-all-accounts': { tag: 'button' },
     'delete-cloud': { tag: 'button' },
     'delete-result': Object.assign({}, hidden),
     'scope-list': { tag: 'ul' },
@@ -381,7 +383,7 @@ test('options boot renders a connected account, attention line and key warning',
   assert.ok(nameInput, 'the current computer name is typeable in place');
   assert.equal(nameInput.getAttribute('placeholder'), 'Name this computer');
   assert.equal(nameInput.value, '');
-  assert.match(els['device-list'].textContent, /syncing Alice/);
+  assert.equal(els['device-list'].querySelector('.device-acct').textContent, 'Alice');
   assert.equal(els['device-list'].querySelectorAll('button').length, 1);
   assert.equal(els['device-list'].querySelectorAll('button')[0].textContent, 'Remove');
 });
@@ -979,10 +981,10 @@ test('options account rows: Remove this account drops the account here without a
   assert.equal(rows.length, 2);
   const aliceBtns = rows[0].querySelectorAll('button');
   const bobBtns = rows[1].querySelectorAll('button');
-  assert.equal(aliceBtns.length, 2);
+  assert.equal(aliceBtns.length, 4);
   assert.equal(aliceBtns[0].textContent, 'Remove ratings');
   assert.equal(aliceBtns[1].textContent, 'Remove this account');
-  assert.equal(bobBtns.length, 2);
+  assert.equal(bobBtns.length, 4);
   assert.equal(bobBtns[1].textContent, 'Remove this account');
   assert.match(rows[0].textContent, /3 ratings · syncing/);
   assert.match(rows[1].textContent, /1 ratings · not syncing/);
@@ -1030,9 +1032,9 @@ test('options account rows: Remove this account drops an unbound account from th
   assert.equal(rows.length, 2);
   const aliceBtns = rows[0].querySelectorAll('button');
   const bobBtns = rows[1].querySelectorAll('button');
-  // Both rows carry Remove ratings + Remove this account in the rebuilt page.
-  assert.equal(aliceBtns.length, 2);
-  assert.equal(bobBtns.length, 2);
+  // Both rows carry the full action matrix, with Remove this account second.
+  assert.equal(aliceBtns.length, 4);
+  assert.equal(bobBtns.length, 4);
   assert.equal(bobBtns[1].textContent, 'Remove this account');
   assert.match(rows[1].textContent, /0 ratings · not syncing/);
   bobBtns[1].click();
@@ -1165,8 +1167,8 @@ test('options per-account and global delete rows send the right messages', async
   del.click();
   await flush();
   assertDeep(callsOf(ctx.chrome, 'qs2_deleteAccountRatings').map((m) => m.account), ['Alice']);
-  assert.equal(els['backup-result'].textContent, 'Removed ratings for Alice from this computer.');
-  assert.equal(els['backup-result'].textContent, 'Removed ratings for Alice from this computer.');
+  assert.equal(els['account-result'].textContent, 'Removed ratings for Alice from this computer.');
+  assert.equal(els['account-result'].textContent, 'Removed ratings for Alice from this computer.');
 
   els['delete-all-local'].click();
   await flush();

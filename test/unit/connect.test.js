@@ -301,7 +301,10 @@ test('retryable begin failures exhaust the attempt cap and fail loudly', async f
   for (const error of ['anubis_blocked', 'retry_later', 'http_503']) {
     const timers = createFakeTimers();
     const { deps, calls } = makeDeps({
-      powBegin: async function () { return { ok: false, error: error, retryAfterMs: 5000 }; },
+      powBegin: async function (token, carrier) {
+        calls.powBegin.push({ token: token, carrier: carrier });
+        return { ok: false, error: error, retryAfterMs: 5000 };
+      },
     });
     const connect = QS2Connect.createConnect(Object.assign({
       setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,

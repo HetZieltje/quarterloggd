@@ -853,9 +853,11 @@ test('F2#17/E1/E2/E3/E5/E6: reuse agrees -> reuse; every guard failure mints fre
     const d = await rig.store.pickReuseDevice('Alice', 'http://localhost:8787');
     assert.deepEqual([d.reuse, d.reason], [false, 'no_device']);
   }
-  { // Server mismatch.
+  { // Server mismatch. The device must stay usable (an allowlisted origin) for
+    // the mismatch branch to be reached; a foreign origin is now rejected
+    // earlier as no_device by isUsableDeviceRecord's allowlist check.
     const rig = createRig();
-    await seedReusable(rig, { serverUrl: 'https://other.example' });
+    await seedReusable(rig, { serverUrl: 'http://127.0.0.1:9999' });
     const d = await rig.store.pickReuseDevice('Alice', 'http://localhost:8787');
     assert.deepEqual([d.reuse, d.reason], [false, 'server_mismatch']);
   }
