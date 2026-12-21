@@ -3238,15 +3238,21 @@
       const intent = pending;
       const iv = intent ? validStoredStars(intent.value) : null; // never trust raw storage
       let value = N / 2;
+      // True when the request is an EXACT quarter, even one that lands on the
+      // half-star landmark (4.5): a site-rendered half value can neither prove
+      // nor disprove it, so the bin fallback below may not keep it visible.
+      let exact = false;
       const usable = pendingUsable;
       if (urlQs != null) {
         // v1.13.6: the URL is authoritative; a stale same-bin intent must not
         // override it (a fresh picker choice already synced the URL).
         value = urlQs;
+        exact = true;
         clearFilterIntent();
         setAppliedFilter(location.pathname + location.search, urlQs);
       } else if (usable) {
         value = iv;
+        exact = true;
         clearFilterIntent();
         // v1.13.6: sync the address bar FIRST, then record the applied value
         // under the URL the user actually sees.
@@ -3258,13 +3264,13 @@
         setAppliedFilter(location.pathname + location.search, iv);
       } else {
         const applied = readAppliedFilter();
-        if (applied != null) value = applied;
+        if (applied != null) { value = applied; exact = true; }
         else {
           const lastQ = recallLastQuarter(N);
-          if (lastQ != null) value = lastQ;
+          if (lastQ != null) { value = lastQ; exact = true; }
         }
       }
-      filterIntended = { N, value };
+      filterIntended = { N, value, exact };
       if (Math.abs(value * 2 - N) > 1e-9) rememberLastQuarter(N, value);
       else forgetLastQuarter(N); // half-star choice: retire any stale quarter
     }
@@ -3275,7 +3281,7 @@
     // the filter 0.75 -> 0.5, the 0.75 stuck and re-took the page).
     if (urlQs == null && !pendingUsable && Math.abs(intended * 2 - N) <= 1e-9) {
       const lastQ2 = recallLastQuarter(N);
-      if (lastQ2 != null) { intended = lastQ2; filterIntended = { N, value: lastQ2 }; }
+      if (lastQ2 != null) { intended = lastQ2; filterIntended = { N, value: lastQ2, exact: true }; }
     }
     // A sort change navigates without ?qs, so a surviving quarter intent must
     // re-assert itself in the address bar (and the filter widget, seeded from
@@ -3312,12 +3318,15 @@
           hide = false;
         } else if (gid != null && filterBinFallback.has(gid)) {
           // Server-derived value (no exact quarter known for this game). The
-          // site floors its render to a half-star bin, so compare at BIN level
-          // even under a quarter intent: exact comparison would hide a game
-          // whose true quarter matches the intent but whose floor lands in
-          // another bin (3.75 intent against a 3.5 render). docs/preview-
-          // injection.md documents this branch as bin comparison.
-          hide = Math.floor(v * 2) !== Math.floor(intended * 2);
+          // site floors its render to a half-star bin, so a HALF filter is
+          // compared at bin level: exact comparison would hide a game whose
+          // true quarter matches the intent but whose floor lands in another
+          // bin (3.75 intent against a 3.5 render). Under a QUARTER filter the
+          // bin proves nothing about the quarter, so a foreign page keeps only
+          // games whose exact value is known to match.
+          hide = foreignFilter && filterIntended && filterIntended.exact
+            ? true
+            : Math.floor(v * 2) !== Math.floor(intended * 2);
         } else {
           // v1.9.3: hide only on a PROVEN mismatch. An unknown value (unparseable
           // markup, unrated) stays visible, so a markup change cannot blank the page.
@@ -3693,8 +3702,9 @@
   // A rating deleted on the site itself is never delivered as a storage change,
   // so its capture would stay local (and keep counting in the histogram)
   // forever. The site's own renders are the evidence: a card the site rendered
-  // with no rating. Absence from a filtered listing is not evidence, because a
-  // rating that moved to another bin is absent from the old one too.
+  // with no rating, or a game the COMPLETE collection no longer lists. Absence
+  // from a filtered listing alone is not evidence, because a rating that moved
+  // to another bin is absent from the old one too.
   let captureReconcileKey = '';
   // True when this list links to another page of itself: the visible cards are
   // then only a slice and absence proves nothing.
@@ -3702,6 +3712,16 @@
     let here;
     try { here = new URL(location.href); } catch (_) { return true; }
     const herePage = here.searchParams.get('page') || '1';
+    // The collection's lazy turbo-frame is the pager the site actually uses;
+    // nav.pagy is only the old shape. A frame pointing at another page means
+    // the rendered cards are a slice.
+    const frame = document.querySelector('turbo-frame#games_pagination[src]');
+    if (frame) {
+      try {
+        const u = new URL(frame.getAttribute('src'), here.href);
+        if ((u.searchParams.get('page') || '1') !== herePage) return true;
+      } catch (_) { return true; } // unreadable src: assume another page
+    }
     return [...document.querySelectorAll('nav.pagy a[href], .pagination a[href]')].some(a => {
       try {
         const u = new URL(a.getAttribute('href') || '', here.href);
@@ -3749,6 +3769,70 @@
     const v = parseFloat(raw);
     if (!Number.isFinite(v)) return ours ? null : 0;
     return v > 0 ? v / 2 : 0;
+  }
+  // The complete card set of the current status list, or null when it cannot
+  // be shown complete. The site paginates the collection with the lazy
+  // turbo-frame above; its turbo_stream fragment is a plain same-origin read,
+  // so the remaining pages are fetched instead of waiting for the user to
+  // scroll them in. Only an UNFILTERED status list is read (a platform, year,
+  // genre or rating filter narrows the list, and absence would prove nothing),
+  // and the union must match the page's own "Showing N games" count.
+  function showingCount() {
+    const el = [...document.querySelectorAll('p.subtitle-text')]
+      .find(p => /Showing\s+\d+\s+games?/i.test(p.textContent || ''));
+    if (!el) return null;
+    const m = /Showing\s+(\d+)\s+games?/i.exec(el.textContent || '');
+    return m ? parseInt(m[1], 10) : null;
+  }
+  function cleanStatusList() {
+    const base = /^\/u\/[^/]+\/games\/(?:played|playing|backlog|wishlist)(?:\/(.*))?$/.exec(location.pathname);
+    if (!base) return false;
+    const segs = (base[1] || '').split('/').filter(Boolean);
+    for (let i = 0; i < segs.length; i++) {
+      if (segs[i] !== 'by') return false; // rating: or any other active filter
+      if (!segs[i + 1]) return false;
+      i++;
+    }
+    return true;
+  }
+  function nextPageSrc(root) {
+    const frame = root.querySelector('turbo-frame#games_pagination[src]');
+    if (!frame) return null;
+    try {
+      const u = new URL(frame.getAttribute('src'), location.href);
+      return u.origin === location.origin ? u.href : null;
+    } catch (_) { return null; }
+  }
+  function readCompleteList(cards, done) {
+    const total = showingCount();
+    if (total == null || !cleanStatusList()) { done(null); return; }
+    const seen = new Set(cards.map(c => c.gid));
+    let next = nextPageSrc(document);
+    let hops = 0;
+    const step = () => {
+      if (seen.size >= total) { done(seen.size === total ? seen : null); return; }
+      if (!next || hops >= 30) { done(null); return; }
+      hops++;
+      fetch(next, { credentials: 'same-origin' })
+        .then(r => r.ok ? r.text() : '')
+        .then(html => {
+          if (!html) { done(null); return; }
+          const doc = new DOMParser().parseFromString(html, 'text/html');
+          // The stream is a <turbo-stream action="append"> wrapping a
+          // <template>; its cards live in the template content.
+          const tpl = doc.querySelector('turbo-stream template');
+          const root = tpl ? tpl.content : doc;
+          [...root.querySelectorAll('.col-cus-user-games')].forEach(col => {
+            const card = col.querySelector('[game_id]');
+            const gid = card ? String(card.getAttribute('game_id')) : '';
+            if (/^\d+$/.test(gid)) seen.add(gid);
+          });
+          next = nextPageSrc(root) || nextPageSrc(doc);
+          step();
+        })
+        .catch(() => done(null));
+    };
+    step();
   }
   function reconcileStaleCaptures() {
     if (!collectionScope()) return;
@@ -3817,23 +3901,57 @@
             stale.set(gid, v);
           });
         }
-        if (!stale.size) return;
-        // Read-compare-remove: a submit landing between the read above and the
-        // removal owns the newer value and must not be deleted.
-        const ids = [...stale.keys()];
-        chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
-          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
-          if (accountKey() !== scope) return;
-          ids.forEach(gid => {
-            const s = state.get(gid);
-            if (s && s.busy) return;
-            const now = validStoredStars(again ? again[prefix + gid] : null);
-            if (now == null || now !== stale.get(gid)) return;
-            // The removal is the tombstone signal: the worker's onChanged
-            // handler queues 0 and pushes it, so a later pull cannot revive it.
-            storageRemove(prefix + gid);
+        const finish = () => {
+          if (!stale.size) return;
+          // Read-compare-remove: a submit landing between the read above and the
+          // removal owns the newer value and must not be deleted.
+          const ids = [...stale.keys()];
+          chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
+            if (accountKey() !== scope) return;
+            ids.forEach(gid => {
+              const s = state.get(gid);
+              if (s && s.busy) return;
+              const now = validStoredStars(again ? again[prefix + gid] : null);
+              if (now == null || now !== stale.get(gid)) return;
+              // The removal is the tombstone signal: the worker's onChanged
+              // handler queues 0 and pushes it, so a later pull cannot revive it.
+              storageRemove(prefix + gid);
+            });
           });
+        };
+        // The complete status list is membership evidence: a capture whose game
+        // is nowhere in the collection was deleted on the site (a rating that
+        // moved keeps its game listed). Every page is read first, so a slice
+        // never retires anything; the page count must add up exactly.
+        const present = new Set(cards.map(c => c.gid));
+        const absent = [];
+        Object.keys(items || {}).forEach(k => {
+          if (!k.startsWith(prefix)) return;
+          if (!scope && !/^bgd_qs_stars_\d+$/.test(k)) return; // harness legacy keys
+          const gid = k.slice(prefix.length);
+          if (!/^\d+$/.test(gid) || present.has(gid)) return;
+          if (validStoredStars(items[k]) == null) return;
+          // Only a capture the site itself produced: a seed or pull has no
+          // site log to judge.
+          if (items[logPrefix + gid] == null) return;
+          absent.push(gid);
         });
+        if (bin == null && absent.length) {
+          readCompleteList(cards, full => {
+            if (epoch !== interactionEpoch || accountKey() !== scope) return;
+            if (full) {
+              absent.forEach(gid => {
+                if (full.has(gid)) return;
+                const v = validStoredStars(items[prefix + gid]);
+                if (v != null) stale.set(gid, v);
+              });
+            }
+            finish();
+          });
+          return;
+        }
+        finish();
       });
     } catch (_) { captureReconcileKey = ''; }
   }

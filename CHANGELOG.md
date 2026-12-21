@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.116) The personal ratings histogram no longer counts a capture for a game the
+  complete collection no longer lists: the stale-capture reconcile now follows the
+  site's lazy pager pages and retires a site-log capture whose game is absent from the
+  whole status list, so the quarter columns match the filtered rating page. The game
+  page friends-rating strip resolves the page game from the rating radio name again, so
+  a friend's exact quarter rating renders as its quarter glyph instead of the site's
+  floored half star. A quarter filter on other people's pages now hides the games the
+  published map does not place in that exact quarter, while a half filter keeps its
+  bin comparison.
 - (2.8.115) The verify signature now binds the carrier and the claim flag on the
   client side too, matching the worker, so a captured verify cannot be replayed
   with either changed and the two-sided canonical ships together. The signed-in

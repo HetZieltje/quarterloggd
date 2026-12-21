@@ -578,6 +578,15 @@
   }
 
   function pageGameId(strict) {
+    // The game page's own rating widget names its radio group rating_<gameId>.
+    // The header/widget ids below no longer exist on the current game page
+    // markup, so without this the strict callers (friend plays, reviews)
+    // resolved no game at all and stayed native.
+    const radio = document.querySelector('.star-rating-game input.star-radio[name^="rating_"]');
+    if (radio) {
+      const m = /^rating_(\d{1,12})$/.exec(radio.getAttribute('name') || '');
+      if (m && GAME_ID_RE.test(m[1])) return m[1];
+    }
     // Prefer the page's own header/rating widget over the first [game_id] in
     // document order: a recommendation rail, activity card or ad slot above the
     // header would otherwise make the strip request/paint another game's map.
