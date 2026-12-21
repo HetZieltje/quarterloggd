@@ -64,6 +64,9 @@
     if (typeof value !== 'string' || !value) return false;
     let parsed = null;
     try { parsed = new URL(value); } catch (_) { return false; }
+    // A path (or query) would be prepended to every API path while the signed
+    // canonical carries only the origin, so no signed request could verify.
+    if (parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
     if (isLoopbackHost(parsed.hostname)) {
       return parsed.protocol === 'https:' || parsed.protocol === 'http:';
     }
@@ -75,7 +78,14 @@
     try { return new URL(value).origin; } catch (_) { return null; }
   }
   function normalizeServerUrl(value) {
-    return String(value).replace(/\/+$/, '');
+    const raw = String(value);
+    // Keep the stored URL and the signed origin line in agreement even for a
+    // value written before the allowlist required a bare origin.
+    try {
+      const parsed = new URL(raw);
+      if (parsed.origin && parsed.origin !== 'null') return parsed.origin;
+    } catch (_) { /* not an absolute URL: fall back to the trailing-slash strip */ }
+    return raw.replace(/\/+$/, '');
   }
 
   function normalizeSettings(raw) {

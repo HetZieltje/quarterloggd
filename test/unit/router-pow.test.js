@@ -317,6 +317,55 @@ test('persisted PoW binding survives a router restart and missing state is rejec
   assert.deepEqual(rejected, { ok: false, error: 'invalid_pow_challenge' });
 });
 
+test('an issued challenge survives a router restart before it is solved', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  await seedPending(rig, router, function (call) {
+    if (call.url.indexOf('/v1/verify-pow/begin') >= 0) {
+      return { status: 200, body: { challenge: CHALLENGE, anubisVersion: 'v1.28.2' } };
+    }
+    if (call.url.indexOf('/v1/challenge') >= 0) {
+      return { status: 200, body: { token: TOKEN, expiresAt: rig.clock.now + 900000 } };
+    }
+    return { status: 200, body: {} };
+  });
+  assert.equal((await router.handle({ type: 'qs2_verifyPowBegin', token: TOKEN })).ok, true);
+  // A new router stands in for the MV3 worker being killed after begin.
+  const restarted = makeRouter(rig);
+  const solved = await restarted.handle({
+    type: 'qs2_verifyPowSolve',
+    randomData: CHALLENGE.randomData,
+    difficulty: CHALLENGE.difficulty,
+  });
+  assert.equal(solved.ok, true);
+  assert.match(solved.nonce, /^\d+$/);
+});
+
+test('an over-cap PoW difficulty from begin is retryable, not terminal', async function () {
+  const rig = createRig();
+  const router = makeRouter(rig);
+  await seedPending(rig, router, function (call) {
+    if (call.url.indexOf('/v1/verify-pow/begin') >= 0) {
+      return {
+        status: 200,
+        body: { challenge: Object.assign({}, CHALLENGE, { difficulty: rig.QS2Pow.MAX_DIFFICULTY + 1 }) },
+      };
+    }
+    if (call.url.indexOf('/v1/challenge') >= 0) {
+      return { status: 200, body: { token: TOKEN, expiresAt: rig.clock.now + 900000 } };
+    }
+    return { status: 200, body: {} };
+  });
+  // The connect flow re-begins on anubis_blocked; invalid_pow_challenge would
+  // end the run instead.
+  assert.deepEqual(
+    await router.handle({ type: 'qs2_verifyPowBegin', token: TOKEN }),
+    { ok: false, error: 'anubis_blocked', retryAfterMs: 0 },
+  );
+  const issued = await rig.store.get('bgd_qs2_issued_pow');
+  assert.equal(issued['bgd_qs2_issued_pow'], undefined, 'nothing is persisted for an unusable challenge');
+});
+
 test('expired issued PoW challenges cannot be solved or completed', async function () {
   const rig = createRig();
   const router = makeRouter(rig);
@@ -362,7 +411,11 @@ test('the relayed PoW pair resolves siteUserId exactly like /v1/verify', async f
   const HOME = 'https://backloggd.com/';
   await seedPending(rig, router, function (call) {
     if (call.url === HOME) {
-      return { status: 200, body: '<button id="quick-access-toggle" user_id="1121379">Account</button>' };
+      return {
+        status: 200,
+        body: '<button id="quick-access-toggle" user_id="1121379">Account</button>' +
+          '<nav><a href="/u/SomeUser">My Profile</a></nav>',
+      };
     }
     if (call.url.indexOf('/v1/verify-pow/begin') >= 0) {
       return { status: 200, body: { challenge: CHALLENGE, anubisVersion: 'v1.28.2' } };
@@ -379,7 +432,7 @@ test('the relayed PoW pair resolves siteUserId exactly like /v1/verify', async f
   assert.equal(begun.ok, true);
   const pending = await rig.store.getPending();
   const origin = rig.QS2Identity.normalizeOrigin(pending.serverUrl);
-  // The begin half signs the same five-line canonical as complete: the
+  // The begin half signs the same bound canonical as complete: the
   // server must see one site_user_id anchor across the pair.
   const beginCall = rig.fetchFn.calls.filter(function (c) {
     return c.url.indexOf('/v1/verify-pow/begin') >= 0;
@@ -387,11 +440,11 @@ test('the relayed PoW pair resolves siteUserId exactly like /v1/verify', async f
   const sentBegin = JSON.parse(beginCall.body);
   assert.equal(sentBegin.siteUserId, 1121379, 'begin carries the resolved anchor');
   assert.equal(await verifyCanonicalSignature(rig,
-    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\n' + origin,
-    sentBegin.signature), true, 'begin signs the five-line canonical');
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\nbio\n0\n' + origin,
+    sentBegin.signature), true, 'begin signs the bound canonical');
   assert.equal(await verifyCanonicalSignature(rig,
-    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n' + origin,
-    sentBegin.signature), false, 'begin does not sign the four-line form');
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\n' + origin,
+    sentBegin.signature), false, 'begin does not sign the legacy five-line form');
   const solved = await router.handle({
     type: 'qs2_verifyPowSolve',
     randomData: CHALLENGE.randomData,
@@ -410,10 +463,10 @@ test('the relayed PoW pair resolves siteUserId exactly like /v1/verify', async f
   const sent = JSON.parse(call.body);
   assert.equal(sent.siteUserId, 1121379, 'the PoW pair sends the same anchor as /v1/verify');
   assert.equal(await verifyCanonicalSignature(rig,
-    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\n' + origin,
-    sent.signature), true, 'the five-line canonical is signed when the anchor resolves');
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\nbio\n0\n' + origin,
+    sent.signature), true, 'the bound canonical is signed when the anchor resolves');
   assert.equal(await verifyCanonicalSignature(rig,
-    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n' + origin,
-    sent.signature), false, 'the four-line form does not verify');
+    'QS-VERIFY\n' + TOKEN + '\n' + pending.deviceId + '\n1121379\n' + origin,
+    sent.signature), false, 'the legacy five-line form does not verify');
   assert.equal(await rig.store.getSiteUserId(pending.username), 1121379);
 });

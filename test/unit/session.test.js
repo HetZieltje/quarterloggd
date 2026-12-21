@@ -7,6 +7,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('./harness.js');
 const { createRig } = require('./rig.js');
+const fakes = require('./fakes.js');
 const createRouter = require('../../background/sw.js');
 const QS2Sync = require('../../background/sync.js');
 
@@ -469,4 +470,55 @@ test('G4 engine: a mismatched proof leaves sync unbound (no push)', async functi
   const res = await makeRouter(rig).handle({ type: 'qs2_getStatus' });
   assert.equal(res.status.activeAccount, null);
 });
+});
+
+/* ---------------- proof refresh: never downgrade a bind proof ---------------- */
+
+async function waitForProofRead(rig, readProof) {
+  for (let i = 0; i < 50 && !rig.fetchFn.calls.some(function (c) {
+    return c.url.indexOf('/v1/users/') >= 0;
+  }); i++) await fakes.flush();
+  for (let i = 0; i < 20; i++) await fakes.flush();
+  return readProof();
+}
+
+test('a read proof refresh keeps an existing bind proof with the same identity', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/acct/ratings') >= 0) {
+        return { status: 200, body: { userId: 7, publicId: null, ratings: [] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  const boundAt = rig.clock.now - 60 * 60 * 1000;
+  await rig.store.setProof({ userId: 7, publicId: null, username: 'acct', at: boundAt, source: 'bind' });
+  const router = makeRouter(rig);
+  const res = await router.handle(
+    { type: 'bgd_qs2_session', signedIn: true, username: 'acct' }, { tab: { id: 1 } });
+  assert.deepEqual(res, { ok: true });
+  const proof = await waitForProofRead(rig, function () { return rig.store.getProof('acct'); });
+  // A read proof would expire after the read TTL; the bind proof must survive.
+  assert.equal(proof.source, 'bind');
+  assert.equal(proof.at, boundAt);
+});
+
+test('a read proof refresh still replaces a bind proof when the identity changed', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/users/acct/ratings') >= 0) {
+        return { status: 200, body: { userId: 8, publicId: null, ratings: [] } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.setProof({
+    userId: 7, publicId: null, username: 'acct', at: rig.clock.now - 60 * 60 * 1000, source: 'bind',
+  });
+  const router = makeRouter(rig);
+  await router.handle(
+    { type: 'bgd_qs2_session', signedIn: true, username: 'acct' }, { tab: { id: 1 } });
+  const proof = await waitForProofRead(rig, function () { return rig.store.getProof('acct'); });
+  assert.equal(proof.source, 'read');
+  assert.equal(proof.userId, 8);
 });

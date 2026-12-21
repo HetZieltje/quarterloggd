@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { test } = require('./harness.js');
 const { createRig } = require('./rig.js');
 const QS2Identity = require('../../background/identity.js');
+const QS2Keys = require('../../background/keys.js');
 
 const crypto = globalThis.crypto;
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -34,16 +35,16 @@ test('request canonical: bodyless requests hash the empty string', async functio
   assert.equal(canonical, ['GET', '/v1/ratings', EMPTY_SHA256, '1', 'n', 'd'].join('\n'));
 });
 
-test('verify canonical: QS-VERIFY\\ntoken\\ndeviceId\\nserverOrigin', function () {
+test('verify canonical: bound form binds carrier and claim before serverOrigin', function () {
   const canonical = QS2Identity.canonicalVerify({
     token: 'BQDQS-ABCDEFGH',
     deviceId: 'device-1',
     serverOrigin: 'http://localhost:8787/',
   });
-  assert.equal(canonical, 'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nhttp://localhost:8787');
+  assert.equal(canonical, 'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nbio\n0\nhttp://localhost:8787');
 });
 
-test('verify canonical: siteUserId adds one line before serverOrigin only when valid', function () {
+test('verify canonical: siteUserId adds one line before carrier only when valid', function () {
   const base = {
     token: 'BQDQS-ABCDEFGH',
     deviceId: 'device-1',
@@ -51,16 +52,33 @@ test('verify canonical: siteUserId adds one line before serverOrigin only when v
   };
   assert.equal(
     QS2Identity.canonicalVerify(Object.assign({ siteUserId: 1121379 }, base)),
-    'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\n1121379\nhttp://localhost:8787',
+    'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\n1121379\nbio\n0\nhttp://localhost:8787',
   );
-  // Absent / non-positive-integer values leave the four-line canonical intact.
+  // Absent / non-positive-integer values leave the siteUserId line out.
   [undefined, null, 0, -1, 1.5, '1121379', 'abc', NaN, Infinity].forEach(function (bad) {
     assert.equal(
       QS2Identity.canonicalVerify(Object.assign({ siteUserId: bad }, base)),
-      'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nhttp://localhost:8787',
+      'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nbio\n0\nhttp://localhost:8787',
       'siteUserId=' + String(bad),
     );
   });
+});
+
+test('verify canonical: carrier and claim are bound into the canonical', function () {
+  const base = {
+    token: 'BQDQS-ABCDEFGH',
+    deviceId: 'device-1',
+    serverOrigin: 'http://localhost:8787/',
+  };
+  assert.equal(
+    QS2Identity.canonicalVerify(Object.assign({ carrier: 'list_title', claimNewAccount: true }, base)),
+    'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nlist_title\n1\nhttp://localhost:8787',
+  );
+  // An explicit bio carrier with no claim matches the default bound form.
+  assert.equal(
+    QS2Identity.canonicalVerify(Object.assign({ carrier: 'bio', claimNewAccount: false }, base)),
+    'QS-VERIFY\nBQDQS-ABCDEFGH\ndevice-1\nbio\n0\nhttp://localhost:8787',
+  );
 });
 
 test('sign/verify roundtrip with ECDSA P-256', async function () {
@@ -237,6 +255,22 @@ test('normalizeOrigin reduces path/opaque/trailing-slash origins like the server
   assert.equal(QS2Identity.normalizeOrigin('https://sync.example.com'), 'https://sync.example.com');
   assert.equal(QS2Identity.normalizeOrigin('not a url///'), 'not a url');
   assert.equal(QS2Identity.normalizeOrigin(''), '');
+});
+
+test('a serverUrl with a path is rejected and normalized to a bare origin', function () {
+  assert.equal(QS2Keys.isAllowedServerUrl('https://qs-sync.qs-sync.workers.dev'), true);
+  assert.equal(QS2Keys.isAllowedServerUrl('https://qs-sync.qs-sync.workers.dev/'), true);
+  assert.equal(QS2Keys.isAllowedServerUrl('http://127.0.0.1:8787'), true);
+  // A prefix would be requested (/prefix/v1/...) but never signed, so every
+  // signed request would fail invalid_signature.
+  assert.equal(QS2Keys.isAllowedServerUrl('https://qs-sync.qs-sync.workers.dev/v1'), false);
+  assert.equal(QS2Keys.isAllowedServerUrl('https://any-deploy.workers.dev/prefix/'), false);
+  assert.equal(QS2Keys.isAllowedServerUrl('http://127.0.0.1:8787/dev'), false);
+  assert.equal(QS2Keys.isAllowedServerUrl('https://qs-sync.qs-sync.workers.dev?x=1'), false);
+  assert.equal(
+    QS2Keys.normalizeServerUrl('https://qs-sync.qs-sync.workers.dev/prefix/'),
+    'https://qs-sync.qs-sync.workers.dev');
+  assert.equal(QS2Keys.normalizeServerUrl('http://localhost:8787/'), 'http://localhost:8787');
 });
 
 test('a CryptoKey write failure isolates the fallback JWK in the dedicated store', async function () {

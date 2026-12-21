@@ -2,6 +2,20 @@
 
 ### Changed
 
+- (2.8.115) The verify signature now binds the carrier and the claim flag on the
+  client side too, matching the worker, so a captured verify cannot be replayed
+  with either changed and the two-sided canonical ships together. The signed-in
+  homepage scrape resolves the account's own name from the nav My Profile link
+  together with the numeric user id, so the anchor belongs to the signed-in
+  account and not to whichever username was typed into the wizard. A thrown
+  share-push network error sets the pending flag and records the error instead of
+  letting the next reconcile adopt the server's stale value. The relayed
+  proof-of-work begin half retries transient answers (rate limit, blocked Anubis,
+  retry_later and 5xx) with a fresh challenge until the attempt cap, matching the
+  complete half. The server URL allowlist rejects a path, query or credentials
+  and the stored URL is reduced to its bare origin so it matches the signed origin
+  line. A read-proof refresh keeps an existing bind proof with the same identity
+  and replaces it only when the identity changed.
 - (2.8.114) A local rating wipe now sticks instead of being partly undone by an
   in-flight pull: the wipe bumps a per-account generation, the pull captures that
   generation with its watermark, and the merge aborts and skips its watermark write

@@ -361,7 +361,17 @@
           await store.setSharePushPending(true);
           return { ok: true, settings: settings };
         }
-        const res = await signedRequestTagged(device, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
+        let res;
+        try {
+          res = await signedRequestTagged(device, 'PATCH', '/v1/me', { shareEnabled: settings.shareEnabled });
+        } catch (err) {
+          // A thrown network error or timeout is a failed push too: without
+          // the pending flag the next reconcile adopts the server's old value.
+          const error = safeErrorCode(err) || 'share_push_failed';
+          await store.setSharePushPending(true);
+          await store.setLastError(error);
+          return { ok: false, error: error };
+        }
         if (!res.ok) {
           // Remember the failed push: the next pull alarm re-pushes the
           // local value instead of adopting the server's stale one.
@@ -528,11 +538,34 @@
     }
     return null;
   }
-  // Returns {value, unavailable}: unavailable distinguishes a fetch/HTTP
-  // failure (an existing account may reuse its persisted id) from a loaded
-  // homepage whose button is absent (signed out -> field omitted).
+  // The signed-in account's own name, from the nav "My Profile" link
+  // (/u/<name>) in the same homepage HTML. The widget id above belongs to
+  // whoever is signed in, which is not necessarily the username typed into
+  // the wizard, so the two are resolved together.
+  function parseSignedInUsernameFromHome(html) {
+    if (typeof html !== 'string' || !html) return null;
+    const anchors = html.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || [];
+    for (let i = 0; i < anchors.length; i++) {
+      const anchor = anchors[i];
+      const open = /^<a\b[^>]*>/i.exec(anchor);
+      if (!open) continue;
+      const label = anchor.slice(open[0].length)
+        .replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+      if (label !== 'My Profile') continue;
+      const href = /(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(open[0]);
+      if (!href) continue;
+      const raw = href[1] !== undefined ? href[1] : (href[2] !== undefined ? href[2] : href[3]);
+      const m = /\/u\/([^/?#]+)/.exec(raw || '');
+      if (!m) continue;
+      try { return decodeURIComponent(m[1]); } catch (_) { return m[1]; }
+    }
+    return null;
+  }
+  // Returns {value, username, unavailable}: unavailable distinguishes a
+  // fetch/HTTP failure (an existing account may reuse its persisted id) from a
+  // loaded homepage whose button is absent (signed out -> field omitted).
   async function scrapeSiteUserId() {
-    if (!fetchImpl) return { value: null, unavailable: true };
+    if (!fetchImpl) return { value: null, username: null, unavailable: true };
     try {
       const res = await fetchImpl(BACKLOGGD_ORIGIN + '/', {
         method: 'GET',
@@ -540,11 +573,15 @@
         cache: 'no-store',
         headers: { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
       });
-      if (!res || !res.ok) return { value: null, unavailable: true };
+      if (!res || !res.ok) return { value: null, username: null, unavailable: true };
       const html = await res.text();
-      return { value: parseSiteUserIdFromHome(html), unavailable: false };
+      return {
+        value: parseSiteUserIdFromHome(html),
+        username: parseSignedInUsernameFromHome(html),
+        unavailable: false,
+      };
     } catch (_) {
-      return { value: null, unavailable: true };
+      return { value: null, username: null, unavailable: true };
     }
   }
   async function accountForUsername(username) {
@@ -557,14 +594,20 @@
     }
   }
   // The numeric Backloggd site user id for a verify-shaped call: the
-  // signed-in homepage scrape, or - only when the fetch/HTTP read failed -
-  // the id already stored for this account. A loaded signed-out page never
-  // reuses a stale id. /v1/verify and the relayed PoW pair must resolve it
-  // identically or the server sees a null anchor on one of them.
+  // signed-in homepage scrape, but only when the nav says the signed-in
+  // account is the one being verified (the wizard username is free text, so
+  // otherwise a challenge for B would be signed with A's id). Only when the
+  // fetch/HTTP read failed may the id stored for pending.username's own scope
+  // stand in; a loaded signed-out page never reuses a stale id. /v1/verify and
+  // the relayed PoW pair must resolve it identically or the server sees a null
+  // anchor on one of them.
   async function resolveVerifySiteUserId(pending) {
-    const knownAccount = await accountForUsername(pending && pending.username);
+    const pendingName = pending && typeof pending.username === 'string' ? pending.username : '';
+    const knownAccount = await accountForUsername(pendingName);
     const scrape = await scrapeSiteUserId();
-    let siteUserId = scrape.value;
+    const sameAccount = !!pendingName && !!scrape.username &&
+      scrape.username.toLowerCase() === pendingName.toLowerCase();
+    let siteUserId = sameAccount ? scrape.value : null;
     if (siteUserId === null && scrape.unavailable && knownAccount) {
       try { siteUserId = await store.getSiteUserId(knownAccount); } catch (_) { siteUserId = null; }
     }
@@ -576,15 +619,21 @@
   // optional siteUserId line is included only when the resolved scrape
   // supplied one, so every verify-shaped caller passes the same resolution
   // and the PoW pair cannot drift from /v1/verify.
-  async function signVerifyBody(token, pending, siteUserId) {
+  async function signVerifyBody(token, pending, siteUserId, carrier, claimNewAccount) {
     const kp = await identity.getKeypair();
     const settings = await store.getSettings();
     const serverUrl = pending.serverUrl || settings.serverUrl;
     const normalizedSiteUserId = validSiteUserId(siteUserId);
+    // The bound canonical covers carrier and claimNewAccount, the two
+    // destructive body fields, so the signature the server rebuilds matches
+    // for every carrier and claim shape. carrier defaults to 'bio' exactly as
+    // the server's gateVerify defaults an omitted body carrier.
     const canonical = identity.canonicalVerify(Object.assign({
       token: token,
       deviceId: pending.deviceId,
       serverOrigin: serverUrl,
+      carrier: carrier === undefined || carrier === null ? 'bio' : carrier,
+      claimNewAccount: claimNewAccount === true,
     }, normalizedSiteUserId !== null ? { siteUserId: normalizedSiteUserId } : {}));
     const signature = await identity.signCanonical(kp.privateKey, canonical);
     const base = { token: token, deviceId: pending.deviceId, signature: signature };
@@ -675,7 +724,8 @@
     // field; only a failed fetch/HTTP read reuses an existing account's stored
     // id, never a guess.
     const normalizedSiteUserId = await resolveVerifySiteUserId(pending);
-    const signed = await signVerifyBody(token, pending, normalizedSiteUserId);
+    const signed = await signVerifyBody(token, pending, normalizedSiteUserId,
+      carrier, msg && msg.claimNewAccount === true);
     // claimNewAccount forks a genuinely fresh account server-side; forward the
     // explicit flag on every carrier that can bind so the claim retry works.
     const body = Object.assign({}, signed.base,
@@ -709,11 +759,12 @@
   const powStateReady = (async function () {
     const items = await store.get(ISSUED_POW_KEY);
     const saved = items && items[ISSUED_POW_KEY];
+    // An issued challenge is usable across a worker restart even before it is
+    // solved (no nonce/response yet); the solution fields are checked when a
+    // completion is redeemed, never here.
     if (saved && typeof saved.id === 'string' && typeof saved.randomData === 'string' &&
         Number.isFinite(saved.difficulty) && typeof saved.token === 'string' &&
-        Number.isFinite(saved.at) && Number.isFinite(saved.solvedAt) &&
-        Number.isFinite(saved.elapsedMs) &&
-        typeof saved.nonce === 'string' && typeof saved.response === 'string') {
+        Number.isFinite(saved.at)) {
       issuedPow = saved;
     }
   })();
@@ -733,7 +784,8 @@
     // Same anchor resolution as /v1/verify and verifyPowComplete: the begin
     // and complete halves of the relayed pair must sign the same canonical.
     const siteUserId = await resolveVerifySiteUserId(gated.pending);
-    const signed = await signVerifyBody(token, gated.pending, siteUserId);
+    const signed = await signVerifyBody(token, gated.pending, siteUserId,
+      carrier, msg && msg.claimNewAccount === true);
     const res = await http(signed.serverUrl, '/v1/verify-pow/begin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -746,11 +798,17 @@
       return { ok: false, error: 'invalid_pow_challenge' };
     }
     const difficulty = Number(challenge.difficulty) || 0;
-    if (challenge.randomData.length > (powApi && powApi.MAX_RANDOM_DATA_LENGTH
-      ? powApi.MAX_RANDOM_DATA_LENGTH : 512) ||
-        difficulty < 1 || difficulty > (powApi && powApi.MAX_DIFFICULTY
-          ? powApi.MAX_DIFFICULTY : 5)) {
+    const maxRandomDataLength = powApi && powApi.MAX_RANDOM_DATA_LENGTH
+      ? powApi.MAX_RANDOM_DATA_LENGTH : 512;
+    const maxDifficulty = powApi && powApi.MAX_DIFFICULTY ? powApi.MAX_DIFFICULTY : 5;
+    if (challenge.randomData.length > maxRandomDataLength || difficulty < 1) {
       return { ok: false, error: 'invalid_pow_challenge' };
+    }
+    if (difficulty > maxDifficulty) {
+      // The worker can still issue one difficulty above this client's cap.
+      // Report it as the retryable blocked case so the connect flow re-begins
+      // instead of ending the run on a terminal error.
+      return { ok: false, error: 'anubis_blocked', retryAfterMs: 0 };
     }
     const nextPow = {
       id: challenge.id,
@@ -871,7 +929,8 @@
     // Same anchor resolution as /v1/verify: the PoW pair must not send a
     // four-line canonical while the plain verify sends five.
     const siteUserId = await resolveVerifySiteUserId(gated.pending);
-    const signed = await signVerifyBody(token, gated.pending, siteUserId);
+    const signed = await signVerifyBody(token, gated.pending, siteUserId,
+      carrier, msg && msg.claimNewAccount === true);
     const res = await http(signed.serverUrl, '/v1/verify-pow/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1368,6 +1427,15 @@
       if (!Number.isSafeInteger(userId) || userId <= 0) return;
       const publicId = res.json && typeof res.json.publicId === 'string' && res.json.publicId ? res.json.publicId : null;
       if (typeof store.setProof !== 'function') return;
+      // A read proof expires after PROOF_READ_TTL_MS; a bind proof never
+      // expires. Same identity means keep the bind record, or one failed
+      // refresh later would leave an expired proof gating the device bridge.
+      // A changed publicId still overwrites so a rename/squat stays visible.
+      if (typeof store.getProof === 'function') {
+        const existing = await store.getProof(username);
+        if (existing && existing.source === 'bind' && existing.userId === userId &&
+            (existing.publicId || null) === (publicId || null)) return;
+      }
       await store.setProof({
         userId: userId, publicId: publicId, username: username, at: now(), source: 'read',
       });

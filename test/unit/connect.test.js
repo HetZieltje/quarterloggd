@@ -271,6 +271,48 @@ test('rate_limited retries with server wait floors on begin and complete', async
   assert.equal(calls.powComplete.length, 2);
 });
 
+test('anubis_blocked on begin re-begins after the retry wait and succeeds', async function () {
+  const timers = createFakeTimers();
+  let begins = 0;
+  const { deps, calls } = makeDeps({
+    powBegin: async function () {
+      begins += 1;
+      calls.powBegin.push(begins);
+      if (begins === 1) return { ok: false, error: 'anubis_blocked', retryAfterMs: 7000 };
+      return { ok: true, challenge: { id: 'ch_' + begins, randomData: 'ab'.repeat(64), difficulty: 2 } };
+    },
+  });
+  const waits = [];
+  const rawSetTimeout = timers.setTimeout;
+  const connect = QS2Connect.createConnect(Object.assign({
+    setTimeout: function (fn, ms) {
+      if (ms >= QS2Connect.POW_RETRY_MIN_MS) waits.push(ms);
+      return rawSetTimeout(fn, ms);
+    },
+    clearTimeout: timers.clearTimeout,
+  }, deps));
+  const run = await settle(connect.runListConnect({ token: TOKEN }), timers);
+  assert.deepEqual(run, { ok: true, username: 'Someone', via: 'read_b' });
+  assert.equal(calls.powBegin.length, 2);
+  assert.deepEqual(waits, [7000], 'the server wait is honored above the floor');
+});
+
+test('retryable begin failures exhaust the attempt cap and fail loudly', async function () {
+  for (const error of ['anubis_blocked', 'retry_later', 'http_503']) {
+    const timers = createFakeTimers();
+    const { deps, calls } = makeDeps({
+      powBegin: async function () { return { ok: false, error: error, retryAfterMs: 5000 }; },
+    });
+    const connect = QS2Connect.createConnect(Object.assign({
+      setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    }, deps));
+    const run = await settle(connect.runListConnect({ token: TOKEN }), timers);
+    assert.deepEqual(run, { ok: false, error: error, retryAfterSeconds: 5 }, error);
+    assert.equal(calls.powBegin.length, QS2Connect.POW_ATTEMPT_MAX, error);
+    assert.equal(calls.powComplete.length, 0, error);
+  }
+});
+
 test('anubis_not_required on begin falls back to the plain read and takes its verdict', async function () {
   const timers = createFakeTimers();
   const { deps, calls } = makeDeps({

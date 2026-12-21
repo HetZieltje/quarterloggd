@@ -142,10 +142,15 @@
       : null;
   }
 
-  // Verify canonical (section 5.1 step 4):
-  //   "QS-VERIFY" \n token \n deviceId \n [siteUserId \n] serverOrigin
-  // siteUserId is omitted entirely when absent so the four-line form stays
-  // byte-identical for signed-out scrapes and every caller that has none.
+  // Verify canonical (section 5.1 step 4), bound form:
+  //   "QS-VERIFY" \n token \n deviceId \n [siteUserId \n] \n carrier \n claim \n serverOrigin
+  // siteUserId is omitted entirely when absent. carrier and claim are the two
+  // destructive body fields the server now binds into the canonical, so a
+  // captured verify cannot be replayed with either changed; claim is '1' when
+  // set, '0' otherwise. The server still accepts the legacy origin-bearing and
+  // origin-less forms for a default request (bio carrier, no claim) during the
+  // transition, but every caller signs the bound form so carrier/claim verifies
+  // match from the first deploy.
   function canonicalVerify(parts) {
     const p = parts || {};
     const lines = [
@@ -155,6 +160,8 @@
     ];
     const siteUserId = validSiteUserId(p.siteUserId);
     if (siteUserId !== null) lines.push(String(siteUserId));
+    lines.push(String(p.carrier === undefined || p.carrier === null ? 'bio' : p.carrier));
+    lines.push(p.claimNewAccount === true ? '1' : '0');
     lines.push(normalizeOrigin(p.serverOrigin));
     return lines.join('\n');
   }

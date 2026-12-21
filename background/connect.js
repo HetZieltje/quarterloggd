@@ -149,17 +149,6 @@
         }
         if (!begun || !begun.ok) {
           var bErr = begun && begun.error ? begun.error : 'pow_begin_failed';
-          if (bErr === 'rate_limited') {
-            if (attempt < POW_ATTEMPT_MAX) {
-              var beginWaitMs = begun && begun.retryAfterMs > 0
-                ? Math.max(begun.retryAfterMs, POW_RETRY_MIN_MS)
-                : POW_RETRY_MIN_MS;
-              onStatus('pow_retry', { attempt: attempt, waitMs: beginWaitMs });
-              await sleep(timers, beginWaitMs);
-              continue;
-            }
-            return failure(bErr, begun && begun.retryAfterMs > 0 ? begun.retryAfterMs / 1000 : 0);
-          }
           if (bErr === 'token_not_found') return { ok: false, error: bErr };
           if (bErr === 'anubis_not_required') {
             // No Anubis in front right now: the plain read path is the right
@@ -170,6 +159,22 @@
               plain && plain.error ? plain.error : 'verify_failed',
               plain && plain.retryAfterSeconds,
             );
+          }
+          // Same retry policy as the complete half: the worker's transient
+          // answers (rate limit, blocked Anubis position, 5xx) get another
+          // begin with a fresh challenge until the attempt cap.
+          var beginRetryable = bErr === 'rate_limited' || bErr === 'anubis_blocked' ||
+            bErr === 'retry_later' || /^http_5\d\d$/.test(bErr);
+          if (beginRetryable) {
+            if (attempt < POW_ATTEMPT_MAX) {
+              var beginWaitMs = begun && begun.retryAfterMs > 0
+                ? Math.max(begun.retryAfterMs, POW_RETRY_MIN_MS)
+                : POW_RETRY_MIN_MS;
+              onStatus('pow_retry', { attempt: attempt, waitMs: beginWaitMs });
+              await sleep(timers, beginWaitMs);
+              continue;
+            }
+            return failure(bErr, begun && begun.retryAfterMs > 0 ? begun.retryAfterMs / 1000 : 0);
           }
           return { ok: false, error: bErr };
         }

@@ -162,7 +162,15 @@ test('verify scrapes the signed-in homepage and signs, sends and stores siteUser
   rig = createRig({
     fetch: async function (call) {
       if (call.url === BACKLOGGD_HOME) {
-        return { status: 200, body: '<!doctype html><html><body><button id="quick-access-toggle" type="button" user_id="1121379">Account</button></body></html>' };
+        return {
+          status: 200,
+          body: '<!doctype html><html><body>' +
+            '<button id="quick-access-toggle" type="button" user_id="1121379">Account</button>' +
+            // Lowercase here on purpose: the pending username is TestUser,
+            // and the match must be case-insensitive.
+            '<nav><a href="/u/testuser">My Profile</a></nav>' +
+            '</body></html>',
+        };
       }
       if (call.url.indexOf('/v1/challenge') >= 0) {
         return { status: 200, body: { token: 'BQDQS-TEST1234', expiresAt: rig.clock.now + 900000 } };
@@ -196,16 +204,16 @@ test('verify scrapes the signed-in homepage and signs, sends and stores siteUser
   const origin = rig.QS2Identity.normalizeOrigin(pending.serverUrl);
   assert.equal(
     await verifyWithSiteSignature(rig,
-      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n1121379\n' + origin,
+      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n1121379\nbio\n0\n' + origin,
       body.signature),
     true,
-    'signature covers the five-line canonical including siteUserId');
+    'signature covers the bound canonical including siteUserId, carrier and claim');
   assert.equal(
     await verifyWithSiteSignature(rig,
-      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n' + origin,
+      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n1121379\n' + origin,
       body.signature),
     false,
-    'signature does not verify over the four-line form');
+    'signature does not verify over the legacy five-line form without carrier and claim');
   assert.equal(await rig.store.getSiteUserId(await rig.store.getActiveAccount()), 1121379);
 });
 
@@ -239,7 +247,7 @@ test('verify omits siteUserId when the loaded homepage has no signed-in button',
   assert.equal(Object.prototype.hasOwnProperty.call(body, 'siteUserId'), false);
   assert.equal(
     await verifyWithSiteSignature(rig,
-      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\n' +
+      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\nbio\n0\n' +
         rig.QS2Identity.normalizeOrigin(pending.serverUrl),
       body.signature),
     true);
@@ -252,7 +260,11 @@ test('verify reuses the stored siteUserId only when the homepage fetch fails', a
     fetch: async function (call) {
       if (call.url === BACKLOGGD_HOME) {
         if (homeDown) return { status: 503, body: 'down' };
-        return { status: 200, body: '<button id="quick-access-toggle" user_id="1121379">' };
+        return {
+          status: 200,
+          body: '<button id="quick-access-toggle" user_id="1121379">' +
+            '<nav><a href="/u/TestUser">My Profile</a></nav>',
+        };
       }
       if (call.url.indexOf('/v1/challenge') >= 0) {
         return { status: 200, body: { token: 'BQDQS-TEST1234', expiresAt: rig.clock.now + 900000 } };
@@ -274,6 +286,46 @@ test('verify reuses the stored siteUserId only when the homepage fetch fails', a
   assert.equal(second.ok, true);
   const verifyCall = rig.fetchFn.calls.filter(function (c) { return c.url.indexOf('/v1/verify') >= 0; })[before];
   assert.equal(JSON.parse(verifyCall.body).siteUserId, 1121379);
+});
+
+test('verify omits siteUserId when the signed-in homepage account is not the pending username', async function () {
+  let rig = null;
+  rig = createRig({
+    fetch: async function (call) {
+      if (call.url === BACKLOGGD_HOME) {
+        return {
+          status: 200,
+          body: '<button id="quick-access-toggle" user_id="1121379">Account</button>' +
+            '<nav><a href="/u/SomeoneElse">My Profile</a></nav>',
+        };
+      }
+      if (call.url.indexOf('/v1/challenge') >= 0) {
+        return { status: 200, body: { token: 'BQDQS-TEST1234', expiresAt: rig.clock.now + 900000 } };
+      }
+      if (call.url.indexOf('/v1/verify') >= 0) {
+        return { status: 200, body: { userId: 7, username: 'TestUser' } };
+      }
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  const router = makeRouter(rig);
+  const challenge = await router.handle({ type: 'qs2_startChallenge', username: 'TestUser' });
+  assert.equal(challenge.ok, true);
+  const pending = await rig.store.getPending();
+  const verified = await router.handle({ type: 'qs2_verify', token: 'BQDQS-TEST1234' });
+  assert.equal(verified.ok, true);
+  const body = postedJsonAt(rig, rig.fetchFn.calls.find(function (c) {
+    return c.url.indexOf('/v1/verify') >= 0;
+  }).url);
+  // The widget id belongs to WhoeverElse who is signed in, not to TestUser.
+  assert.equal(Object.prototype.hasOwnProperty.call(body, 'siteUserId'), false);
+  assert.equal(
+    await verifyWithSiteSignature(rig,
+      'QS-VERIFY\nBQDQS-TEST1234\n' + pending.deviceId + '\nbio\n0\n' +
+        rig.QS2Identity.normalizeOrigin(pending.serverUrl),
+      body.signature),
+    true,
+    'the bound canonical is what gets signed');
 });
 
 test('challenge expiry defaults to 15 minutes and verify preserves retry-after', async function () {
@@ -799,6 +851,24 @@ test('setSettings records a pending share push when the PATCH fails', async func
   const res = await router.handle({ type: 'qs2_setSettings', patch: { shareEnabled: false } });
   assert.equal(res.ok, false);
   assert.equal(res.error, 'retry_later');
+  assert.equal(await rig.store.getSharePushPending(), true);
+  assert.equal((await rig.store.getSettings()).shareEnabled, false, 'local intent kept');
+});
+
+test('setSettings records a pending share push when the PATCH throws', async function () {
+  const rig = createRig({
+    fetch: async function (call) {
+      if (call.url.indexOf('/v1/me') >= 0 && call.method === 'PATCH') throw new Error('network_down');
+      return { status: 200, body: { ratings: [] } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  const router = makeRouter(rig);
+  const res = await router.handle({ type: 'qs2_setSettings', patch: { shareEnabled: false } });
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'fetch_failed');
+  // Without the pending flag the next reconcile would adopt the old server value.
   assert.equal(await rig.store.getSharePushPending(), true);
   assert.equal((await rig.store.getSettings()).shareEnabled, false, 'local intent kept');
 });
