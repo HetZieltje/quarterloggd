@@ -32,7 +32,7 @@
     : (typeof globalThis !== 'undefined' ? globalThis.QS2Keys : null);
   const {
     TOMBSTONE_RETENTION_MS, PROOF_READ_TTL_MS, PROOF_DEVICE_TTL_MS,
-    isAllowedServerUrl,
+    isAllowedServerUrl, normalizeServerUrl,
   } = QS2Keys;
 
   const DEBOUNCE_MS = 2000;
@@ -857,7 +857,11 @@
 
     async function signedRequest(dev, method, path, bodyObj) {
       const settings = await store.getSettings();
-      const serverUrl = dev.serverUrl || settings.serverUrl;
+      // A serverUrl stored before the allowlist required a bare origin can
+      // still carry a path; reduce it to the bare origin the signed canonical
+      // and the fetch both use, so the allowlist sees the same origin the
+      // request actually goes to.
+      const serverUrl = normalizeServerUrl(dev.serverUrl || settings.serverUrl);
       // The device record is storage, not a trust anchor: re-check the
       // allowlist here (isUsableDeviceRecord already filters reads) so a
       // corrupted or foreign-written record can never redirect signed

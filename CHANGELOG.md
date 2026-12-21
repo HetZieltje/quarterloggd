@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.117) A sync server URL saved before the allowlist required a bare origin can
+  still carry a path; the sync engine now reduces it to the bare origin before the
+  allowlist check, so signed requests to such a server no longer fail the allowlist
+  and the signed canonical matches the origin the request actually uses.
 - (2.8.116) The personal ratings histogram no longer counts a capture for a game the
   complete collection no longer lists: the stale-capture reconcile now follows the
   site's lazy pager pages and retires a site-log capture whose game is absent from the
