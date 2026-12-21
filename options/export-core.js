@@ -314,7 +314,7 @@
   // same error codes the worker's import path uses.
   function importErrorCode(error) {
     var e = String(error || '');
-    if (/^(export must be a JSON object|"format must be|version must be|ratings must be an array|accounts must be an array)/.test(e)) return 'invalid_format';
+    if (/^(export must be a JSON object|format must be|version must be|ratings must be an array|accounts must be an array)/.test(e)) return 'invalid_format';
     return 'invalid_import';
   }
 

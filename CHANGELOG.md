@@ -2,6 +2,10 @@
 
 ### Changed
 
+- (2.8.118) Importing a backup file in the wrong format now shows the invalid-format
+  message instead of the generic invalid-import message: the error matcher had a
+  stray leading quote that never matched the validator's actual text, so wrong-format
+  files fell through to the generic branch.
 - (2.8.117) A sync server URL saved before the allowlist required a bare origin can
   still carry a path; the sync engine now reduces it to the bare origin before the
   allowlist check, so signed requests to such a server no longer fail the allowlist
