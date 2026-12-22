@@ -13,6 +13,9 @@
   'use strict';
   if (window.__bgdQSOwnProfileLoaded) return;
   window.__bgdQSOwnProfileLoaded = true;
+  try {
+    chrome.storage.local.set({ bgd_qs_dbg_boot: JSON.stringify({ at: Date.now(), path: location.pathname }) });
+  } catch (_) {}
 
   const LOG = '[BQD]';
   // Surface detection (selfUsername / pageUser / isOwnProfileSurface) and the
@@ -4209,6 +4212,9 @@
   let lastScanAt = 0;
   const SCAN_MIN_GAP_MS = 100;
   function scan(fromObserver) {
+    try {
+      chrome.storage.local.set({ bgd_qs_dbg_scan: JSON.stringify({ at: Date.now(), path: location.pathname }) });
+    } catch (_) {}
     if (scanQueued) { if (!fromObserver) scanQueuedExplicit = true; return; }
     scanQueued = true;
     const run = () => {
