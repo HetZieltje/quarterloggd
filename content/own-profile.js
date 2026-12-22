@@ -3983,6 +3983,15 @@
     } catch (_) { captureReconcileKey = ''; }
   }
   function reconcileStaleCaptures() {
+    try {
+      chrome.storage.local.set({
+        bgd_qs_dbg_reconcile: JSON.stringify({
+          surface: isOwnProfileSurface(),
+          grid: !!document.getElementById('user_games'),
+          path: location.pathname,
+        }),
+      });
+    } catch (_) {}
     if (!isOwnProfileSurface()) return;
     const grid = document.getElementById('user_games');
     if (!grid) {
