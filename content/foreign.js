@@ -1355,20 +1355,27 @@
     // rating. Both our attributes are dropped unconditionally afterwards, so a
     // stale preserved value can never overwrite a newer site value on a later
     // toggle-off, and the tooltip gate stops claiming the card.
-    document.querySelectorAll('.col-cus-user-games [game_id][data-qs-local-written], .col-cus-user-games [game_id][data-qs-server-rating]').forEach(card => {
-      const mark = card.dataset.qsLocalWritten;
-      const cur = card.getAttribute('data-rating');
-      if (mark != null && mark === cur) {
-        const val = parseFloat(card.getAttribute('data-qs-server-rating'));
-        if (Number.isFinite(val) && val >= 0 && val <= 10) card.setAttribute('data-rating', String(val));
-      }
-      delete card.dataset.qsLocalWritten;
-      card.removeAttribute('data-qs-server-rating');
-      // Race review NIT: the open tooltip of an undone card must drop back to
-      // the site's percentage look, not keep the exact-quarter clip.
-      const refix = window.__bgdQS2RefixTips;
-      if (typeof refix === 'function') refix(card, true);
-    });
+    // Own-profile cards carry the same marks (upgradeProfileCards writes
+    // data-qs-local-written / data-qs-server-rating too), so the card undo
+    // pass must not restore them to the floored server value when the
+    // show-others toggle flips off on an own-profile page: the own surface
+    // owns those cards and repaints them from local storage.
+    if (!ownSurface()) {
+      document.querySelectorAll('.col-cus-user-games [game_id][data-qs-local-written], .col-cus-user-games [game_id][data-qs-server-rating]').forEach(card => {
+        const mark = card.dataset.qsLocalWritten;
+        const cur = card.getAttribute('data-rating');
+        if (mark != null && mark === cur) {
+          const val = parseFloat(card.getAttribute('data-qs-server-rating'));
+          if (Number.isFinite(val) && val >= 0 && val <= 10) card.setAttribute('data-rating', String(val));
+        }
+        delete card.dataset.qsLocalWritten;
+        card.removeAttribute('data-qs-server-rating');
+        // Race review NIT: the open tooltip of an undone card must drop back to
+        // the site's percentage look, not keep the exact-quarter clip.
+        const refix = window.__bgdQS2RefixTips;
+        if (typeof refix === 'function') refix(card, true);
+      });
+    }
     // v2.5.5: friend-plays text writes restore the site's original text and
     // drop the mark + preservation attribute (the entry keeps zero attributes
     // again). Restore only when we still own the current text (the mark

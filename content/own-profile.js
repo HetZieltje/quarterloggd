@@ -3535,10 +3535,11 @@
   /* ---------------- personal ratings histogram refinement ---------------- */
   // The site's own "Personal Ratings" bars are half-star columns computed from
   // floored server values. The native way is ONE BAR PER RATING, so the quarter
-  // adaptation is one native-style bar per QUARTER: each existing column keeps
-  // its native .bar-h (left quarter) and gains a second native .bar-h (right
-  // quarter). Same style, same classes, more bars. Tooltips are left native.
-  // Only columns that link to OUR OWN rating views are touched; the global
+  // adaptation rebuilds the chart as one native-style column per QUARTER: the
+  // shared histogram module (content/histogram.js, treatColumns) replaces the
+  // half-star columns with nineteen single-bar quarter columns in the site's
+  // own markup and classes, and the axis legend is rewritten to match. Only
+  // columns that link to OUR OWN rating views are touched; the global
   // "Game Ratings" aggregate on the homepage is never modified.
   let personalRatingsDone = false;
   let personalRatingsWarned = false;
@@ -3604,7 +3605,28 @@
         // v2.8.41: with no quarter ratings of our own (nothing local and nothing
         // seeded from the server) there is nothing to refine; leave the site's
         // native histogram standing instead of splitting it into empty columns.
-        if (!exact.length) return;
+        // But if a previous paint already quarter-split this chart (clearing the
+        // last rating), put the site's saved native columns and legend back so
+        // the stale quarter chart does not stand.
+        if (!exact.length) {
+          const host = cols[0] && cols[0].parentElement;
+          if (host && host.__qsOriginalCols && host.__qsOriginalCols.length) {
+            const orig = host.__qsOriginalCols;
+            [...host.children].forEach(c => { if (orig.indexOf(c) === -1) c.remove(); });
+            orig.forEach(c => host.appendChild(c));
+            delete host.__qsOriginalCols;
+            delete host.__qsOwner;
+            const hist = window.__bgdQSHistogram;
+            if (hist && hist.restoreAxis) {
+              let axisRow = null;
+              for (const sib of [host.nextElementSibling, host.previousElementSibling]) {
+                if (sib && sib.querySelector && sib.querySelector('.subtitle-text')) { axisRow = sib; break; }
+              }
+              hist.restoreAxis(axisRow);
+            }
+          }
+          return;
+        }
         // Quarter counts (index 1..20 = 0.25★..5★). The site's own histogram
         // is cached server-side and can lag minutes behind a rating the user
         // just made, so its counts are only a fallback for games that have no
@@ -4463,7 +4485,7 @@
   let modalDiag = false;
   // v1.11.0 (deep audit m11): diagnostics persist page markup into extension storage
   // and console. Keep them off production Backloggd unless explicitly requested.
-  const diagEnabled = () => !/backloggd\.com$/.test(location.hostname) || /[?&]qsdiag=1/.test(location.search);
+  const diagEnabled = () => !/(^|\.)backloggd\.com$/.test(location.hostname) || /[?&]qsdiag=1/.test(location.search);
   // v1.5.7 (race NO-GO): per-GAME snapshot map (was a single slot that leaked
   // across modal switches). Reconciled on modal close; cleared on Turbo.
   const modalOptimistic = new Map(); // gameId -> {prevStars, clicked}
@@ -4540,13 +4562,44 @@
   // lives in content/client.js and hands every record batch here; the scan
   // scheduling below (coalescing, minimum gap) is unchanged.
   function ownOnMutations(records) {
-    const relevant = records.some(rec => [...(rec.addedNodes || [])].some(n => {
-      if (n.nodeType !== 1 || !n.querySelectorAll) return false;
-      if (n.classList && n.classList.contains('qs-field')) return false;
-      if (n.matches && n.matches(SCAN_RELEVANT)) return true;
-      if (n.querySelector(SCAN_RELEVANT)) return true;
-      return !!(n.querySelector && n.querySelector('a[href*="/u/"]'));
-    }));
+    const relevant = records.some(rec => {
+      const added = [...(rec.addedNodes || [])].some(n => {
+        if (n.nodeType !== 1 || !n.querySelectorAll) return false;
+        if (n.classList && n.classList.contains('qs-field')) return false;
+        if (n.matches && n.matches(SCAN_RELEVANT)) return true;
+        if (n.querySelector(SCAN_RELEVANT)) return true;
+        return !!(n.querySelector && n.querySelector('a[href*="/u/"]'));
+      });
+      if (added) return true;
+      // In-place site updates carry no added nodes: an attribute write on a
+      // rating surface (data-rating/style/class), a text-node change inside
+      // one, or the removal of one must still schedule a scan, or the site
+      // re-rendering a rating in place would never reach the own surface.
+      // Our own painted nodes are excluded so our writes do not retrigger
+      // the sweep.
+      const isOurs = n => !!(n && n.nodeType === 1 && n.hasAttribute &&
+        (n.hasAttribute('data-qs-native') || n.hasAttribute('data-qs-local-written') ||
+         (n.classList && n.classList.contains('qs-field'))));
+      if (rec.type === 'attributes') {
+        const t = rec.target;
+        if (!t || t.nodeType !== 1 || isOurs(t)) return false;
+        const name = rec.attributeName;
+        if (name !== 'data-rating' && name !== 'style' && name !== 'class') return false;
+        if (t.matches && t.matches(SCAN_RELEVANT)) return true;
+        const p = t.parentElement;
+        return !!(p && p.nodeType === 1 && p.matches && p.matches(SCAN_RELEVANT));
+      }
+      if (rec.type === 'characterData') {
+        const p = rec.target && rec.target.parentElement;
+        if (!p || p.nodeType !== 1 || isOurs(p)) return false;
+        return !!(p.matches && p.matches(SCAN_RELEVANT));
+      }
+      return [...(rec.removedNodes || [])].some(n => {
+        if (n.nodeType !== 1 || !n.querySelectorAll) return false;
+        if (isOurs(n)) return false;
+        return !!(n.matches && n.matches(SCAN_RELEVANT)) || !!n.querySelector(SCAN_RELEVANT);
+      });
+    });
     if (relevant) { scan(records); return; }
     // A foreign node can be the only evidence that the shared modal was
     // re-rendered (the site may leave a plain node behind). Reconcile only the
@@ -5010,7 +5063,7 @@
     const { op, gameId } = d;
     // Both request channels are page-writable, so mutating/storage ops exist
     // only in the local harness (non-Backloggd host); the real site gets none.
-    const harness = !/backloggd\.com$/.test(location.hostname);
+    const harness = !/(^|\.)backloggd\.com$/.test(location.hostname);
     if (op === 'submit') {
       if (!harness) { bridgeRespond(d.reqId, op, 'error: forbidden', d.nonce); return; }
       bridgeRespond(d.reqId, op, 'accepted', d.nonce);

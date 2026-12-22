@@ -2,6 +2,17 @@
 
 ### Changed
 
+- (2.8.127) Content audit follow-ups. Clearing the last quarter rating now
+  puts the site's saved native histogram columns and axis legend back instead
+  of leaving the quarter-split chart standing. The show-others undo no longer
+  restores own-profile cards to the floored server value: the card undo pass
+  is skipped on the own-profile surface, which owns those cards. The own
+  surface's mutation classifier now reacts to in-place site updates (data-rating,
+  style and class attribute writes, text-node changes and removals inside
+  rating surfaces) while excluding our own painted nodes, and the three
+  unanchored backloggd hostname gates now use the same label-anchored check
+  as the client harness gate. The stale histogram-design comment is updated
+  to describe the current rebuild path.
 - (2.8.126) Background sync-engine audit remediation. Dead queue entries no
   longer count as "already queued", so a lost or local-mode edit for a game
   whose entry died is revived instead of skipped, and the migration pass only

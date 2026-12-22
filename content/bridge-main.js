@@ -150,7 +150,7 @@
   // chrome.storage.local (device key, every account's ratings, session) or drive
   // mutating ops through the bridge. The isolated side enforces the same gate -
   // this only keeps the production object minimal.
-  var harness = !/backloggd\.com$/.test(location.hostname);
+  var harness = !/(^|\.)backloggd\.com$/.test(location.hostname);
   var api = {
     bridge: true,
     get version() { return document.documentElement.dataset.bgdQsVersion || null; },
