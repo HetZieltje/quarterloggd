@@ -6,7 +6,7 @@ Quarterloggd is a Manifest V3 browser extension for [backloggd.com](https://back
 
 - **Quarter-star rating UI** (`content/own-profile.js`, `content/quarter-stars.css`): mirrors the native widget's glyph, font, size and colors, previews on hover in quarter steps, and commits values from 0.5 to 5.0.
 - **Just on this computer by default**: exact ratings live in `chrome.storage.local` and are restored on reload. This choice contacts no server.
-- **Optional server sync** (`background/sync.js`): rating edits are queued, pushed after a 2 s debounce, retried with backoff, and pulled on a 5-minute alarm.
+- **Optional server sync** (`background/sync.js`): rating edits are queued, pushed after a 2 s debounce, retried with backoff, and pulled every minute.
 - **Device identity without credentials** (`background/identity.js`): the service worker generates an ECDSA P-256 keypair and signs sync requests. Setting up sync requires a one-time code on a public Backloggd list; public profile text is the fallback.
 - **Other users' ratings** (`content/foreign.js`): on `/u/<username>/` pages, exact values are read from the server's read tier and painted into the existing star widgets, subject to each user's share flag.
 - **Popup and settings** (`popup.html`, `options.html`): on-this-computer or server sync choices, share and show-others toggles, sync status, Computers under Advanced, and backup and restore, with the newer rating kept when both copies have one.
@@ -25,7 +25,7 @@ See [PRIVACY.md](PRIVACY.md). When ratings are synced, the server stores your qu
 - `background/` - MV3 service worker (`sw.js`), storage (`store.js`, `keys.js`), sync (`sync.js`), identity (`identity.js`), setup (`connect.js`), computer management (`devices.js`), and proof-of-work (`pow.js`).
 - `options/` - setup flow (`connect-flow.js`), error messages (`error-copy.js`), styles for the settings page and popup, and the export/import core (`export-core.js`).
 - `icons/` - extension icons.
-- `test/` - unit suite and release packaging.
+- `test/` - unit suite plus CDP and preview harnesses.
 - `server/` - Cloudflare Worker sync backend (D1 migrations, route handlers, vitest suite).
 - `dev/` - build helpers: icon generation and release packaging.
 

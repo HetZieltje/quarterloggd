@@ -38,7 +38,7 @@ Releases of the `qs-sync-server` package in this directory. The root
 - CORS: `QS_CORS_ORIGINS` entries are normalized (extension origins preserved
   without becoming `null`), `json()` always emits `Vary: Origin`, and
   `https://www.backloggd.com` joins the default allowed origins.
-- Schema: new migration adds the ratings triggers, a partial live-corpus index
+- Schema: migration 0013 adds the ratings triggers, a partial live-corpus index
   for the read tier and an index on `verify_challenges(pubkey_jwk)`.
 
 ## 2.8.2
