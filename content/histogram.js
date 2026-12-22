@@ -367,6 +367,28 @@
     return painted;
   }
 
+  // Count-source selection shared by the histogram callers: given the
+  // currently live column list, decide where its counts come from - the
+  // saved native columns (originals), the already-built quarter columns
+  // (quarterDirect), or the live list as-is (neither). The idempotence rule
+  // treatColumns owns (the a[data-qs-native] marker lives on the anchor
+  // inside each column) is decided here once, so callers no longer
+  // duplicate it.
+  function countSource(cols) {
+    const out = { originals: null, quarterDirect: false };
+    if (!cols || !cols.length || !cols[0] || !cols[0].querySelector) return out;
+    if (!cols[0].querySelector('a[data-qs-native]')) return out;
+    const host = cols[0].parentElement;
+    if (host && host.__qsOriginalCols && host.__qsOriginalCols.length) {
+      out.originals = host.__qsOriginalCols;
+      return out;
+    }
+    if (cols.every(c => c && c.querySelector && c.querySelector('a[data-qs-native]'))) {
+      out.quarterDirect = true;
+    }
+    return out;
+  }
+
   // The axis legend must match the columns. With native quarter columns the
   // legend is rebuilt to one quarter label per column, placed under that
   // column; without them it only rewrites the site's minimum label to 0.5.
@@ -439,16 +461,30 @@
     });
   }
 
+  // The axis row associated with a host: the host's next or previous element
+  // sibling carrying a .subtitle-text (the site's legend row sits beside the
+  // histogram host; the same sibling search the own-profile restore uses).
+  function axisRowForHost(host) {
+    if (!host) return null;
+    for (const sib of [host.nextElementSibling, host.previousElementSibling]) {
+      if (sib && sib.querySelector && sib.querySelector('.subtitle-text')) return sib;
+    }
+    return null;
+  }
+
   // Undo the histogram treatment. While the host still carries its saved native
   // columns they go back and the generated quarter columns are dropped. When
   // the host carries no saved originals (the columns were never treated, or a
   // Turbo restore lost the saved set) there is nothing to put back, so the
   // columns are left exactly as the site left them and only the axis legend is
   // restored. A host stamped by the own-profile surface (owner 'own') is never
-  // touched, columns or legend. axisRow is the caller's located legend row, or
-  // null/undefined to skip the axis restore.
+  // touched, columns or legend. Every foreign-owned host is restored (a page
+  // can carry several treated foreign charts), and each restored host's axis
+  // row goes back. axisRow is the caller's located legend row, or null/undefined
+  // to skip that row.
   function undo(axisRow) {
-    let hostEl = null, ownHost = null;
+    const foreignHosts = [];
+    let ownHost = null;
     treatedHosts.forEach(h => {
       if (!h || !h.__qsOriginalCols) return;
       // Only a foreign-owned chart is the foreign surface's to undo: an
@@ -456,25 +492,37 @@
       // a show-others flip. A host with no owner stamp (a saved column set from
       // before the stamp existed) is treated as foreign.
       if (h.__qsOwner && h.__qsOwner !== 'foreign') { ownHost = h; return; }
-      hostEl = h;
+      foreignHosts.push(h);
     });
-    if (hostEl) {
-      hideNativeTip(false);
-      const orig = hostEl.__qsOriginalCols;
-      [...hostEl.children].forEach(c => { if (orig.indexOf(c) === -1) c.remove(); });
-      orig.forEach(c => hostEl.appendChild(c));
-      delete hostEl.__qsOriginalCols;
-      delete hostEl.__qsOwner;
-    } else if (ownHost) {
-      // The chart on this page is the own-profile surface's: its axis legend is
-      // part of that paint, so leave both alone.
+    if (!foreignHosts.length) {
+      // Nothing to put back; an own-only page keeps its chart and legend.
+      if (ownHost) return;
+      restoreAxis(axisRow);
       return;
     }
-    restoreAxis(axisRow);
+    // Every foreign-owned host goes back, not only the last one.
+    hideNativeTip(false);
+    foreignHosts.forEach(h => {
+      const orig = h.__qsOriginalCols;
+      [...h.children].forEach(c => { if (orig.indexOf(c) === -1) c.remove(); });
+      orig.forEach(c => h.appendChild(c));
+      delete h.__qsOriginalCols;
+      delete h.__qsOwner;
+    });
+    // Restore the axis of every restored host (each host owns its legend row),
+    // plus the caller's row when it is not one of them.
+    const rows = [];
+    if (axisRow && rows.indexOf(axisRow) === -1) rows.push(axisRow);
+    foreignHosts.forEach(h => {
+      const r = axisRowForHost(h);
+      if (r && rows.indexOf(r) === -1) rows.push(r);
+    });
+    rows.forEach(r => restoreAxis(r));
   }
 
   window.__bgdQSHistogram = {
     treatColumns: treatColumns,
-    rewriteAxis: rewriteAxis, restoreAxis: restoreAxis, undo: undo
+    rewriteAxis: rewriteAxis, restoreAxis: restoreAxis, undo: undo,
+    countSource: countSource
   };
 })();

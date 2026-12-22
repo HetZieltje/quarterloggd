@@ -1802,6 +1802,21 @@ test('popup ignores debug-log storage changes but refreshes for watched keys', a
   assert.equal(callsOf(ctx.chrome, 'qs2_getStatus').length, statusCalls + 1);
 });
 
+// options.js and popup.js each carry their own copy of the watched storage
+// key list (the pages are separate documents, so no shared constant);
+// load each copy from its source and assert the two lists are deep-equal.
+function watchedStorageKeysFrom(src, label) {
+  const m = /var\s+WATCHED_STORAGE_KEYS\s*=\s*(\[[^\]]*\])/.exec(src);
+  assert.ok(m, label + ' declares WATCHED_STORAGE_KEYS');
+  return eval(m[1]);
+}
+
+test('options and popup carry deep-equal WATCHED_STORAGE_KEYS lists', function () {
+  const optsKeys = watchedStorageKeysFrom(OPTIONS_SRC.source, 'options.js');
+  const popupKeys = watchedStorageKeysFrom(POPUP_SRC.source, 'popup.js');
+  assert.deepEqual(popupKeys, optsKeys);
+});
+
 test('options Check sync status keeps the other computers in the list', async function () {
   const ctx = bootOptions({
     fixtures: {

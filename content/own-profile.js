@@ -3633,6 +3633,8 @@
         // local value: the site rounds each rating to the nearest half star,
         // the local exact values are subtracted from the half bin they came
         // from and every local value then lands in its own quarter bin.
+        const hist = window.__bgdQSHistogram;
+        if (!hist) return; // module missing: leave the native histogram standing
         const qc = new Array(21).fill(0);
         let parsedCols = 0;
         // Re-treat idempotence (same rule as the foreign renderGraph): once
@@ -3643,16 +3645,26 @@
         // lost them leaves generated columns carrying exact per-quarter
         // counts, which are read directly with the moves skipped (they are
         // already baked in).
-        let countCols = cols, quarterDirect = false;
-        const firstTreated = cols[0] && cols[0].querySelector && cols[0].querySelector('a[data-qs-native]');
-        if (firstTreated) {
-          const colHost = cols[0].parentElement;
-          if (colHost && colHost.__qsOriginalCols && colHost.__qsOriginalCols.length) {
-            countCols = colHost.__qsOriginalCols;
-          } else if (cols.every(c => c.querySelector && c.querySelector('a[data-qs-native]'))) {
-            quarterDirect = true;
-          }
-        }
+        // countSource lives in the shared histogram module; fall back to the
+        // inline detection when an older module is still loaded so the page
+        // never breaks on the missing export.
+        const cs = typeof hist.countSource === 'function'
+          ? hist.countSource(cols)
+          : (() => {
+            const out = { originals: null, quarterDirect: false };
+            const firstTreated = cols[0] && cols[0].querySelector && cols[0].querySelector('a[data-qs-native]');
+            if (firstTreated) {
+              const colHost = cols[0].parentElement;
+              if (colHost && colHost.__qsOriginalCols && colHost.__qsOriginalCols.length) {
+                out.originals = colHost.__qsOriginalCols;
+              } else if (cols.every(c => c.querySelector && c.querySelector('a[data-qs-native]'))) {
+                out.quarterDirect = true;
+              }
+            }
+            return out;
+          })();
+        const countCols = cs.originals || cols;
+        const quarterDirect = cs.quarterDirect;
         const siteC = new Array(11).fill(0); // half-star bin -> site count
         countCols.forEach(col => {
           const a = col.querySelector('a[href]');
@@ -3702,8 +3714,6 @@
         // quarter bars from the prepared counts: one bar per quarter column,
         // hover/click wiring. Scaling by the largest DISPLAYED quarter count
         // (after the moves above) lives there.
-        const hist = window.__bgdQSHistogram;
-        if (!hist) return; // module missing: leave the native histogram standing
         // Rebuild the site's half-star columns into nineteen one-bar quarter
         // columns; the site's own CSS lays them out as equal-share columns.
         // The rebuild detaches the captured columns from the host, so the
@@ -3808,10 +3818,28 @@
   // scroll them in. Only an UNFILTERED status list is read (a platform, year,
   // genre or rating filter narrows the list, and absence would prove nothing),
   // and the union must match the page's own "Showing N games" count.
-  function showingCount() {
-    const el = [...document.querySelectorAll('p.subtitle-text')]
-      .find(p => /Showing\s+\d+\s+games?/i.test(p.textContent || ''));
-    if (!el) return null;
+  function showingCount(root) {
+    const scope = root || document;
+    const candidates = [...scope.querySelectorAll('p.subtitle-text')]
+      .filter(p => (!p.closest || !p.closest('.modal')) && /Showing\s+\d+\s+games?/i.test(p.textContent || ''));
+    if (!candidates.length) return null;
+    const grid = (scope.getElementById && scope.getElementById('user_games')) ||
+      (scope.querySelector && scope.querySelector('#user_games')) || null;
+    let el = candidates[0];
+    if (grid) {
+      let best = null, bestDepth = Infinity;
+      candidates.forEach(p => {
+        let d = 0;
+        for (let n = p; n; n = n.parentElement, d++) {
+          if (n.contains && n.contains(grid)) {
+            if (d < bestDepth) { bestDepth = d; best = p; }
+            break;
+          }
+        }
+      });
+      if (!best) return null;
+      el = best;
+    }
     const m = /Showing\s+(\d+)\s+games?/i.exec(el.textContent || '');
     return m ? parseInt(m[1], 10) : null;
   }
@@ -3826,106 +3854,154 @@
     }
     return true;
   }
-  function nextPageSrc(root) {
-    const frame = root.querySelector('turbo-frame#games_pagination[src]');
-    if (!frame) return null;
-    try {
-      const u = new URL(frame.getAttribute('src'), location.href);
-      return u.origin === location.origin ? u.href : null;
-    } catch (_) { return null; }
+  function hasNextPagerLink(root, currentUrl) {
+    let here;
+    try { here = new URL(currentUrl); } catch (_) { return true; }
+    const herePage = parseInt(here.searchParams.get('page') || '1', 10) || 1;
+    return [...root.querySelectorAll('nav.pagy a[href], .pagination a[href]')].some(a => {
+      const rel = (a.getAttribute('rel') || '').toLowerCase();
+      if (/\bnext\b/.test(rel)) return true;
+      try {
+        const u = new URL((a.getAttribute('href') || '').replace(/&amp;/g, '&'), here.href);
+        if (u.origin !== here.origin) return false;
+        const pm = /\/page\/(\d+)\/?$/.exec(u.pathname);
+        const p = pm ? parseInt(pm[1], 10) : (parseInt(u.searchParams.get('page') || '1', 10) || 1);
+        if (u.pathname !== here.pathname && !pm) return true;
+        return p > herePage;
+      } catch (_) { return true; }
+    });
   }
-  function readCompleteList(cards, done) {
-    const total = showingCount();
-    if (total == null || !cleanStatusList()) { done(null); return; }
-    // The live document is only page 1 of the walk. A clean status list opened
-    // past the first page would seed `seen` with a slice and then walk only
-    // forward, ending "complete" while page-1 games are missing; refuse the
-    // proof off the first page.
-    let herePage = '1';
-    try { herePage = new URL(location.href).searchParams.get('page') || '1'; } catch (_) {}
-    if (herePage !== '1') { done(null); return; }
-    const seen = new Set(cards.map(c => c.gid));
-    let next = nextPageSrc(document);
+  function nextPageState(root, currentUrl) {
+    const frame = root.querySelector('turbo-frame#games_pagination[src]');
+    if (!frame) {
+      return hasNextPagerLink(root, currentUrl)
+        ? { state: 'invalid', url: null }
+        : { state: 'none', url: null };
+    }
+    // The frame src carries the HTML entity (&amp;) for its query separator;
+    // decode it before resolving so the page parameter is kept.
+    const raw = (frame.getAttribute('src') || '').replace(/&amp;/g, '&').trim();
+    if (!raw) return { state: 'none', url: null };
+    let u;
+    try { u = new URL(raw, currentUrl); }
+    catch (_) { return { state: 'invalid', url: null }; }
+    let baseOrigin = location.origin;
+    try { baseOrigin = new URL(location.href).origin; } catch (_) {}
+    if (u.origin !== baseOrigin) return { state: 'invalid', url: null };
+    // A frame repeating the current URL is a pagination loop: end the chain
+    // with what we have instead of burning hops until the cap.
+    if (u.href === currentUrl) return { state: 'repeat', url: null };
+    return { state: 'next', url: u.href };
+  }
+  function parseCollectionPage(html, currentUrl) {
+    if (typeof DOMParser !== 'function') return null;
+    let doc;
+    try { doc = new DOMParser().parseFromString(html, 'text/html'); }
+    catch (_) { return null; }
+    if (!doc) return null;
+    // A turbo_stream response wraps appended markup in <turbo-stream><template>.
+    const tpls = [...doc.querySelectorAll('turbo-stream template')];
+    const roots = tpls.length ? tpls.map(t => t.content || t) : [doc];
+    const gids = [];
+    roots.forEach(root => {
+      const grid = (root.getElementById && root.getElementById('user_games')) ||
+        (root.querySelector && root.querySelector('#user_games')) || null;
+      const cardRoot = grid || root;
+      [...cardRoot.querySelectorAll('.col-cus-user-games')].forEach(col => {
+        const card = col.querySelector('.user-rating[game_id]') || col.querySelector('[game_id]');
+        const gid = card ? String(card.getAttribute('game_id')) : '';
+        if (/^\d+$/.test(gid)) gids.push(gid);
+      });
+    });
+    let pager = { state: 'none', url: null };
+    for (let i = 0; i < roots.length; i++) {
+      const p = nextPageState(roots[i], currentUrl);
+      if (p.state !== 'none') { pager = p; break; }
+    }
+    if (pager.state === 'none' && tpls.length) pager = nextPageState(doc, currentUrl);
+    return { total: showingCount(doc), gids, pager };
+  }
+  // Shared pagination walker for both the live document (seeds seen from the
+  // rendered page-1 cards and walks forward via turbo-frame) and fetched status
+  // tabs (starts empty and fetches from page 1). Returns the complete gid set,
+  // or null whenever completeness cannot be proven.
+  function walkTabPages(opts, done) {
+    let total = opts.total != null ? opts.total : null;
+    const seen = new Set(opts.seed || []);
+    let currentUrl;
+    try { currentUrl = new URL(opts.startUrl, location.href).href; }
+    catch (_) { done(null); return; }
+    if (opts.live) {
+      if (total == null || !cleanStatusList()) { done(null); return; }
+      // The live document is only page 1 of the walk. A clean status list opened
+      // past the first page would seed `seen` with a slice and then walk only
+      // forward, ending "complete" while page-1 games are missing; refuse the
+      // proof off the first page.
+      let herePage = '1';
+      try { herePage = new URL(currentUrl).searchParams.get('page') || '1'; } catch (_) {}
+      if (herePage !== '1') { done(null); return; }
+    }
     let hops = 0;
-    const step = () => {
-      if (seen.size >= total) { done(seen); return; }
-      // The pagination chain ending is the real completeness signal: the site
-      // serves every page it has, and its "Showing N" subtitle can overcount
-      // (it claims more games than it renders), so a short-but-exhausted chain
-      // is still a complete read. Only the hop cap leaves it unknown.
-      if (!next) { done(seen); return; }
+    const advance = (pager) => {
+      if (total != null && seen.size >= total) { done(seen); return; }
+      // The pagination chain ending (no next pager, or a repeated current URL)
+      // is the completeness signal when "Showing N" overcounts; cross-origin,
+      // invalid frames, missing pagers beside a nav next link, and the hop cap
+      // all leave the walk incomplete.
+      if (pager.state === 'none' || pager.state === 'repeat') {
+        done(total != null ? seen : null);
+        return;
+      }
+      if (pager.state !== 'next') { done(null); return; }
       if (hops >= 30) { done(null); return; }
       hops++;
-      fetch(next, { credentials: 'same-origin' })
+      currentUrl = pager.url;
+      fetchPage();
+    };
+    const fetchPage = () => {
+      fetch(currentUrl, { credentials: 'same-origin' })
         .then(r => r.ok ? r.text() : '')
         .then(html => {
           if (!html) { done(null); return; }
-          const doc = new DOMParser().parseFromString(html, 'text/html');
-          // The stream is a <turbo-stream action="append"> wrapping a
-          // <template>; its cards live in the template content.
-          const tpl = doc.querySelector('turbo-stream template');
-          const root = tpl ? tpl.content : doc;
-          [...root.querySelectorAll('.col-cus-user-games')].forEach(col => {
-            const card = col.querySelector('[game_id]');
-            const gid = card ? String(card.getAttribute('game_id')) : '';
-            if (/^\d+$/.test(gid)) seen.add(gid);
-          });
-          next = nextPageSrc(root) || nextPageSrc(doc);
-          step();
+          const parsed = parseCollectionPage(html, currentUrl);
+          if (!parsed) { done(null); return; }
+          // Remember the total from the first full page: later turbo fragments
+          // carry no "Showing N" subtitle.
+          if (total == null && parsed.total != null) total = parsed.total;
+          parsed.gids.forEach(gid => seen.add(gid));
+          if (total == null) { done(null); return; }
+          advance(parsed.pager);
         })
         .catch(() => done(null));
     };
-    step();
+    if (opts.live) {
+      advance(nextPageState(document, currentUrl));
+    } else {
+      fetchPage();
+    }
+  }
+  function readCompleteList(cards, done) {
+    walkTabPages({
+      live: true,
+      startUrl: location.href,
+      total: showingCount(document),
+      seed: cards.map(c => c.gid),
+    }, done);
   }
   // Fetch one status tab's complete card set from scratch (the current tab is
   // read from the live document by readCompleteList; the other three need their
   // own fetch). Returns the gid set, or null when the tab cannot be shown
-  // complete (no readable "Showing N", a dead page, or the hop cap).
+  // complete (no readable "Showing N", a dead page, invalid/cross-origin pager,
+  // or the hop cap).
   function fetchTabGids(tab, done) {
     const self = selfUsername();
     if (!self) { done(null); return; }
-    let url = '/u/' + encodeURIComponent(self) + '/games/' + tab;
-    const seen = new Set();
-    let hops = 0;
-    // The total is read once from the first full page and remembered: the later
-    // turbo fragments carry no "Showing N" subtitle, and overwriting the total
-    // with null there would mark an exhausted chain unknown.
-    let total = null;
-    const step = () => {
-      fetch(url, { credentials: 'same-origin' })
-        .then(r => r.ok ? r.text() : '')
-        .then(html => {
-          if (!html) { done(null); return; }
-          // Regex extraction, not DOMParser: this runs on fetched fragments in
-          // the content sandbox and only needs the total, the card ids and the
-          // next-page frame, all of which are plain attributes in the markup.
-          const m = /Showing\s+(\d+)\s+games?/i.exec(html);
-          if (m) total = parseInt(m[1], 10);
-          const gidRe = /game_id="(\d+)"/g;
-          let gm;
-          while ((gm = gidRe.exec(html)) !== null) seen.add(gm[1]);
-          if (total != null && seen.size >= total) { done(seen); return; }
-          const frame = /<turbo-frame[^>]*id="games_pagination"[^>]*src="([^"]+)"/.exec(html) ||
-            /<turbo-frame[^>]*src="([^"]+)"[^>]*id="games_pagination"/.exec(html);
-          // Chain ended: complete when the site gave a readable total, unknown otherwise.
-          if (!frame) { done(total != null ? seen : null); return; }
-          if (hops >= 30) { done(null); return; }
-          // The frame src carries the HTML entity (&amp;) for its query separator;
-          // using it raw drops the page parameter and re-fetches the same page
-          // forever, so decode it before resolving. A frame that repeats the
-          // current URL is the same loop: end the chain with what we have.
-          const nextUrl = frame[1].replace(/&amp;/g, '&');
-          let resolved;
-          try { resolved = new URL(nextUrl, location.href).href; }
-          catch (_) { done(null); return; }
-          if (resolved === url) { done(total != null ? seen : null); return; }
-          hops++;
-          url = resolved;
-          step();
-        })
-        .catch(() => done(null));
-    };
-    step();
+    walkTabPages({
+      live: false,
+      startUrl: '/u/' + encodeURIComponent(self) + '/games/' + tab,
+      total: null,
+      seed: null,
+    }, done);
   }
   // The union of every status tab's complete card set: the live document's tab
   // via readCompleteList plus the other three fetched. null when any tab cannot
@@ -4527,9 +4603,8 @@
   // .star-rating-search container (radio ids rating_<value>_<gameId>) plus an
   // adjacent #delete_rating_<gameId> button carrying game_log_id. The server-
   // rendered markup (radio names, wrapper structure) is not in the JS bundle and
-  // the site is behind an anti-bot wall, so capture it here on first sight —
-  // console + chrome.storage.local (key bgd_qs_diag_search) — to write the
-  // per-surface handler against real DOM.
+  // the site is behind an anti-bot wall, so capture it here on first sight via
+  // console to write the per-surface handler against real DOM.
   let searchDiag = false;
   function diagSearch() {
     if (!diagEnabled() || searchDiag) return;
@@ -4546,11 +4621,6 @@
       console.log(LOG, 'delete button sample:', del.outerHTML.slice(0, 300),
         JSON.stringify({ id: del.id, gameLogId: del.getAttribute('game_log_id'), cls: del.className }));
     }
-    try {
-      chrome.storage.local.set({
-        bgd_qs_diag_search: JSON.stringify({ at: Date.now(), url: location.href, radios, html: first.outerHTML.slice(0, 3000) }),
-      }, () => {});
-    } catch (_) {}
   }
 
   // Relevance filter (mirrors the foreign added-node classification): our own .qs-field

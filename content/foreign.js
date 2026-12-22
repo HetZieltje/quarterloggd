@@ -1014,23 +1014,20 @@
     // surface reads local storage for the same moves).
     const qc = new Array(21).fill(0);
     let parsed = 0; // columns whose count we could actually read
-    // Re-treat idempotence: once treated, the live columns are the generated
-    // quarter ones - their rating:N hrefs carry the floored half-star bin and
-    // their tip texts the per-quarter count, so parsing them as native columns
-    // would re-bin every count into the wrong bucket. The saved native
-    // originals are the count source (the same set histogram.js rebuilds
-    // from). A Turbo restore that lost them leaves only generated columns,
-    // which still carry exact per-quarter counts: read those directly and
-    // skip the moves, which are already baked into them.
+    // The count source is decided by the shared histogram API (countSource)
+    // when it is available: once treated, the live columns are the generated
+    // quarter ones - their rating:N hrefs carry the floored half-star bin
+    // and their tip texts the per-quarter count, so parsing them as native
+    // columns would re-bin every count into the wrong bucket. The saved
+    // native originals are the count source (the same set histogram.js
+    // rebuilds from). A Turbo restore that lost them leaves only
+    // generated columns, which still carry exact per-quarter counts:
+    // read those directly and skip the moves.
     let countCols = cols, quarterDirect = false;
-    const firstTreated = cols[0].querySelector && cols[0].querySelector('a[data-qs-native]');
-    if (firstTreated) {
-      const host = cols[0].parentElement;
-      if (host && host.__qsOriginalCols && host.__qsOriginalCols.length) {
-        countCols = host.__qsOriginalCols;
-      } else if (cols.every(c => c.querySelector && c.querySelector('a[data-qs-native]'))) {
-        quarterDirect = true;
-      }
+    if (hist && typeof hist.countSource === 'function') {
+      const src = hist.countSource(cols);
+      countCols = src.originals || cols;
+      quarterDirect = src.quarterDirect === true;
     }
     countCols.forEach(col => {
       const a = col.querySelector('a[href]');

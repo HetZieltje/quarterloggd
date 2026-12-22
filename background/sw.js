@@ -1676,7 +1676,6 @@
         case 'qs2_verifyPowSolve': return await verifyPowSolve(msg);
         case 'qs2_verifyPowComplete': return await verifyPowComplete(msg);
         case 'qs2_deleteCloudAccount': return await deleteCloudAccount(msg);
-        case 'qs2_listServerDevices': return await listServerDevices();
         case 'qs2_getDebugLog': return await getDebugLog();
         default: return { ok: false, error: 'unknown_type' };
       }

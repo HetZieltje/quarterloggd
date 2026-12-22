@@ -2,6 +2,22 @@
 
 ### Changed
 
+- (2.8.129) Content audit remediation, second wave. The live-document and
+  fragment tab walkers are now one shared pagination walker: entity-decoded
+  turbo-frame src, repeat-URL chain stop, same-origin check, grid-scoped
+  Showing N total with a hard incomplete result whenever completeness cannot
+  be proven, DOMParser-only card extraction that ignores ids outside the
+  collection grid, and the page-1 refusal for the live path both kept inside
+  the shared walker. The out-of-band bgd_qs_diag_search storage write is gone
+  and the diagnostics stay console-only. The own-profile and foreign
+  idempotence state machines now share the histogram module's countSource
+  source selection, with a runtime fallback so a missing sibling module never
+  breaks the page. The foreign undo pass restores every treated foreign host
+  and each host's axis legend instead of only the last one. resetIdentity
+  clears the cached bgd_qs_self name so a same-tab account switch or logout
+  cannot drive the gates with the old name. The dead qs2_listServerDevices
+  message case is removed, and a unit test now asserts the options and popup
+  watched-key lists stay deep-equal.
 - (2.8.128) Server audit implementation. users.ratings_count is now maintained
   by AFTER INSERT/UPDATE/DELETE triggers on ratings and the per-user cap is
   enforced inside the guarded upsert statement, closing the double-increment

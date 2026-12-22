@@ -319,6 +319,10 @@
     selfUsernameMissAt = 0;
     sessionReportSeq++;
     lastSessionReport = null; // v2.4.0: re-report the pair after a navigation
+    // The sessionStorage mirror of the cache must go too: without it a
+    // same-tab account switch or logout on a page with no identity marker
+    // would rehydrate the old name from sessionStorage.
+    try { sessionStorage.removeItem('bgd_qs_self'); } catch (_) { /* dead context */ }
   }
   window.__bgdQSClient = {
     selfUsername: selfUsername,

@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('./harness.js');
 const {
-  createRig, ratingField, gamePageMeta, csrfToken, setStarRects,
+  ContentElement, createRig, ratingField, gamePageMeta, csrfToken, setStarRects,
 } = require('./content-fixtures.js');
 
 const CLIENT_SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'content', 'client.js'), 'utf8');
@@ -429,6 +429,7 @@ test('the personal-ratings histogram buckets each local quarter exactly and neve
   // Capture the quarter buckets the shared histogram module is handed.
   let capturedQc = null;
   rig.windowObj.__bgdQSHistogram = {
+    countSource: () => ({ originals: null, quarterDirect: false }),
     treatColumns: (cols, qc) => { capturedQc = qc; return 0; },
     rewriteAxis: () => {},
   };
@@ -448,6 +449,80 @@ test('the personal-ratings histogram buckets each local quarter exactly and neve
  * 5) Stale capture reconciliation against the site's own listing
  * ------------------------------------------------------------------ */
 
+// Minimal DOMParser backed by ContentElement so the shared pagination walker
+// can parse fetched pages and <turbo-stream><template> fragments inside the vm
+// sandbox. Attribute values intentionally stay raw (without decoding &amp;) so
+// the tests also exercise own-profile.js's entity decoding.
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+function makeFakeDOMParser() {
+  return class FakeDOMParser {
+    parseFromString(html) {
+      const s = String(html || '');
+      const fakeDoc = {
+        _byId: new Map(),
+        getElementById(id) { return fakeDoc._byId.get(id) || null; },
+        querySelectorAll(sel) { return root.querySelectorAll(sel); },
+        querySelector(sel) { return root.querySelector(sel); },
+      };
+      const root = new ContentElement('body', fakeDoc);
+      const stack = [root];
+      const tokenRe = /<!--[\s\S]*?-->|<\/([A-Za-z][\w-]*)\s*>|<([A-Za-z][\w-]*)([^>]*?)(\/?)>|([^<]+)/g;
+      let m;
+      while ((m = tokenRe.exec(s)) !== null) {
+        if (m[0].indexOf('<!--') === 0) continue;
+        if (m[1]) {
+          const closeTag = m[1].toUpperCase();
+          for (let i = stack.length - 1; i > 0; i--) {
+            if (stack[i].tagName === closeTag) { stack.length = i; break; }
+          }
+          continue;
+        }
+        if (m[2]) {
+          const tag = m[2].toLowerCase();
+          const upper = tag.toUpperCase();
+          const el = new ContentElement(tag, fakeDoc);
+          const attrRe = /([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+          let am;
+          while ((am = attrRe.exec(m[3] || '')) !== null) {
+            const val = am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] !== undefined ? am[4] : ''));
+            el.setAttribute(am[1], val);
+          }
+          stack[stack.length - 1].appendChild(el);
+          if (tag === 'script' || tag === 'style') {
+            const endRe = new RegExp('</' + tag + '\\s*>', 'i');
+            endRe.lastIndex = 0;
+            const rest = s.slice(tokenRe.lastIndex);
+            const em = endRe.exec(rest);
+            if (em) {
+              el.textContent = rest.slice(0, em.index);
+              tokenRe.lastIndex += em.index + em[0].length;
+            }
+            continue;
+          }
+          if (tag === 'template') {
+            const fragDoc = {
+              _byId: new Map(),
+              getElementById(id) { return fragDoc._byId.get(id) || null; },
+            };
+            const content = new ContentElement('#fragment', fragDoc);
+            content.getElementById = (id) => fragDoc._byId.get(id) || null;
+            el.content = content;
+            if (!m[4]) stack.push(Object.assign(content, { tagName: upper, _isTemplateSlot: true, _el: el }));
+            continue;
+          }
+          if (!m[4] && !VOID_TAGS.has(tag)) stack.push(el);
+          continue;
+        }
+        if (m[5]) {
+          const parent = stack[stack.length - 1];
+          parent._ownText = (parent._ownText || '') + m[5];
+        }
+      }
+      return fakeDoc;
+    }
+  };
+}
+
 // Boots the own-profile surface on a collection page with a #user_games grid.
 // cards are [gameId, site data-rating, optional extra attributes] triples;
 // pager is a link to another page.
@@ -464,6 +539,7 @@ function bootCollection(seed, cards, opts) {
     },
     fetch: o.fetch,
   });
+  rig.sandbox.DOMParser = makeFakeDOMParser();
   // Identity: the nav "My Profile" link resolves the signed-in account.
   const nav = rig.doc.createElement('a');
   nav.textContent = 'My Profile';
@@ -484,6 +560,12 @@ function bootCollection(seed, cards, opts) {
       col.appendChild(card);
       grid.appendChild(col);
     });
+  }
+  if (o.frameSrc) {
+    const frame = rig.doc.createElement('turbo-frame');
+    frame.id = 'games_pagination';
+    frame.setAttribute('src', o.frameSrc);
+    rig.doc.body.appendChild(frame);
   }
   if (o.pager) {
     const pager = rig.doc.createElement('nav');
@@ -590,13 +672,18 @@ test('the per-tab reader keeps the first page total across a subtitle-less fragm
           return Promise.resolve({
             ok: true, status: 200, text: () => Promise.resolve(
               '<p class="subtitle-text">Showing 2 games</p>' +
-              '<div game_id="1"></div>' +
+              '<div id="user_games"><div class="col-cus-user-games"><div class="user-rating" game_id="1"></div></div></div>' +
               '<turbo-frame id="games_pagination" src="/u/TestUser/games/played/page/2"></turbo-frame>'),
           });
         }
         // The fragment page carries no subtitle and no frame: the remembered
         // total (2) must still make the exhausted chain complete.
-        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<div game_id="2"></div>') });
+        return Promise.resolve({
+          ok: true, status: 200, text: () => Promise.resolve(
+            '<turbo-stream action="append"><template>' +
+            '<div class="col-cus-user-games"><div class="user-rating" game_id="2"></div></div>' +
+            '</template></turbo-stream>'),
+        });
       }
       return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
     },
@@ -625,7 +712,7 @@ test('the per-tab reader decodes the entity frame src and stops on a repeated pa
           return Promise.resolve({
             ok: true, status: 200, text: () => Promise.resolve(
               '<p class="subtitle-text">Showing 5 games</p>' +
-              '<div game_id="1"></div>' +
+              '<div id="user_games"><div class="col-cus-user-games"><div class="user-rating" game_id="1"></div></div></div>' +
               '<turbo-frame id="games_pagination" src="/u/TestUser/games/played?page=2&amp;slug=x"></turbo-frame>'),
           });
         }
@@ -633,7 +720,7 @@ test('the per-tab reader decodes the entity frame src and stops on a repeated pa
         // instead of re-fetching the same page until the hop cap.
         return Promise.resolve({
           ok: true, status: 200, text: () => Promise.resolve(
-            '<div game_id="2"></div>' +
+            '<div class="col-cus-user-games"><div class="user-rating" game_id="2"></div></div>' +
             '<turbo-frame id="games_pagination" src="/u/TestUser/games/played?page=2&slug=x"></turbo-frame>'),
         });
       }
@@ -647,6 +734,174 @@ test('the per-tab reader decodes the entity frame src and stops on a repeated pa
   assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_501'), false, 'absent capture retired once the chain ended');
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_1'), 4.5, 'listed capture kept');
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_2'), 4.5, 'page-2 listed capture kept');
+});
+
+test('fetchTabGids ignores ids outside the collection card nodes', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_601: 4, // real card inside #user_games .col-cus-user-games
+    bgd_qs_stars_TestUser_602: 4, // bare div outside .col-cus-user-games
+    bgd_qs_stars_TestUser_603: 4, // text inside <script>
+    bgd_qs_stars_TestUser_604: 4, // .col-cus-user-games outside #user_games
+  }, [], {
+    noGrid: true,
+    pathname: '/u/TestUser/',
+    fetch: (url) => {
+      if (String(url).indexOf('/games/played') !== -1) {
+        return Promise.resolve({
+          ok: true, status: 200, text: () => Promise.resolve(
+            '<div class="sidebar"><p class="subtitle-text">Showing 99 games</p>' +
+            '<div class="col-cus-user-games"><div class="user-rating" game_id="604"></div></div></div>' +
+            '<div class="modal"><p class="subtitle-text">Showing 50 games</p></div>' +
+            '<div class="collection"><p class="subtitle-text">Showing 1 games</p>' +
+            '<div id="user_games"><div class="col-cus-user-games"><div class="user-rating" game_id="601"></div></div></div></div>' +
+            '<div game_id="602"></div>' +
+            '<script>var raw = \'game_id="603"\';</script>'),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
+    },
+  });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_601'), 4, 'card inside #user_games kept');
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_602'), false, 'bare game_id outside card ignored and retired');
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_603'), false, 'script game_id ignored and retired');
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_604'), false, 'card outside #user_games ignored and retired');
+});
+
+test('a cross-origin frame src ends the chain as incomplete and retires nothing', async () => {
+  const fetched = [];
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_701: 4.5, // absent from page 1
+    bgd_qs_stars_TestUser_1: 4.5,   // listed on page 1
+  }, [], {
+    noGrid: true,
+    pathname: '/u/TestUser/',
+    fetch: (url) => {
+      const u = String(url);
+      fetched.push(u);
+      if (u.indexOf('/games/played') !== -1) {
+        return Promise.resolve({
+          ok: true, status: 200, text: () => Promise.resolve(
+            '<p class="subtitle-text">Showing 5 games</p>' +
+            '<div id="user_games"><div class="col-cus-user-games"><div class="user-rating" game_id="1"></div></div></div>' +
+            '<turbo-frame id="games_pagination" src="https://other.example/u/TestUser/games/played?page=2"></turbo-frame>'),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
+    },
+  });
+  await rig.settle();
+
+  assert.equal(fetched.some(u => u.indexOf('other.example') !== -1), false, 'cross-origin frame never fetched');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_701'), 4.5, 'incomplete proof retires nothing');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_1'), 4.5, 'listed capture kept');
+
+  const liveRig = bootCollection({
+    bgd_qs_stars_TestUser_702: 4.5,
+    bgd_qs_stars_TestUser_2: 4.5,
+  }, [['2', '9']], {
+    pathname: '/u/TestUser/games/played/',
+    subtitle: 'Showing 5 games',
+    frameSrc: 'https://other.example/u/TestUser/games/played?page=2',
+    fetch: () => Promise.resolve({
+      ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>'),
+    }),
+  });
+  await liveRig.settle();
+
+  assert.equal(liveRig.fetchCalls.some(c => c.url.indexOf('other.example') !== -1), false, 'live cross-origin frame never fetched');
+  assert.equal(liveRig.storage.data.get('bgd_qs_stars_TestUser_702'), 4.5, 'live cross-origin frame retires nothing');
+});
+
+test('seen below total with no confirmed pager end returns null so nothing retires', async () => {
+  // Hop cap hit while valid next-page frames keep arriving.
+  let page = 1;
+  const rigHop = bootCollection({
+    bgd_qs_stars_TestUser_801: 4,
+    bgd_qs_stars_TestUser_1: 4,
+  }, [], {
+    noGrid: true,
+    pathname: '/u/TestUser/',
+    fetch: (url) => {
+      if (String(url).indexOf('/games/played') !== -1) {
+        const cur = page++;
+        return Promise.resolve({
+          ok: true, status: 200, text: () => Promise.resolve(
+            (cur === 1 ? '<p class="subtitle-text">Showing 50 games</p>' : '') +
+            '<div id="user_games"><div class="col-cus-user-games"><div class="user-rating" game_id="' + cur + '"></div></div></div>' +
+            '<turbo-frame id="games_pagination" src="/u/TestUser/games/played?page=' + (cur + 1) + '"></turbo-frame>'),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
+    },
+  });
+  await rigHop.settle();
+  await rigHop.settle();
+  // The failed proof resets the reconcile key, so a later scan retries the tab:
+  // each retry re-fetches only the root page, which carries no "Showing N" here
+  // (the mock subtitles just the first response), and aborts before paging.
+  // Count the paged fetches instead: exactly the 30 hops past page 1.
+  const paged = rigHop.fetchCalls.filter(c => c.url.indexOf('/games/played') !== -1 && /[?&]page=/.test(c.url));
+  assert.equal(paged.length, 30, 'stopped at the 30-hop cap');
+  assert.ok(rigHop.fetchCalls.filter(c => c.url.indexOf('/games/played') !== -1).length >= 31, 'walked the root plus 30 hops at least once');
+  assert.equal(rigHop.storage.data.get('bgd_qs_stars_TestUser_801'), 4, 'hop-cap walk retires nothing');
+
+  // No turbo-frame, but a nav.pagy next-page link remains with seen < total.
+  const rigNav = bootCollection({
+    bgd_qs_stars_TestUser_802: 4,
+    bgd_qs_stars_TestUser_1: 4,
+  }, [], {
+    noGrid: true,
+    pathname: '/u/TestUser/',
+    fetch: (url) => {
+      if (String(url).indexOf('/games/played') !== -1) {
+        return Promise.resolve({
+          ok: true, status: 200, text: () => Promise.resolve(
+            '<p class="subtitle-text">Showing 5 games</p>' +
+            '<div id="user_games"><div class="col-cus-user-games"><div class="user-rating" game_id="1"></div></div></div>' +
+            '<nav class="pagy nav"><a href="/u/TestUser/games/played?page=2">Next</a></nav>'),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
+    },
+  });
+  await rigNav.settle();
+  assert.equal(rigNav.storage.data.get('bgd_qs_stars_TestUser_802'), 4, 'unconfirmed pager end with nav next link retires nothing');
+});
+
+test('the shared walker stops on a repeated URL from a live fragment walk too', async () => {
+  const pageUrls = [];
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_901: 3.5, // nowhere in the collection
+    bgd_qs_stars_TestUser_1: 4.5,   // live page 1
+    bgd_qs_stars_TestUser_2: 4.5,   // turbo-stream fragment page 2
+  }, [['1', '9']], {
+    pathname: '/u/TestUser/games/played/',
+    subtitle: 'Showing 5 games',
+    frameSrc: '/u/TestUser/games/played/?page=2&amp;slug=x',
+    fetch: (url) => {
+      const u = String(url);
+      if (u.indexOf('/games/played') !== -1) {
+        pageUrls.push(u);
+        return Promise.resolve({
+          ok: true, status: 200, text: () => Promise.resolve(
+            '<turbo-stream action="append"><template>' +
+            '<div class="col-cus-user-games"><div class="user-rating" game_id="2"></div></div>' +
+            '<turbo-frame id="games_pagination" src="/u/TestUser/games/played/?page=2&amp;slug=x"></turbo-frame>' +
+            '</template></turbo-stream>'),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
+    },
+  });
+  await rig.settle();
+
+  assert.equal(pageUrls.length, 1, 'live fragment walk decoded &amp; and stopped on repeat URL');
+  assert.equal(pageUrls[0].indexOf('&amp;'), -1, 'live walk decoded the entity separator');
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_901'), false, 'absent capture retired once the chain ended');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_1'), 4.5, 'live page-1 capture kept');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_2'), 4.5, 'fragment page-2 capture kept');
 });
 
 test('a rating page with another active filter is not treated as the whole bin', async () => {
