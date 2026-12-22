@@ -475,7 +475,6 @@
 
   window.__bgdQSHistogram = {
     treatColumns: treatColumns,
-    layoutHistogram: layoutHistogram,
     rewriteAxis: rewriteAxis, restoreAxis: restoreAxis, undo: undo
   };
 })();

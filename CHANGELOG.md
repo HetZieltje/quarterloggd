@@ -2,6 +2,18 @@
 
 ### Changed
 
+- (2.8.125) Audit remediation across the retirement, seed and read-tier paths.
+  The own-profile surface no longer mistakes an adopted positive site rating for
+  a user clear (which queued a tombstone and deleted the server rating), the
+  own server seed revalidates scope and epoch and only writes keys that are still
+  absent, the cross-tab union cache is reset on navigation and scope switches and
+  is only trusted when every column contributed a card, the stale-capture removal
+  callbacks recheck the epoch and the per-game busy flag, the live-document list
+  reader refuses a clean status list opened past its first page, and the service
+  worker now walks the read tier's cursor so profiles above the 500-row page cap
+  are no longer truncated. Also drops an unused histogram export, syncs the
+  server package version to its changelog, and adds the missing pagination
+  regression test for the entity-encoded frame src and the repeated-page guard.
 - (2.8.124) Deleting a game from the site now actually retires its capture and
   drops it from the personal ratings histogram. The cross-tab absence proof
   walked the played collection's pagination by reading the next-page frame's

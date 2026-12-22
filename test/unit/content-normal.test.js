@@ -607,6 +607,48 @@ test('the per-tab reader keeps the first page total across a subtitle-less fragm
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_1'), 4.5, 'listed capture kept');
 });
 
+test('the per-tab reader decodes the entity frame src and stops on a repeated page URL', async () => {
+  const playedUrls = [];
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_501: 3.5, // nowhere in the collection
+    bgd_qs_stars_TestUser_1: 4.5,   // listed on played page 1
+    bgd_qs_stars_TestUser_2: 4.5,   // listed on played page 2
+  }, [], {
+    noGrid: true,
+    pathname: '/u/TestUser/',
+    fetch: (url) => {
+      const u = String(url);
+      if (u.indexOf('/games/played') !== -1) {
+        playedUrls.push(u);
+        if (playedUrls.length === 1) {
+          // The real site carries the HTML entity for the query separator.
+          return Promise.resolve({
+            ok: true, status: 200, text: () => Promise.resolve(
+              '<p class="subtitle-text">Showing 5 games</p>' +
+              '<div game_id="1"></div>' +
+              '<turbo-frame id="games_pagination" src="/u/TestUser/games/played?page=2&amp;slug=x"></turbo-frame>'),
+          });
+        }
+        // Page 2 repeats its own frame URL: the walker must end the chain here
+        // instead of re-fetching the same page until the hop cap.
+        return Promise.resolve({
+          ok: true, status: 200, text: () => Promise.resolve(
+            '<div game_id="2"></div>' +
+            '<turbo-frame id="games_pagination" src="/u/TestUser/games/played?page=2&slug=x"></turbo-frame>'),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
+    },
+  });
+  await rig.settle();
+
+  assert.equal(playedUrls.length, 2, 'entity src decoded to one real page-2 hop, repeat URL ended the chain');
+  assert.equal(playedUrls[1].indexOf('&amp;'), -1, 'the second hop used a decoded & not the entity');
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_501'), false, 'absent capture retired once the chain ended');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_1'), 4.5, 'listed capture kept');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_2'), 4.5, 'page-2 listed capture kept');
+});
+
 test('a rating page with another active filter is not treated as the whole bin', async () => {
   const rig = bootCollection({
     bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001',

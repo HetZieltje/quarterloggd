@@ -195,6 +195,12 @@
     previews.clear();
     lastConfirm.clear();
     modalOptimistic.clear();
+    // The cross-tab union cache and the reconcile/seed latches are scoped to the
+    // previous account/document; a scope switch must drop them or the next pass
+    // reuses a stale union or skips seeding.
+    unionScope = ''; unionSet = null; unionEpoch = -1;
+    captureReconcileKey = '';
+    ownSeedScope = ''; ownSeedPending = '';
     if (modalTimer) { clearTimeout(modalTimer); modalTimer = null; }
   }
 
@@ -1778,7 +1784,10 @@
           staticRowStars.set(gameId, nativeStars);
           // v1.11.1: the modal caller's noZero contract forbids storage side
           // effects from an unverifiable reading (display adoption is fine).
-          if (!opts.noZero) storageRemove(starsKey(gameId));
+          // A removal here would read as a user clear and queue a 0 tombstone,
+          // deleting the server rating the site just showed; persist the adopted
+          // positive value instead so storage and display agree.
+          if (!opts.noZero) storageSet(starsKey(gameId), nativeStars);
         }
       } else if (nativeStars === 0 && !opts.noZero && !s.busy) {
         // Server shows NO rating while we hold one: either the log was deleted
@@ -3806,6 +3815,13 @@
   function readCompleteList(cards, done) {
     const total = showingCount();
     if (total == null || !cleanStatusList()) { done(null); return; }
+    // The live document is only page 1 of the walk. A clean status list opened
+    // past the first page would seed `seen` with a slice and then walk only
+    // forward, ending "complete" while page-1 games are missing; refuse the
+    // proof off the first page.
+    let herePage = '1';
+    try { herePage = new URL(location.href).searchParams.get('page') || '1'; } catch (_) {}
+    if (herePage !== '1') { done(null); return; }
     const seen = new Set(cards.map(c => c.gid));
     let next = nextPageSrc(document);
     let hops = 0;
@@ -3896,8 +3912,11 @@
   // one document.
   let unionScope = '';
   let unionSet = null;
+  let unionEpoch = -1;
   function collectionUnion(cards, done) {
-    if (unionScope === accountKey() && unionSet) { done(unionSet); return; }
+    const scope = accountKey();
+    const epoch = interactionEpoch;
+    if (unionScope === scope && unionSet && unionEpoch === epoch) { done(unionSet); return; }
     const pathTab = /^\/u\/[^/]+\/games\/(played|playing|backlog|wishlist)/.exec(location.pathname);
     const current = pathTab ? pathTab[1] : 'played';
     const others = ['played', 'playing', 'backlog', 'wishlist'].filter(t => t !== current);
@@ -3906,7 +3925,13 @@
       const union = new Set(cur);
       let idx = 0;
       const nextTab = () => {
-        if (idx >= others.length) { unionScope = accountKey(); unionSet = union; done(union); return; }
+        if (idx >= others.length) {
+          // Only cache when the scope and epoch still match what was captured,
+          // so a mid-fetch navigation or account switch cannot store a stale or
+          // other-account union for the next reconcile.
+          if (accountKey() === scope && interactionEpoch === epoch) { unionScope = scope; unionSet = union; unionEpoch = epoch; }
+          done(union); return;
+        }
         fetchTabGids(others[idx++], set => {
           if (!set) { done(null); return; }
           set.forEach(g => union.add(g));
@@ -3960,9 +3985,12 @@
             chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
               if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
               if (accountKey() !== scope) return;
+              if (epoch !== interactionEpoch) return; // navigated/interacted mid-proof
               ids.forEach(gid => {
                 const now = validStoredStars(again ? again[prefix + gid] : null);
                 if (now == null || now !== stale.get(gid)) return;
+                const s = state.get(gid);
+                if (s && s.busy) return; // a live edit owns this capture
                 storageRemove(prefix + gid);
               });
             });
@@ -4059,6 +4087,7 @@
           chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
             if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
             if (accountKey() !== scope) return;
+            if (epoch !== interactionEpoch) return; // navigated/interacted mid-proof
             ids.forEach(gid => {
               const s = state.get(gid);
               if (s && s.busy) return;
@@ -4088,7 +4117,10 @@
           if (validStoredStars(items[k]) == null) return;
           absent.push(gid);
         });
-        if (bin == null && absent.length) {
+        // The union proof seeds from the trimmed card list, so a column whose
+        // card lacks a numeric game_id would read as "absent from the whole
+        // collection". Only trust the union when every column contributed a card.
+        if (bin == null && absent.length && cards.length === cols.length) {
           collectionUnion(cards, full => {
             if (epoch !== interactionEpoch || accountKey() !== scope) return;
             if (full) {
@@ -4146,9 +4178,16 @@
           .filter(k => validStoredStars(items[k]) != null)
           .length;
         if (localCount > 0) return; // already has local quarter ratings; nothing to seed
+        const seedEpoch = interactionEpoch;
         chrome.runtime.sendMessage({ type: 'qs2_getProfileRatings', username: self }, resp => {
           if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
           if (!resp || !resp.ok || !Array.isArray(resp.ratings) || !resp.ratings.length) return;
+          // The round trip can outlive the local read: an account switch, a
+          // submit or a clear-all landing mid-flight must not be overwritten by
+          // a stale seed, and each seeded write is queued as an edit. Recheck
+          // scope/epoch and drop any key that gained a value in the meantime.
+          if (accountKey() !== scopeNow) return;
+          if (seedEpoch !== interactionEpoch) return;
           const patch = {};
           resp.ratings.forEach(r => {
             if (!r || !/^\d{1,12}$/.test(String(r.gameId))) return;
@@ -4159,10 +4198,23 @@
             if (stars == null) return;
             patch[prefix + r.gameId] = stars;
           });
-          if (Object.keys(patch).length) chrome.storage.local.set(patch, () => {
-            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
-              console.warn(LOG, 'own server seed failed:', chrome.runtime.lastError.message);
-            }
+          const patchKeys = Object.keys(patch);
+          if (!patchKeys.length) return;
+          // Re-read the target keys so a value that arrived during the round trip
+          // is never clobbered by the seed.
+          chrome.storage.local.get(patchKeys, cur => {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
+            if (accountKey() !== scopeNow) return;
+            const final = {};
+            patchKeys.forEach(k => {
+              if (validStoredStars(cur ? cur[k] : null) == null) final[k] = patch[k];
+            });
+            if (!Object.keys(final).length) return;
+            chrome.storage.local.set(final, () => {
+              if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+                console.warn(LOG, 'own server seed failed:', chrome.runtime.lastError.message);
+              }
+            });
           });
         });
       });
@@ -4528,6 +4580,8 @@
     migrationAttemptedWithAccount = false;
     interactionEpoch++;
     captureReconcileKey = ''; // a dropped reconcile pass must retry on the new page
+    unionScope = ''; unionSet = null; unionEpoch = -1; // the union is per-document
+    ownSeedScope = ''; ownSeedPending = ''; // re-seed after a navigation
     writeBoundaryEpoch++;
     // Caches keyed to the previous document/account generation: a restored
     // Turbo snapshot brings back markup, not observations.

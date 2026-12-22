@@ -1396,6 +1396,28 @@
     }
     const raw = res.json && Array.isArray(res.json.ratings) ? res.json.ratings : [];
     const ratings = raw.map(sanitizeProfileRating).filter(function (r) { return !!r; });
+    // The read tier pages at PAGE_CAP and reports more + cursor; a single GET
+    // truncates accounts above the cap (lexicographic ids drop low-prefix ones).
+    // Walk the cursor until the server says the list is exhausted, with a safety
+    // page cap so a misbehaving cursor cannot loop forever.
+    let cursor = res.json && res.json.cursor;
+    let more = !!(res.json && res.json.more);
+    let pages = 0;
+    while (more && cursor && pages < 20) {
+      const p = path + (path.indexOf('?') === -1 ? '?' : '&') + 'cursor=' + encodeURIComponent(cursor);
+      let r2;
+      if (!device) r2 = await http(settings.serverUrl, p, { method: 'GET' });
+      else {
+        try { r2 = await signedRequestTagged(device, 'GET', p); }
+        catch (_) { r2 = { ok: false, status: 0 }; }
+      }
+      if (!r2.ok) break;
+      const raw2 = r2.json && Array.isArray(r2.json.ratings) ? r2.json.ratings : [];
+      raw2.map(sanitizeProfileRating).filter(function (r) { return !!r; }).forEach(function (r) { ratings.push(r); });
+      cursor = r2.json && r2.json.cursor;
+      more = !!(r2.json && r2.json.more);
+      pages++;
+    }
     cachePut(cacheKey, { at: now(), ttl: PROFILE_CACHE_POSITIVE_MS, ratings: ratings });
     return { ok: true, ratings: ratings, cached: false };
   }
