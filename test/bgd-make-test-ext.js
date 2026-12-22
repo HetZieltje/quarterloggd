@@ -123,6 +123,22 @@ function validate(buildDir, manifest, shipped) {
   if (copy.manifest_version !== 3) errors.push(`manifest_version must be 3, got ${copy.manifest_version}`);
   if (copy.version !== manifest.version) errors.push(`test mirror version ${copy.version} != source version ${manifest.version}`);
 
+  // preview-inject.js carries its own copy of the version (the preview browser
+  // has no manifest to read at runtime), so the two drift apart whenever a
+  // wave forgets to copy the injector. The file is gitignored, so a fresh
+  // checkout without it skips the check; the first `version:` inside the CFG
+  // literal is the one that matters (the re-entry guard returns its own
+  // version string earlier in the file).
+  const injectAbs = path.join(__dirname, 'preview-inject.js');
+  if (fs.existsSync(injectAbs)) {
+    const injectSrc = fs.readFileSync(injectAbs, 'utf8');
+    const vm = /var CFG = \{[\s\S]{0,400}?version:\s*'([^']*)'/.exec(injectSrc);
+    if (!vm) errors.push('preview-inject.js exposes no CFG.version string');
+    else if (vm[1] !== manifest.version) {
+      errors.push(`preview-inject.js CFG.version ${vm[1]} != manifest version ${manifest.version}`);
+    }
+  }
+
   for (const ref of manifestRefs(copy)) {
     if (!fs.existsSync(path.join(buildDir, ref.replace(/\\/g, '/')))) {
       errors.push(`manifest references missing file: ${ref}`);
