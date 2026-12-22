@@ -437,20 +437,22 @@ test('server URL allowlist gates device records and settings', async function ()
   assert.equal(settings.serverUrl, 'https://qs-sync.qs-sync.workers.dev');
 });
 
-test('persisted echo FIFO keeps only the newest sixteen applies', async function () {
+test('persisted echo markers are retained until consumed or expired, not capped', async function () {
   const rig = createRig();
   for (let i = 1; i <= 20; i++) {
     await rig.store.apply('acct', String(i), 4, { updatedAt: i, deviceId: 'd', syncedAt: null });
   }
   const marker = (await rig.store.get(null))[QS2Store.applyKey('acct')];
-  assert.equal(marker.recent.length, 16);
+  // The global FIFO cap is gone: a delayed echo of any retained key must still
+  // be suppressible, so every marker survives until consumed or TTL-expired.
+  assert.equal(marker.recent.length, 20);
   const keys = marker.recent.map(function (m) { return m.key; });
-  assert.equal(keys[0], 'bgd_qs_stars_acct_5');
+  assert.equal(keys[0], 'bgd_qs_stars_acct_1');
   assert.equal(keys[keys.length - 1], 'bgd_qs_stars_acct_20');
-  assert.equal(keys.indexOf('bgd_qs_stars_acct_4'), -1);
-  // A fresh store instance reads the same bounded tail after a restart.
+  // A fresh store instance reads the same retained set after a restart.
   const store2 = QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
   assert.equal(await store2.isEcho('acct', 'bgd_qs_stars_acct_20', 4), true);
+  assert.equal(await store2.isEcho('acct', 'bgd_qs_stars_acct_1', 4), true);
 });
 
 test('a replayed apply keeps the newest echo marker, not the oldest', async function () {

@@ -707,12 +707,10 @@
     // marker. With one slot per key the older event looks like a user edit,
     // gets stamped with now() and clobbers the newer value on every device.
     const recentApplies = new Map();
-    // The persisted FIFO is bounded: it is rewritten in the same batch as
-    // every apply, so an unbounded list turns a large pull into megabytes of
-    // marker rewrites. Events are delivered promptly and entries older than
-    // ECHO_TTL_MS are pruned anyway; a short tail keeps the reordered-delivery
-    // window covered without the quadratic write cost.
-    const ECHO_RECENT_MAX = 16;
+    // Persisted markers live until consumed or TTL-expired: a global count
+    // cap evicted unconsumed markers for OTHER keys, so a delayed echo of an
+    // evicted key lost suppression and was stamped as a user edit.
+    // pruneApplies bounds the list by ECHO_TTL_MS only.
 
     function pruneApplies(list) {
       const cutoff = now() - ECHO_TTL_MS;
@@ -753,7 +751,7 @@
           if (m && typeof m.key === 'string' && Number.isFinite(m.stars) && Number.isFinite(m.at)) list.push(m);
         });
       }
-      return pruneApplies(list).slice(-ECHO_RECENT_MAX);
+      return pruneApplies(list);
     }
 
     function apply(account, gameId, stars, meta) {
@@ -774,9 +772,9 @@
         pruneApplies(list);
         // De-duplicate by (key, stars): a resumed/replayed apply of the
         // same value must not grow the persisted FIFO (idempotent dump).
-        // Newest first, so the surviving marker is the freshest apply: the
-        // cap below evicts from the oldest end, and keeping an older
-        // occurrence would make the replay's own echo disappear first.
+        // Newest first, so the surviving marker is the freshest apply:
+        // keeping an older occurrence would make the replay's own echo
+        // disappear first.
         const seen = {};
         const deduped = [];
         for (let i = list.length - 1; i >= 0; i--) {
@@ -788,7 +786,6 @@
         deduped.reverse();
         list.length = 0;
         deduped.forEach(function (m) { list.push(m); });
-        while (list.length > ECHO_RECENT_MAX) list.shift();
         rememberApply(sk, marker);
         const persistedMarker = Object.assign({}, marker, { recent: list.slice() });
         try {
@@ -852,33 +849,40 @@
       }
       return null;
     }
-    // One marker rewrite/removal under the apply lock: drop one matching
-    // recent entry, neuter a matching top level (at=0 is outside every
-    // TTL check), remove the key when nothing remains.
+    // Lock-free consume: the caller holds the 'apply:'+account lock and has
+    // just read `marker` fresh, so the match and the rewrite cannot be
+    // interleaved by a concurrent apply(). Drop one matching recent entry,
+    // neuter a matching top level (at=0 is outside every TTL check), remove
+    // the key when nothing remains.
+    async function consumePersistedEcho(k, marker, key, value, cutoff) {
+      const list = pruneApplies(Array.isArray(marker.recent) ? marker.recent.slice() : []);
+      let hit = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].key === key && list[i].stars === value && list[i].at >= cutoff) { hit = i; break; }
+      }
+      if (hit >= 0) list.splice(hit, 1);
+      const topMatches = marker.key === key && marker.stars === value &&
+        Number.isFinite(marker.at) && now() - marker.at <= ECHO_TTL_MS;
+      if (hit < 0 && !topMatches) return false;
+      if (!list.length && topMatches) {
+        await remove(k);
+      } else {
+        const next = Object.assign({}, marker);
+        if (topMatches) next.at = 0;
+        if (list.length) next.recent = list; else delete next.recent;
+        await set({ [k]: next });
+      }
+      return true;
+    }
+    // Standalone consume under the apply lock: re-reads the marker, then
+    // delegates to the lock-free helper above.
     async function cleanupPersistedEcho(account, key, value) {
       const cutoff = now() - ECHO_TTL_MS;
       return withLock('apply:' + account, async function () {
         const k = applyKey(account);
         const marker = (await get(k))[k];
         if (!marker || typeof marker !== 'object') return false;
-        const list = pruneApplies(Array.isArray(marker.recent) ? marker.recent.slice() : []);
-        let hit = -1;
-        for (let i = 0; i < list.length; i++) {
-          if (list[i].key === key && list[i].stars === value && list[i].at >= cutoff) { hit = i; break; }
-        }
-        if (hit >= 0) list.splice(hit, 1);
-        const topMatches = marker.key === key && marker.stars === value &&
-          Number.isFinite(marker.at) && now() - marker.at <= ECHO_TTL_MS;
-        if (hit < 0 && !topMatches) return false;
-        if (!list.length && topMatches) {
-          await remove(k);
-        } else {
-          const next = Object.assign({}, marker);
-          if (topMatches) next.at = 0;
-          if (list.length) next.recent = list; else delete next.recent;
-          await set({ [k]: next });
-        }
-        return true;
+        return consumePersistedEcho(k, marker, key, value, cutoff);
       });
     }
 
@@ -901,27 +905,33 @@
           }
         }
       }
-      // 2) Persisted stores.
-      const k = applyKey(account);
-      const marker = (await get(k))[k];
-      if (!marker || typeof marker !== 'object') return false;
-      const recent = Array.isArray(marker.recent) ? marker.recent : [];
-      let recentHitAt = null;
-      for (let i = 0; i < recent.length; i++) {
-        const m = recent[i];
-        if (m && m.key === key && m.stars === value && Number.isFinite(m.at) && m.at >= cutoff) { recentHitAt = m.at; break; }
-      }
-      const topHit = marker.key === key && marker.stars === value &&
-        Number.isFinite(marker.at) && now() - marker.at <= ECHO_TTL_MS;
-      if (recentHitAt === null && !topHit) return false;
-      const hitAt = recentHitAt !== null ? recentHitAt : marker.at;
-      if (findConsumed(key, value, hitAt)) {
-        // Already consumed in this instance: clean up, not an echo.
-        await cleanupPersistedEcho(account, key, value);
-        return false;
-      }
-      await cleanupPersistedEcho(account, key, value);
-      return true;
+      // 2) Persisted stores: match AND consume under ONE apply-lock
+      // acquisition. Reading the marker outside the lock let a concurrent
+      // apply() replace the matched entry before cleanupPersistedEcho
+      // re-locked, so the cleanup could delete the NEW marker and leave the
+      // delayed echo unsuppressed.
+      return withLock('apply:' + account, async function () {
+        const k = applyKey(account);
+        const marker = (await get(k))[k];
+        if (!marker || typeof marker !== 'object') return false;
+        const recent = Array.isArray(marker.recent) ? marker.recent : [];
+        let recentHitAt = null;
+        for (let i = 0; i < recent.length; i++) {
+          const m = recent[i];
+          if (m && m.key === key && m.stars === value && Number.isFinite(m.at) && m.at >= cutoff) { recentHitAt = m.at; break; }
+        }
+        const topHit = marker.key === key && marker.stars === value &&
+          Number.isFinite(marker.at) && now() - marker.at <= ECHO_TTL_MS;
+        if (recentHitAt === null && !topHit) return false;
+        const hitAt = recentHitAt !== null ? recentHitAt : marker.at;
+        if (findConsumed(key, value, hitAt)) {
+          // Already consumed in this instance: clean up, not an echo.
+          await consumePersistedEcho(k, marker, key, value, cutoff);
+          return false;
+        }
+        await consumePersistedEcho(k, marker, key, value, cutoff);
+        return true;
+      });
     }
 
     /* ---------------- capture stars keys ---------------- */

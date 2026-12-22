@@ -385,6 +385,45 @@ test('genuine edit back to a recently-applied value queues after its echo was co
   assert.equal(q['111'] && q['111'].stars, 4.5);
 });
 
+test('a concurrent apply during isEcho cannot steal the replacement echo marker', async function () {
+  const rig = createRig();
+  const t0 = rig.clock.now;
+  // apply() through the rig store leaves only the persisted marker for the
+  // fresh storeB (empty memory ring, empty consumedApplies).
+  await rig.store.apply('acct', '111', 4, { updatedAt: t0 - 100, deviceId: 'srv', syncedAt: t0 });
+  const storeB = rig.QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
+
+  // Race: isEcho's persisted-marker read overlaps a same-(key,stars) apply.
+  // Issuing both without awaiting reproduces the old read-then-cleanup
+  // interleave: the apply's lock section lands between isEcho's marker read
+  // and its consume.
+  rig.clock.now += 10;
+  const echoP = storeB.isEcho('acct', STARS111, 4);
+  const applyP = storeB.apply('acct', '111', 4,
+    { updatedAt: t0 - 90, deviceId: 'srv', syncedAt: rig.clock.now });
+  assert.equal(await echoP, true, 'the delayed echo stays suppressed');
+  await applyP;
+
+  // The replacement apply's own echo stays suppressible in-instance (ring).
+  assert.equal(await storeB.isEcho('acct', STARS111, 4), true);
+  // ...and across a restart (the persisted marker must not have been
+  // consumed by the racing isEcho).
+  const storeC = rig.QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
+  assert.equal(await storeC.isEcho('acct', STARS111, 4), true);
+});
+
+test('echo markers are retained until consumed or expired, not capped at sixteen', async function () {
+  const rig = createRig();
+  for (let i = 1; i <= 20; i++) {
+    await rig.store.apply('acct', String(i), 4, { updatedAt: i, deviceId: 'd', syncedAt: null });
+  }
+  const marker = (await rig.store.get(null))[rig.QS2Store.applyKey('acct')];
+  assert.equal(marker.recent.length, 20, 'no global FIFO eviction');
+  // The oldest marker still suppresses its delayed echo after a restart.
+  const store2 = rig.QS2Store.createStore({ chrome: rig.chrome, now: function () { return rig.clock.now; } });
+  assert.equal(await store2.isEcho('acct', 'bgd_qs_stars_acct_1', 4), true);
+});
+
 /* ---------------- wipe vs pull-apply ---------------- */
 
 test('an account wipe waits for an in-flight pull-apply instead of interleaving with it', async function () {

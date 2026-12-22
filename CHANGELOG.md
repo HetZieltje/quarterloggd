@@ -2,6 +2,16 @@
 
 ### Changed
 
+- (2.8.130) Echo-suppression TOCTOU fixed in the storage model. isEcho now
+  reads, matches and consumes the persisted echo marker atomically inside one
+  apply-lock acquisition, so a concurrent apply cannot slip a replacement
+  marker between the read and the consume and turn a delayed echo into a false
+  user edit stamped with now(). The global sixteen-entry marker FIFO is gone:
+  markers are retained per key until consumed or TTL-expired, so a delayed
+  echo of an older key is still suppressed instead of being misread as an
+  edit. The cleanup body is split into a lock-free consume helper shared by
+  the locked isEcho path and the public cleanup wrapper, whose behavior is
+  unchanged.
 - (2.8.129) Content audit remediation, second wave. The live-document and
   fragment tab walkers are now one shared pagination walker: entity-decoded
   turbo-frame src, repeat-URL chain stop, same-origin check, grid-scoped
