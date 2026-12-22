@@ -13,9 +13,6 @@
   'use strict';
   if (window.__bgdQSOwnProfileLoaded) return;
   window.__bgdQSOwnProfileLoaded = true;
-  try {
-    chrome.storage.local.set({ bgd_qs_dbg_boot: JSON.stringify({ at: Date.now(), path: location.pathname }) });
-  } catch (_) {}
 
   const LOG = '[BQD]';
   // Surface detection (selfUsername / pageUser / isOwnProfileSurface) and the
@@ -3852,6 +3849,10 @@
     let url = '/u/' + encodeURIComponent(self) + '/games/' + tab;
     const seen = new Set();
     let hops = 0;
+    // The total is read once from the first full page and remembered: the later
+    // turbo fragments carry no "Showing N" subtitle, and overwriting the total
+    // with null there would mark an exhausted chain unknown.
+    let total = null;
     const step = () => {
       fetch(url, { credentials: 'same-origin' })
         .then(r => r.ok ? r.text() : '')
@@ -3861,7 +3862,7 @@
           // the content sandbox and only needs the total, the card ids and the
           // next-page frame, all of which are plain attributes in the markup.
           const m = /Showing\s+(\d+)\s+games?/i.exec(html);
-          const total = m ? parseInt(m[1], 10) : null;
+          if (m) total = parseInt(m[1], 10);
           const gidRe = /game_id="(\d+)"/g;
           let gm;
           while ((gm = gidRe.exec(html)) !== null) seen.add(gm[1]);
@@ -3946,14 +3947,6 @@
               const v = validStoredStars(items[prefix + gid]);
               if (v != null) stale.set(gid, v);
             });
-            try {
-              chrome.storage.local.set({
-                bgd_qs_dbg_profile_retire: JSON.stringify({
-                  scope: scope, unionSize: union.size, absent: absent.length,
-                  retired: [...stale.keys()],
-                }),
-              });
-            } catch (_) {}
             if (!stale.size) return;
             const ids = [...stale.keys()];
             chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
@@ -3969,14 +3962,7 @@
           }
           const tab = tabs[idx++];
           fetchTabGids(tab, set => {
-            if (!set) {
-              try {
-                chrome.storage.local.set({
-                  bgd_qs_dbg_profile_retire: JSON.stringify({ scope: scope, failedTab: tab, unionSize: union.size, absent: absent.length }),
-                });
-              } catch (_) {}
-              captureReconcileKey = ''; return; // unknown: retry next scan
-            }
+            if (!set) { captureReconcileKey = ''; return; } // unknown: retry next scan
             set.forEach(g => union.add(g));
             next();
           });
@@ -3986,15 +3972,6 @@
     } catch (_) { captureReconcileKey = ''; }
   }
   function reconcileStaleCaptures() {
-    try {
-      chrome.storage.local.set({
-        bgd_qs_dbg_reconcile: JSON.stringify({
-          surface: isOwnProfileSurface(),
-          grid: !!document.getElementById('user_games'),
-          path: location.pathname,
-        }),
-      });
-    } catch (_) {}
     if (!isOwnProfileSurface()) return;
     const grid = document.getElementById('user_games');
     if (!grid) {
@@ -4212,9 +4189,6 @@
   let lastScanAt = 0;
   const SCAN_MIN_GAP_MS = 100;
   function scan(fromObserver) {
-    try {
-      chrome.storage.local.set({ bgd_qs_dbg_scan: JSON.stringify({ at: Date.now(), path: location.pathname }) });
-    } catch (_) {}
     if (scanQueued) { if (!fromObserver) scanQueuedExplicit = true; return; }
     scanQueued = true;
     const run = () => {

@@ -575,6 +575,38 @@ test('the profile page retires a capture for a game nowhere in the collection wi
   assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_302'), false, 'profile retires the second absent capture');
 });
 
+test('the per-tab reader keeps the first page total across a subtitle-less fragment page', async () => {
+  let playedHop = 0;
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_401: 3.5, // nowhere in the collection
+    bgd_qs_stars_TestUser_1: 4.5,   // listed on played page 1
+  }, [], {
+    noGrid: true,
+    pathname: '/u/TestUser/',
+    fetch: (url) => {
+      if (String(url).indexOf('/games/played') !== -1) {
+        playedHop++;
+        if (playedHop === 1) {
+          return Promise.resolve({
+            ok: true, status: 200, text: () => Promise.resolve(
+              '<p class="subtitle-text">Showing 2 games</p>' +
+              '<div game_id="1"></div>' +
+              '<turbo-frame id="games_pagination" src="/u/TestUser/games/played/page/2"></turbo-frame>'),
+          });
+        }
+        // The fragment page carries no subtitle and no frame: the remembered
+        // total (2) must still make the exhausted chain complete.
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<div game_id="2"></div>') });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>') });
+    },
+  });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_401'), false, 'absent capture retired across the fragment page');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_1'), 4.5, 'listed capture kept');
+});
+
 test('a rating page with another active filter is not treated as the whole bin', async () => {
   const rig = bootCollection({
     bgd_qs_stars_TestUser_101: 4.5, bgd_qs_log_TestUser_101: '9001',

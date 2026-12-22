@@ -2,6 +2,12 @@
 
 ### Changed
 
+- (2.8.123) The cross-tab absence proof now completes on a real collection: the
+  per-tab reader remembered the "Showing N" total only from the page it last read,
+  and the later turbo fragments carry no such subtitle, so an exhausted chain was
+  marked unknown and the profile retirement never removed the stale capture. The
+  total is now read once from the first full page and remembered, so the union of
+  the four status tabs resolves and the deleted game's capture is retired.
 - (2.8.122) The personal ratings histogram now retires a capture for a game the
   collection no longer lists directly on the profile page: the stale-capture
   reconcile only ran on a collection grid, so the histogram kept counting a
