@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.120) The personal ratings histogram no longer over-counts a quarter when the
+  sync server holds a different value for a game: the incremental pull's since=
+  watermark only re-delivers records received after the previous pull, so a server
+  re-rating or delete that lands behind the watermark was skipped forever and the
+  stale local capture kept counting. The pull now runs a bounded full reconciliation
+  on an interval (for collections under the memory ceiling) that re-fetches the whole
+  server set, lets the merge overwrite a divergent local value, and retires a synced
+  local capture the server no longer holds, instead of waiting for the 90-day
+  retention pull.
 - (2.8.119) The static-row rating renderer no longer skips a row whose .stars-top
   container reports zero width: at the half-star minimum and inside the tippy
   template the container starts at the site's width:0% while its spans are fully

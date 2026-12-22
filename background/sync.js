@@ -49,6 +49,18 @@
   // Re-read a small window before lastPullAt so client clock skew cannot skip
   // records; the merge is idempotent (clamped LWW).
   const CLOCK_SKEW_MS = 5 * 60 * 1000;
+  // The incremental since= watermark only ever re-delivers records received
+  // after the previous pull, so a server record that lands behind the watermark
+  // (the bulk push, a re-rating or delete committed between pulls) is skipped
+  // forever until the 90-day retention full pull. A stale local capture for
+  // such a game is therefore never overwritten or retired by the incremental
+  // pull. A bounded full reconciliation re-fetches the whole server set on an
+  // interval so the merge can overwrite divergent values and retire synced
+  // captures the server no longer holds, instead of waiting 90 days. Gated on
+  // a local-count ceiling so a 100k collection does not pull its whole corpus
+  // into memory every interval.
+  const FULL_RECONCILE_INTERVAL_MS = 30 * 60 * 1000;
+  const FULL_RECONCILE_MAX_LOCAL = 5000;
   const PULL_ALARM = 'qs2-pull';
   const PULL_PERIOD_MINUTES = 1;
   // Tab-scoped polling (v2.8.44): the periodic pull alarm is armed only while at
@@ -305,6 +317,11 @@
       const games = editedGames[account] || (editedGames[account] = {});
       games[gameId] = next;
     }
+    // Per-account wall clock of the last full reconciliation (account -> ms).
+    // In-memory on purpose: an MV3 suspend drops it, and the first pull after a
+    // wake should reconcile anyway. It only bounds how often the bounded full
+    // reconciliation re-fetches the server set while the worker stays awake.
+    const fullReconcileAt = {};
     // Bumped by disableSync(): in-flight pull/drain loops capture the epoch
     // when they start and abort at their next checkpoint when it moved, so
     // switching to local mode stops not only future but also pending work
@@ -1150,7 +1167,17 @@
           const retentionGap = !lastPull.serverAt ||
             startedAt - lastPull.wallAt > TOMBSTONE_RETENTION_MS ||
             localCount === 0;
-          const since = retentionGap ? null : Math.max(0, lastPull.serverAt - CLOCK_SKEW_MS);
+          // Bounded full reconciliation: the incremental watermark skips every
+          // server record received before it, so a stale local capture for one
+          // of those games is never corrected until the 90-day retention pull.
+          // Re-fetch the whole server set on an interval (for collections under
+          // the memory ceiling) so the merge overwrites divergent values and the
+          // retire step below retires synced captures the server no longer holds.
+          const lastFull = fullReconcileAt[dev.account] || 0;
+          const fullDue = localCount < FULL_RECONCILE_MAX_LOCAL &&
+            startedAt - lastFull > FULL_RECONCILE_INTERVAL_MS;
+          const fullPull = retentionGap || fullDue;
+          const since = fullPull ? null : Math.max(0, lastPull.serverAt - CLOCK_SKEW_MS);
           const page = await fetchAllRatings(dev, since, epoch);
           if (syncEpoch !== epoch) return { ok: false, skipped: 'disabled' };
           if (!page.ok) {
@@ -1253,6 +1280,54 @@
               return true;
             });
             if (!wrote) wipeAborted = true;
+          }
+          // Full-reconciliation retire: on a full pull the delivered records are
+          // the server's complete set. A local capture the server does not hold
+          // at all was either never pushed (meta.syncedAt null: kept, and
+          // requeueUnpushed below queues it) or was pushed and the server then
+          // dropped it (syncedAt set). The latter is a stale capture the site no
+          // longer rates at that value, so retire it instead of letting it count
+          // in the histogram forever. The merge above already overwrote divergent
+          // values for the games the server does hold, and applied their
+          // tombstones; this only retires the ones the server never had.
+          if (fullPull && !wipeAborted) {
+            const serverGameIds = new Set();
+            for (const rec of page.records) {
+              if (rec && rec.gameId !== undefined && rec.gameId !== null) serverGameIds.add(String(rec.gameId));
+            }
+            const localStars = mergeCtx && mergeCtx.stars ? mergeCtx.stars : await store.listStars(dev.account);
+            const localMetas = mergeCtx && mergeCtx.metas ? mergeCtx.metas : await store.listMeta(dev.account);
+            const localQueue = mergeCtx && mergeCtx.queue ? mergeCtx.queue : await store.getQueue(dev.account);
+            const toRetire = [];
+            Object.keys(localStars || {}).forEach(function (gameId) {
+              if (serverGameIds.has(gameId)) return;
+              if (localQueue && localQueue[gameId]) return;
+              const meta = localMetas ? localMetas[gameId] : null;
+              if (!meta || !Number.isFinite(meta.syncedAt) || meta.syncedAt <= 0) return;
+              toRetire.push(gameId);
+            });
+            if (toRetire.length) {
+              await store.withAccountLock(dev.account, async function () {
+                if (syncEpoch !== epoch) return;
+                if (typeof store.peekWipeGeneration === 'function' &&
+                    store.peekWipeGeneration(dev.account) !== wipeGen) return;
+                for (const gameId of toRetire) {
+                  // Re-read under the lock: an edit landing since the preload
+                  // reset syncedAt to null (or removed the capture) and must not
+                  // be retired by a stale candidate list.
+                  const meta = await store.getMeta(dev.account, gameId);
+                  if (!meta || !Number.isFinite(meta.syncedAt) || meta.syncedAt <= 0) continue;
+                  const cur = await store.getStars(dev.account, gameId);
+                  if (cur === undefined || cur === null) continue;
+                  await store.apply(dev.account, gameId, 0, {
+                    updatedAt: Number.isFinite(meta.updatedAt) && meta.updatedAt > 0 ? meta.updatedAt : now(),
+                    deviceId: meta.deviceId || null,
+                    syncedAt: now(),
+                  });
+                }
+              });
+            }
+            fullReconcileAt[dev.account] = now();
           }
           if (!wipeAborted && mergeQueueFull) await requeueUnpushed(dev.account);
           const currentError = (await store.getSettings()).lastError;
@@ -2037,6 +2112,8 @@
     PULL_MAX_PAGES: PULL_MAX_PAGES,
     TOMBSTONE_RETENTION_MS: TOMBSTONE_RETENTION_MS,
     CLOCK_SKEW_MS: CLOCK_SKEW_MS,
+    FULL_RECONCILE_INTERVAL_MS: FULL_RECONCILE_INTERVAL_MS,
+    FULL_RECONCILE_MAX_LOCAL: FULL_RECONCILE_MAX_LOCAL,
     PULL_ALARM: PULL_ALARM,
     RETRY_ALARM: RETRY_ALARM,
     PULL_PERIOD_MINUTES: PULL_PERIOD_MINUTES,

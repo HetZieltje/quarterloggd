@@ -253,17 +253,85 @@ test('lastPullAt is per account, not global', async function () {
   await rig.store.updateSettings({ storageMode: 'sync' });
   await rig.bind('acct1', { deviceId: 'd1' });
   await rig.bind('acct2', { deviceId: 'd2' });
-  // acct1 has local data, so its watermark drives an incremental pull; acct2
-  // is empty, so its pull is full regardless of any watermark.
+  // acct1 has local data and a watermark; acct2 is empty. The first pull is a
+  // full reconciliation for both accounts (the bounded full-reconcile baseline
+  // is empty), so neither carries since= yet.
   await rig.seed({ 'bgd_qs_stars_acct1_1': 4 });
   await rig.store.setLastPullMeta('acct1', rig.clock.now - 3600 * 1000, rig.clock.now - 3600 * 1000);
   await rig.engine.pull();
-  const pulls = urls.filter(function (u) { return u.indexOf('/v1/ratings') >= 0; });
+  let pulls = urls.filter(function (u) { return u.indexOf('/v1/ratings') >= 0; });
+  assert.equal(pulls.length, 2);
+  assert.equal(pulls[0].indexOf('since='), -1, 'acct1 first pull is a full reconciliation');
+  assert.equal(pulls[1].indexOf('since='), -1, 'acct2 empty: full pull');
+  // The second pull: acct1's watermark now drives an incremental pull, while
+  // acct2 stays empty and keeps taking the full-pull path.
+  urls.length = 0;
+  await rig.engine.pull();
+  pulls = urls.filter(function (u) { return u.indexOf('/v1/ratings') >= 0; });
   assert.equal(pulls.length, 2);
   assert.ok(pulls[0].indexOf('since=') >= 0, 'acct1 has a watermark');
   assert.equal(pulls[1].indexOf('since='), -1, 'acct2 never pulled: full pull');
   assert.equal(await rig.store.getLastPullAt('acct1'), rig.clock.now);
   assert.equal(await rig.store.getLastPullAt('acct2'), rig.clock.now);
+});
+
+test('a behind-watermark rerating survives incremental pulls and is fixed by the full reconciliation', async function () {
+  // The user's histogram bug: the server rerates game 111 from 4.75 to 4.5, but
+  // the new record's received_at sits behind the pull watermark, so incremental
+  // since= pulls skip it and the stale local capture keeps counting forever.
+  // Only the bounded full reconciliation re-fetches the whole server set and
+  // lets the merge overwrite the divergent local value.
+  let serveOnFullOnly = false;
+  const rig = createRig({
+    fetch: async function (call) {
+      const isFull = call.url.indexOf('since=') === -1;
+      let ratings = [];
+      if (serveOnFullOnly) {
+        // The rerated record is behind the watermark: only a full pull sees it.
+        if (isFull) ratings = [{ gameId: '111', stars: 4.5, updatedAt: rig.clock.now, deviceId: 'srv' }];
+      } else {
+        // Before the rerate lands the server holds the same value as local.
+        ratings = [{ gameId: '111', stars: 4.75, updatedAt: rig.clock.now - 60000, deviceId: 'd1' }];
+      }
+      return { status: 200, body: { ratings: ratings, serverNow: rig.clock.now } };
+    },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  // Stale local capture: synced (server once held it) at 4.75.
+  await rig.store.apply('acct', '111', 4.75, { updatedAt: rig.clock.now - 60000, deviceId: 'd1', syncedAt: rig.clock.now - 60000 });
+  // First pull is a full reconciliation: the server holds 4.75 too, so nothing
+  // changes and the capture is not retired. This establishes the watermark and
+  // the full-reconcile baseline.
+  await rig.engine.pull();
+  assert.equal(await rig.store.getStars('acct', '111'), 4.75);
+  // The server rerates to 4.5, but the new record is behind the watermark.
+  serveOnFullOnly = true;
+  // An incremental pull inside the reconcile interval skips the behind-watermark
+  // record and leaves the stale local capture untouched.
+  await rig.engine.pull();
+  assert.equal(await rig.store.getStars('acct', '111'), 4.75, 'incremental pull skips the behind-watermark rerate');
+  // Once the reconcile interval elapses, the full reconciliation re-fetches the
+  // whole server set, delivers the rerate, and overwrites the stale value.
+  rig.clock.now += QS2Sync.FULL_RECONCILE_INTERVAL_MS + 1000;
+  await rig.engine.pull();
+  assert.equal(await rig.store.getStars('acct', '111'), 4.5, 'full reconciliation overwrites the stale local capture');
+});
+
+test('full reconciliation retires a synced local capture the server no longer holds', async function () {
+  const rig = createRig({
+    fetch: async function () { return { status: 200, body: { ratings: [], serverNow: rig.clock.now } }; },
+  });
+  await rig.store.updateSettings({ storageMode: 'sync' });
+  await rig.bind('acct', { deviceId: 'd1' });
+  // A synced capture (server once held it) for game 111 at 4.75.
+  await rig.store.apply('acct', '111', 4.75, { updatedAt: rig.clock.now - 10000, deviceId: 'd1', syncedAt: rig.clock.now - 10000 });
+  // The server holds nothing for game 111.
+  await rig.engine.pull();
+  // The full reconciliation retired the synced capture the server dropped.
+  assert.equal(await rig.store.getStars('acct', '111'), undefined);
+  // It must not be re-queued: the server state is authoritative now.
+  assert.deepEqual(await rig.store.getQueue('acct'), {});
 });
 
 test('clock-skewed local edits are not re-queued on every pull', async function () {
