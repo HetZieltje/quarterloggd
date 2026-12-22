@@ -462,6 +462,7 @@ function bootCollection(seed, cards, opts) {
       search: o.search || '',
       href: 'http://test.local' + pathname + (o.search || ''),
     },
+    fetch: o.fetch,
   });
   // Identity: the nav "My Profile" link resolves the signed-in account.
   const nav = rig.doc.createElement('a');
@@ -489,6 +490,12 @@ function bootCollection(seed, cards, opts) {
     next.setAttribute('href', o.pager);
     pager.appendChild(next);
     rig.doc.body.appendChild(pager);
+  }
+  if (o.subtitle) {
+    const sub = rig.doc.createElement('p');
+    sub.className = 'subtitle-text';
+    sub.textContent = o.subtitle;
+    rig.doc.body.appendChild(sub);
   }
   rig.boot(SRC);
   return rig;
@@ -528,6 +535,25 @@ test('a zero card does not retire a capture with no site log', async () => {
   await rig.settle();
 
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_105'), 4.5, 'seeded capture kept');
+});
+
+test('a seeded capture for a game nowhere in the collection is retired by the cross-tab union', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_201: 4.5, // seeded from the server: no site log to judge
+    bgd_qs_stars_TestUser_202: 4.5, bgd_qs_log_TestUser_202: '9002', // still played
+  }, [['202', '9']], {
+    pathname: '/u/TestUser/games/played/',
+    subtitle: 'Showing 1 games',
+    // The other three status tabs are empty: each serves a zero-game page, so
+    // the union proves 201 is nowhere in the collection and 202 stays listed.
+    fetch: () => Promise.resolve({
+      ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>'),
+    }),
+  });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_201'), false, 'nowhere in the collection: retired');
+  assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_202'), 4.5, 'still listed: kept');
 });
 
 test('a rating page with another active filter is not treated as the whole bin', async () => {

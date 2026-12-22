@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.121) The personal ratings histogram no longer counts a capture for a game the
+  site's collection no longer lists when that capture arrived from the sync server:
+  the stale-capture reconcile judged absence only for captures the site itself
+  produced (a site log), so a seeded or pulled capture for a deleted game survived
+  forever and over-counted its quarter. The reconcile now proves absence across the
+  union of all four status tabs and retires the capture regardless of origin, and the
+  removal queues a tombstone that clears the same record from the server. The
+  pagination read also treats an exhausted turbo chain as complete, because the
+  site's "Showing N" subtitle can claim more games than it renders.
 - (2.8.120) The personal ratings histogram no longer over-counts a quarter when the
   sync server holds a different value for a game: the incremental pull's since=
   watermark only re-delivers records received after the previous pull, so a server

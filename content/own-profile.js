@@ -3810,8 +3810,13 @@
     let next = nextPageSrc(document);
     let hops = 0;
     const step = () => {
-      if (seen.size >= total) { done(seen.size === total ? seen : null); return; }
-      if (!next || hops >= 30) { done(null); return; }
+      if (seen.size >= total) { done(seen); return; }
+      // The pagination chain ending is the real completeness signal: the site
+      // serves every page it has, and its "Showing N" subtitle can overcount
+      // (it claims more games than it renders), so a short-but-exhausted chain
+      // is still a complete read. Only the hop cap leaves it unknown.
+      if (!next) { done(seen); return; }
+      if (hops >= 30) { done(null); return; }
       hops++;
       fetch(next, { credentials: 'same-origin' })
         .then(r => r.ok ? r.text() : '')
@@ -3833,6 +3838,71 @@
         .catch(() => done(null));
     };
     step();
+  }
+  // Fetch one status tab's complete card set from scratch (the current tab is
+  // read from the live document by readCompleteList; the other three need their
+  // own fetch). Returns the gid set, or null when the tab cannot be shown
+  // complete (no readable "Showing N", a dead page, or the hop cap).
+  function fetchTabGids(tab, done) {
+    const self = selfUsername();
+    if (!self) { done(null); return; }
+    let url = '/u/' + encodeURIComponent(self) + '/games/' + tab;
+    const seen = new Set();
+    let hops = 0;
+    const step = () => {
+      fetch(url, { credentials: 'same-origin' })
+        .then(r => r.ok ? r.text() : '')
+        .then(html => {
+          if (!html) { done(null); return; }
+          // Regex extraction, not DOMParser: this runs on fetched fragments in
+          // the content sandbox and only needs the total, the card ids and the
+          // next-page frame, all of which are plain attributes in the markup.
+          const m = /Showing\s+(\d+)\s+games?/i.exec(html);
+          const total = m ? parseInt(m[1], 10) : null;
+          const gidRe = /game_id="(\d+)"/g;
+          let gm;
+          while ((gm = gidRe.exec(html)) !== null) seen.add(gm[1]);
+          if (total != null && seen.size >= total) { done(seen); return; }
+          const frame = /<turbo-frame[^>]*id="games_pagination"[^>]*src="([^"]+)"/.exec(html) ||
+            /<turbo-frame[^>]*src="([^"]+)"[^>]*id="games_pagination"/.exec(html);
+          // Chain ended: complete when the site gave a readable total, unknown otherwise.
+          if (!frame) { done(total != null ? seen : null); return; }
+          if (hops >= 30) { done(null); return; }
+          hops++;
+          try { url = new URL(frame[1], location.href).href; }
+          catch (_) { done(null); return; }
+          step();
+        })
+        .catch(() => done(null));
+    };
+    step();
+  }
+  // The union of every status tab's complete card set: the live document's tab
+  // via readCompleteList plus the other three fetched. null when any tab cannot
+  // be shown complete, so a slice never retires anything. Cached per scope for
+  // the document lifetime because collection membership does not change within
+  // one document.
+  let unionScope = '';
+  let unionSet = null;
+  function collectionUnion(cards, done) {
+    if (unionScope === accountKey() && unionSet) { done(unionSet); return; }
+    const pathTab = /^\/u\/[^/]+\/games\/(played|playing|backlog|wishlist)/.exec(location.pathname);
+    const current = pathTab ? pathTab[1] : 'played';
+    const others = ['played', 'playing', 'backlog', 'wishlist'].filter(t => t !== current);
+    readCompleteList(cards, cur => {
+      if (!cur) { done(null); return; }
+      const union = new Set(cur);
+      let idx = 0;
+      const nextTab = () => {
+        if (idx >= others.length) { unionScope = accountKey(); unionSet = union; done(union); return; }
+        fetchTabGids(others[idx++], set => {
+          if (!set) { done(null); return; }
+          set.forEach(g => union.add(g));
+          nextTab();
+        });
+      };
+      nextTab();
+    });
   }
   function reconcileStaleCaptures() {
     if (!collectionScope()) return;
@@ -3920,10 +3990,14 @@
             });
           });
         };
-        // The complete status list is membership evidence: a capture whose game
-        // is nowhere in the collection was deleted on the site (a rating that
-        // moved keeps its game listed). Every page is read first, so a slice
-        // never retires anything; the page count must add up exactly.
+        // The complete status lists are membership evidence: a capture whose
+        // game is nowhere in the collection was deleted on the site (a rating
+        // that moved keeps its game listed). Every page of every status tab is
+        // read first, so a slice never retires anything; a tab that cannot be
+        // shown complete leaves the whole proof unknown. The site log is not
+        // part of this proof: a seed or pull capture for a game the site no
+        // longer lists is just as stale as one the site produced, and gating on
+        // the log is what let a deleted game's capture survive forever.
         const present = new Set(cards.map(c => c.gid));
         const absent = [];
         Object.keys(items || {}).forEach(k => {
@@ -3932,13 +4006,10 @@
           const gid = k.slice(prefix.length);
           if (!/^\d+$/.test(gid) || present.has(gid)) return;
           if (validStoredStars(items[k]) == null) return;
-          // Only a capture the site itself produced: a seed or pull has no
-          // site log to judge.
-          if (items[logPrefix + gid] == null) return;
           absent.push(gid);
         });
         if (bin == null && absent.length) {
-          readCompleteList(cards, full => {
+          collectionUnion(cards, full => {
             if (epoch !== interactionEpoch || accountKey() !== scope) return;
             if (full) {
               absent.forEach(gid => {
