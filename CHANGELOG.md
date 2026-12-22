@@ -2,6 +2,13 @@
 
 ### Changed
 
+- (2.8.122) The personal ratings histogram now retires a capture for a game the
+  collection no longer lists directly on the profile page: the stale-capture
+  reconcile only ran on a collection grid, so the histogram kept counting a
+  server-seeded capture for a deleted game until a collection tab was opened. The
+  reconcile now also runs on the bare own profile and proves absence across the
+  union of all four status tabs before removing the capture and queueing its
+  tombstone.
 - (2.8.121) The personal ratings histogram no longer counts a capture for a game the
   site's collection no longer lists when that capture arrived from the sync server:
   the stale-capture reconcile judged absence only for captures the site itself

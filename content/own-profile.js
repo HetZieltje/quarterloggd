@@ -3904,10 +3904,77 @@
       nextTab();
     });
   }
+  // On the own profile there is no collection grid, but the histogram still
+  // counts every local capture, so a capture for a game the collection no
+  // longer lists must be retired here too. The union of all four status tabs
+  // is the membership proof; an unreadable tab leaves the whole pass unknown
+  // and retries on the next scan.
+  function retireAbsentOnProfile() {
+    const scope = accountKey();
+    const prefix = 'bgd_qs_stars_' + (scope ? scope + '_' : '');
+    const runKey = 'profile|' + location.pathname + location.search;
+    if (captureReconcileKey === runKey) return;
+    captureReconcileKey = runKey;
+    const epoch = interactionEpoch;
+    try {
+      chrome.storage.local.get(null, items => {
+        if (epoch !== interactionEpoch) { captureReconcileKey = ''; return; }
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { captureReconcileKey = ''; return; }
+        if (accountKey() !== scope) { captureReconcileKey = ''; return; }
+        const absent = [];
+        Object.keys(items || {}).forEach(k => {
+          if (!k.startsWith(prefix)) return;
+          if (!scope && !/^bgd_qs_stars_\d+$/.test(k)) return; // harness legacy keys
+          const gid = k.slice(prefix.length);
+          if (!/^\d+$/.test(gid)) return;
+          if (validStoredStars(items[k]) == null) return;
+          absent.push(gid);
+        });
+        if (!absent.length) return;
+        const union = new Set();
+        const tabs = ['played', 'playing', 'backlog', 'wishlist'];
+        let idx = 0;
+        const next = () => {
+          if (epoch !== interactionEpoch || accountKey() !== scope) return;
+          if (idx >= tabs.length) {
+            const stale = new Map();
+            absent.forEach(gid => {
+              if (union.has(gid)) return;
+              const v = validStoredStars(items[prefix + gid]);
+              if (v != null) stale.set(gid, v);
+            });
+            if (!stale.size) return;
+            const ids = [...stale.keys()];
+            chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
+              if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
+              if (accountKey() !== scope) return;
+              ids.forEach(gid => {
+                const now = validStoredStars(again ? again[prefix + gid] : null);
+                if (now == null || now !== stale.get(gid)) return;
+                storageRemove(prefix + gid);
+              });
+            });
+            return;
+          }
+          fetchTabGids(tabs[idx++], set => {
+            if (!set) { captureReconcileKey = ''; return; } // unknown: retry next scan
+            set.forEach(g => union.add(g));
+            next();
+          });
+        };
+        next();
+      });
+    } catch (_) { captureReconcileKey = ''; }
+  }
   function reconcileStaleCaptures() {
-    if (!collectionScope()) return;
+    if (!isOwnProfileSurface()) return;
     const grid = document.getElementById('user_games');
-    if (!grid) return;
+    if (!grid) {
+      // No collection grid: only the bare own profile retires absent captures
+      // here; a games route without a grid simply has nothing to reconcile.
+      if (!/^\/u\/[^/]+\/games(\/|$)/.test(location.pathname)) retireAbsentOnProfile();
+      return;
+    }
     const cols = [...grid.querySelectorAll('.col-cus-user-games')];
     if (!cols.length) return;
     const scope = accountKey();

@@ -469,20 +469,22 @@ function bootCollection(seed, cards, opts) {
   nav.textContent = 'My Profile';
   nav.setAttribute('href', '/u/TestUser');
   rig.doc.body.appendChild(nav);
-  const grid = rig.doc.createElement('div');
-  grid.id = 'user_games';
-  rig.doc.body.appendChild(grid);
-  cards.forEach(([gid, rating, attrs]) => {
-    const col = rig.doc.createElement('div');
-    col.className = 'col-cus-user-games';
-    const card = rig.doc.createElement('div');
-    card.className = 'user-rating';
-    card.setAttribute('game_id', gid);
-    card.setAttribute('data-rating', rating);
-    Object.keys(attrs || {}).forEach(k => card.setAttribute(k, attrs[k]));
-    col.appendChild(card);
-    grid.appendChild(col);
-  });
+  if (!o.noGrid) {
+    const grid = rig.doc.createElement('div');
+    grid.id = 'user_games';
+    rig.doc.body.appendChild(grid);
+    cards.forEach(([gid, rating, attrs]) => {
+      const col = rig.doc.createElement('div');
+      col.className = 'col-cus-user-games';
+      const card = rig.doc.createElement('div');
+      card.className = 'user-rating';
+      card.setAttribute('game_id', gid);
+      card.setAttribute('data-rating', rating);
+      Object.keys(attrs || {}).forEach(k => card.setAttribute(k, attrs[k]));
+      col.appendChild(card);
+      grid.appendChild(col);
+    });
+  }
   if (o.pager) {
     const pager = rig.doc.createElement('nav');
     pager.className = 'pagy nav';
@@ -554,6 +556,23 @@ test('a seeded capture for a game nowhere in the collection is retired by the cr
 
   assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_201'), false, 'nowhere in the collection: retired');
   assert.equal(rig.storage.data.get('bgd_qs_stars_TestUser_202'), 4.5, 'still listed: kept');
+});
+
+test('the profile page retires a capture for a game nowhere in the collection without a grid', async () => {
+  const rig = bootCollection({
+    bgd_qs_stars_TestUser_301: 3.5, // seeded from the server: no site log
+    bgd_qs_stars_TestUser_302: 4.5, // also nowhere in the collection
+  }, [], {
+    noGrid: true,
+    pathname: '/u/TestUser/',
+    fetch: () => Promise.resolve({
+      ok: true, status: 200, text: () => Promise.resolve('<p class="subtitle-text">Showing 0 games</p>'),
+    }),
+  });
+  await rig.settle();
+
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_301'), false, 'profile retires the absent capture');
+  assert.equal(rig.storage.data.has('bgd_qs_stars_TestUser_302'), false, 'profile retires the second absent capture');
 });
 
 test('a rating page with another active filter is not treated as the whole bin', async () => {
