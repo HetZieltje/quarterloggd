@@ -10,120 +10,13 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+// The shipping file set lives in exactly one place: the same module the test
+// mirror and the other packager use, so the three builds can never drift.
+const lib = require('../test/bgd-make-test-ext.js');
 
-const ROOT = path.join(__dirname, '..');
+const ROOT = lib.SRC;
 const RELEASE_ROOT = path.join(ROOT, 'release');
-
-// Root-level files that ship alongside their folders.
-const ROOT_FILES = [
-  'manifest.json',
-  'popup.html',
-  'popup.js',
-  'options.html',
-  'options.js',
-];
-// Hand-picked files inside folders that also hold non-shipping files.
-// options/popup.css is shipped because popup.html links it.
-const EXTRA_FILES = [
-  'options/options.css',
-  'options/popup.css',
-  'options/export-core.js',
-  'options/connect-flow.js',
-  'options/error-copy.js',
-];
-// Folders that ship, with the only file types allowed inside them.
-const FOLDERS = [
-  { dir: 'content', exts: ['.js', '.css'] },
-  { dir: 'background', exts: ['.js'] },
-  { dir: 'icons', exts: ['.png'] },
-];
-// Never allowed in a release, even if a copy rule ever changed.
-const FORBIDDEN = [
-  /(^|\/)(test|server|dev|node_modules|\.git)(\/|$)/,
-  /\.md$/i,
-];
-
-function rel(abs) {
-  return path.relative(ROOT, abs).split(path.sep).join('/');
-}
-
-// Recursively list files under absDir (absolute paths), sorted for stable output.
-function walkFiles(absDir) {
-  const out = [];
-  const entries = fs.readdirSync(absDir, { withFileTypes: true })
-    .sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
-    const abs = path.join(absDir, entry.name);
-    if (entry.isDirectory()) out.push(...walkFiles(abs));
-    else if (entry.isFile()) out.push(abs);
-  }
-  return out;
-}
-
-// The exact set of repo-relative paths that ship, e.g. "content/foreign.js".
-function collectShipped() {
-  const shipped = new Set();
-  for (const file of [...ROOT_FILES, ...EXTRA_FILES]) {
-    const abs = path.join(ROOT, file);
-    if (!fs.existsSync(abs)) throw new Error(`shipping file is missing: ${file}`);
-    shipped.add(file);
-  }
-  for (const { dir, exts } of FOLDERS) {
-    const absDir = path.join(ROOT, dir);
-    if (!fs.existsSync(absDir)) throw new Error(`shipping folder is missing: ${dir}/`);
-    for (const abs of walkFiles(absDir)) {
-      if (!exts.includes(path.extname(abs).toLowerCase())) {
-        throw new Error(`unsupported file type in shipping folder: ${rel(abs)}`);
-      }
-      shipped.add(rel(abs));
-    }
-  }
-  return shipped;
-}
-
-// Every local path the manifest points at (content scripts, service worker,
-// popup, options page, icons, web-accessible resources, ...).
-function manifestRefs(manifest) {
-  const refs = [];
-  const push = (value) => {
-    if (typeof value === 'string' && value) refs.push(value);
-  };
-  for (const script of manifest.content_scripts || []) {
-    (script.js || []).forEach(push);
-    (script.css || []).forEach(push);
-  }
-  if (manifest.background) push(manifest.background.service_worker);
-  if (manifest.action) push(manifest.action.default_popup);
-  if (manifest.options_ui) push(manifest.options_ui.page);
-  if (manifest.side_panel) push(manifest.side_panel.default_path);
-  if (manifest.devtools_page) push(manifest.devtools_page);
-  if (manifest.icons) Object.values(manifest.icons).forEach(push);
-  if (manifest.action && manifest.action.default_icon) {
-    const icon = manifest.action.default_icon;
-    if (typeof icon === 'string') push(icon);
-    else Object.values(icon).forEach(push);
-  }
-  for (const entry of manifest.web_accessible_resources || []) {
-    if (typeof entry === 'string') push(entry);
-    else (entry.resources || []).forEach(push);
-  }
-  return refs;
-}
-
-// Local src/href targets inside an HTML file (skips "#", data:, http(s): ...).
-function htmlRefs(htmlAbs) {
-  const text = fs.readFileSync(htmlAbs, 'utf8');
-  const refs = [];
-  const re = /\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
-  let match;
-  while ((match = re.exec(text)) !== null) {
-    const value = (match[1] !== undefined ? match[1] : match[2]).trim();
-    if (!value || value.startsWith('#') || value.startsWith('//')) continue;
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(value)) continue;
-    refs.push(value.split(/[?#]/)[0]);
-  }
-  return refs;
-}
+const rel = (abs) => lib.rel(abs, ROOT);
 
 function validate(releaseDir, manifest, shipped) {
   const errors = [];
@@ -141,7 +34,7 @@ function validate(releaseDir, manifest, shipped) {
   if (copy.version !== manifest.version) errors.push(`release version ${copy.version} != source version ${manifest.version}`);
 
   // 2. Every path referenced by the manifest exists in the release.
-  for (const ref of manifestRefs(copy)) {
+  for (const ref of lib.manifestRefs(copy)) {
     const abs = path.join(releaseDir, ref.replace(/\\/g, '/'));
     if (!fs.existsSync(abs)) errors.push(`manifest references missing file: ${ref}`);
   }
@@ -150,20 +43,20 @@ function validate(releaseDir, manifest, shipped) {
   for (const page of ['popup.html', 'options.html']) {
     const pageAbs = path.join(releaseDir, page);
     if (!fs.existsSync(pageAbs)) continue;
-    for (const ref of htmlRefs(pageAbs)) {
+    for (const ref of lib.htmlRefs(pageAbs)) {
       const abs = path.resolve(path.dirname(pageAbs), ref);
       if (!fs.existsSync(abs)) errors.push(`${page} references missing file: ${ref}`);
     }
   }
 
   // 4. Every expected file arrived, and nothing else did.
-  const actual = walkFiles(releaseDir).map((abs) => path.relative(releaseDir, abs).split(path.sep).join('/'));
+  const actual = lib.walkFiles(releaseDir).map((abs) => lib.rel(abs, releaseDir));
   for (const file of shipped) {
     if (!actual.includes(file)) errors.push(`shipping file was not copied: ${file}`);
   }
   for (const file of actual) {
     if (!shipped.has(file)) errors.push(`unexpected file in release: ${file}`);
-    if (FORBIDDEN.some((re) => re.test(file))) errors.push(`forbidden file in release: ${file}`);
+    if (lib.FORBIDDEN.some((re) => re.test(file))) errors.push(`forbidden file in release: ${file}`);
   }
 
   // 5. Every shipped .js file must be syntactically valid.
@@ -186,7 +79,7 @@ function validate(releaseDir, manifest, shipped) {
 }
 
 function printSummary(releaseDir, version) {
-  const files = walkFiles(releaseDir).map((abs) => ({
+  const files = lib.walkFiles(releaseDir).map((abs) => ({
     rel: path.relative(releaseDir, abs).split(path.sep).join('/'),
     size: fs.statSync(abs).size,
   }));
@@ -269,7 +162,13 @@ function main() {
   }
   fs.mkdirSync(releaseDir, { recursive: true });
 
-  const shipped = collectShipped();
+  const shipped = lib.collectShipped();
+  // Release gate: no username, real name, email or machine path may ship. The
+  // patterns are shared with test/bgd-make-release.js so both packagers agree.
+  const leaks = lib.findLeaks(shipped);
+  if (leaks.length) {
+    throw new Error(`personal information in shipping files:\n  - ${leaks.join('\n  - ')}`);
+  }
   console.log(`copying ${shipped.size} shipping files ...`);
   for (const file of [...shipped].sort()) {
     const dest = path.join(releaseDir, file);

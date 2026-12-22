@@ -3,16 +3,24 @@
 'use strict';
 
 const tests = [];
+let running = false;
 
 // Per-test cap: one hung promise must not hang the whole suite forever.
-// Override with QS_TEST_TIMEOUT=<ms>.
+// It races the promise, so a synchronous infinite loop still hangs the suite -
+// only an async wait can be interrupted. Override with QS_TEST_TIMEOUT=<ms>.
 const TEST_TIMEOUT_MS = Number(process.env.QS_TEST_TIMEOUT || 10000);
 
 function test(name, fn) {
+  // Registering from inside a running test would append to the array the run
+  // loop is iterating: the nested test disappears silently if the outer one
+  // throws first, and the run still reports green. Make it a hard error so
+  // every test() call stays top-level.
+  if (running) throw new Error('test() registered after run() started: ' + name);
   tests.push({ name: name, fn: fn });
 }
 
 async function run() {
+  running = true;
   let pass = 0;
   let fail = 0;
   for (const t of tests) {

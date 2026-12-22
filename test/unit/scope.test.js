@@ -142,8 +142,8 @@ test('pure helpers: nameKey, ids, sid grammar, fork, identity compatibility', fu
   assert.equal(S.isValidSid('a/b'), false);
   assert.equal(S.isValidSid('a:b'), false);
   assert.equal(S.isValidSid('u:'), false);
-  assert.equal(S.forkSid(7, null), 'u:7');
-  assert.equal(S.forkSid(7, 'P2'), 'u:P2');
+  assert.equal(S.forkSid(7, null), 'u:uid:7');
+  assert.equal(S.forkSid(7, 'P2'), 'u:pub:P2');
   assert.equal(S.forkSid('x', null), null);
   assert.deepEqual(S.identityOf({ userId: '7', publicId: 'P1' }), { userId: 7, publicId: 'P1' });
   assert.equal(S.identityOf({ userId: 'x' }), null);
@@ -380,13 +380,13 @@ test('F2#5/D2: squat bind forks to u:<uid> and leaves the victim family identica
     { userId: 9, publicId: null, username: 'alice' },
     { deviceId: 'dddddddddddddddddddddddddddddddd', serverUrl: 'http://localhost:8787' });
   assert.equal(res.ok, true);
-  assert.equal(res.sid, 'u:9');
+  assert.equal(res.sid, 'u:uid:9');
   const dump = rig.chrome.storage.local._dump();
   assert.equal(dump['bgd_qs_stars_Alice_1'], victimStars, 'victim family untouched');
   assert.equal(dump[S.devKey('Alice')].userId, 7);
   assert.equal(dump[S.uidKey(7)].sid, 'Alice');
-  assert.equal(dump[S.uidKey(9)].sid, 'u:9');
-  assert.equal(dump[S.scopeKey('alice')].sid, 'u:9');
+  assert.equal(dump[S.uidKey(9)].sid, 'u:uid:9');
+  assert.equal(dump[S.scopeKey('alice')].sid, 'u:uid:9');
 });
 
 test('F2#6: rowid reuse forks by publicId and keeps pub_P1 intact', async function () {
@@ -402,10 +402,10 @@ test('F2#6: rowid reuse forks by publicId and keeps pub_P1 intact', async functi
   const res = await bindLikeSw(rig.store,
     { userId: 7, publicId: 'P2', username: 'Alice' },
     { deviceId: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', serverUrl: 'http://localhost:8787' });
-  assert.equal(res.sid, 'u:P2');
+  assert.equal(res.sid, 'u:pub:P2');
   const dump = rig.chrome.storage.local._dump();
   assert.equal(dump[S.pubKey('P1')].sid, 'Alice', 'P1 index untouched');
-  assert.equal(dump[S.pubKey('P2')].sid, 'u:P2');
+  assert.equal(dump[S.pubKey('P2')].sid, 'u:pub:P2');
   assert.equal(dump['bgd_qs_stars_Alice_1'], 5);
   assert.equal(dump[S.devKey('Alice')].publicId, 'P1');
 });
@@ -565,8 +565,26 @@ test('F2#16: same-identity conflict auto-joins; index candidate is deterministic
     [S.scopeKey('alice')]: aliasEntry({ sid: 'Alice', username: 'Alice' }),
     [S.SCOPE_BOOT_KEY]: { v: 1, at: 1 },
   });
+  const report = await rig.store.ensureScopeRegistry();
+  assert.ok(report.conflicts.some(function (c) { return c.userId === 7 && c.sids.length === 2; }));
+  const dump = rig.chrome.storage.local._dump();
+  assert.ok(dump[S.devKey('Alice')], 'the identity candidate survives the auto-join');
+  assert.equal(dump[S.devKey('bob')], undefined, 'the same-identity source scope is merged away');
+  assert.equal(dump[S.uidKey(7)].sid, 'Alice', 'alias-pointing sid wins the index');
+  assert.equal(dump[S.scopeKey('bob')].sid, 'Alice', 'aliases repoint at the merged candidate');
+  // Existing valid index beats the alias rule on the next seed.
+  const rig2 = createRig();
+  await rig2.seed({
+    [S.devKey('bob')]: devRec({ userId: 7, username: 'bob', boundAt: 1000, deviceId: 'd-bob-0000000000000000000001' }),
+    [S.devKey('Alice')]: devRec({ userId: 7, username: 'Alice', boundAt: 2000, deviceId: 'd-alice-000000000000000001' }),
+    [S.uidKey(7)]: aliasEntry({ sid: 'bob', username: 'bob' }),
+    [S.SCOPE_BOOT_KEY]: { v: 1, at: 1 },
+  });
+  await rig2.store.ensureScopeRegistry();
+  assert.equal(rig2.chrome.storage.local._dump()[S.uidKey(7)].sid, 'bob', 'existing valid index wins');
+});
 
-  test('auto-join merges stars, meta, queues, tombstones and removes the source scope', async function () {
+test('auto-join merges stars, meta, queues, tombstones and removes the source scope', async function () {
     const rig = createRig();
     await rig.seed({
       [S.devKey('bob')]: devRec({ userId: 7, username: 'bob', boundAt: 1000, deviceId: 'd-bob-0000000000000000000001' }),
@@ -647,24 +665,6 @@ test('F2#16: same-identity conflict auto-joins; index candidate is deterministic
     const accounts = await rig.store.listAccountsWithData();
     assert.equal(accounts[0].bound, false);
   });
-  const report = await rig.store.ensureScopeRegistry();
-  assert.ok(report.conflicts.some(function (c) { return c.userId === 7 && c.sids.length === 2; }));
-  const dump = rig.chrome.storage.local._dump();
-  assert.ok(dump[S.devKey('Alice')], 'the identity candidate survives the auto-join');
-  assert.equal(dump[S.devKey('bob')], undefined, 'the same-identity source scope is merged away');
-  assert.equal(dump[S.uidKey(7)].sid, 'Alice', 'alias-pointing sid wins the index');
-  assert.equal(dump[S.scopeKey('bob')].sid, 'Alice', 'aliases repoint at the merged candidate');
-  // Existing valid index beats the alias rule on the next seed.
-  const rig2 = createRig();
-  await rig2.seed({
-    [S.devKey('bob')]: devRec({ userId: 7, username: 'bob', boundAt: 1000, deviceId: 'd-bob-0000000000000000000001' }),
-    [S.devKey('Alice')]: devRec({ userId: 7, username: 'Alice', boundAt: 2000, deviceId: 'd-alice-000000000000000001' }),
-    [S.uidKey(7)]: aliasEntry({ sid: 'bob', username: 'bob' }),
-    [S.SCOPE_BOOT_KEY]: { v: 1, at: 1 },
-  });
-  await rig2.store.ensureScopeRegistry();
-  assert.equal(rig2.chrome.storage.local._dump()[S.uidKey(7)].sid, 'bob', 'existing valid index wins');
-});
 
 test('repair: rowid-reuse pair points uid_ at latest boundAt and each pub_ at its own sid', async function () {
   const rig = createRig();

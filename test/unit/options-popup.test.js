@@ -26,6 +26,8 @@ const POPUP_SRC = script('popup.js');
 const EXPORT_SRC = script('options/export-core.js');
 const FLOW_SRC = script('options/connect-flow.js');
 const ERRORS_SRC = script('options/error-copy.js');
+const DEBUG_SRC = script('background/debug.js');
+const CONNECT_SRC = script('background/connect.js');
 
 const flush = dom.flush;
 const callsOf = dom.callsOfType;
@@ -43,6 +45,15 @@ function optionsSpec() {
   const hidden = { className: 'hidden' };
   return {
     'ext-version': {},
+    // Markup-only ids (headings/labels): no script queries them, but the spec
+    // mirrors the page so the id-parity test can catch drift.
+    'ratings-title': {},
+    'connect-title': {},
+    'others-title': {},
+    'accounts-title': {},
+    'advanced-title': {},
+    'storage-mode-label': {},
+    'challenge-code-line': {},
     'choice-local': { tag: 'button' },
     'choice-sync': { tag: 'button' },
     'show-others': { tag: 'input', type: 'checkbox', checked: true },
@@ -51,15 +62,13 @@ function optionsSpec() {
     'settings-result': Object.assign({}, hidden),
     'verbose-debug': { tag: 'input', type: 'checkbox' },
     'status-connected': { text: 'Not syncing yet.' },
-    'status-line': Object.assign({}, hidden),
-    'status-sub': Object.assign({}, hidden),
     'status-synced': {},
     'attention': {},
-    'status-attention': Object.assign({}, hidden),
     'sync-actions': Object.assign({}, hidden),
     'sync-result': Object.assign({}, hidden),
     'copy-debug': { tag: 'button' },
-    'copy-debug-result': Object.assign({}, hidden),
+    'copy-debug-row': Object.assign({}, hidden),
+    'debug-result': {},
     'status-user': { text: '-' },
     'status-pull': { text: '-' },
     'status-error': { text: '-' },
@@ -68,7 +77,6 @@ function optionsSpec() {
     'username-input': { tag: 'input' },
     'start-challenge': { tag: 'button' },
     'connect-card': Object.assign({}, hidden),
-    'connect-box': {},
     'setup-steps': {},
     'setup-hint': {},
     'challenge-box': Object.assign({}, hidden),
@@ -78,22 +86,17 @@ function optionsSpec() {
     'verify-challenge': { tag: 'button' },
     'connect-result': Object.assign({}, hidden),
     'device-list': { tag: 'ul' },
+    'computer-name-result': Object.assign({}, hidden),
     'disconnect': Object.assign({ tag: 'button', text: 'Turn off sync' }, hidden),
     'refresh-status': { tag: 'button', text: 'Check sync status' },
     'export-button': { tag: 'button', text: 'Download backup' },
     'import-input': { tag: 'input', type: 'file' },
-    'export-result': Object.assign({}, hidden),
-    'import-result': Object.assign({}, hidden),
     'backup-result': Object.assign({}, hidden),
     'account-list': {},
     'account-result': Object.assign({}, hidden),
-    'account-data-list': { tag: 'ul' },
-    'delete-all-data': { tag: 'button' },
     'delete-all-local': { tag: 'button' },
     'delete-all-accounts': { tag: 'button' },
     'delete-cloud': { tag: 'button' },
-    'delete-result': Object.assign({}, hidden),
-    'scope-list': { tag: 'ul' },
     'claim-box': Object.assign({}, hidden),
     'claim-new-account': { tag: 'input', type: 'checkbox' },
     'claim-confirm': { tag: 'button', disabled: true },
@@ -105,6 +108,7 @@ function optionsSpec() {
     'import-accounts-rows': {},
     'import-pick-hint': {},
     'import-confirm': { tag: 'button' },
+    'busy-status': {},
   };
 }
 
@@ -114,6 +118,7 @@ function popupSpec() {
     'pp-version': { text: '?' },
     'pp-mode-local': { tag: 'button' },
     'pp-mode-cloud': { tag: 'button' },
+    'pp-cloud-tip': {},
     'pp-msg': Object.assign({}, hidden),
     'pp-main': Object.assign({}, hidden),
     'pp-status': {},
@@ -130,12 +135,12 @@ function popupSpec() {
     'pp-share-row': { tag: 'label' },
     'pp-share': { tag: 'input', type: 'checkbox', checked: true },
     'pp-show-others': { tag: 'input', type: 'checkbox', checked: true },
-    'pp-copy-debug': Object.assign({ tag: 'button' }, hidden),
     'pp-disconnect': Object.assign({ tag: 'button', text: 'Turn off sync' }, hidden),
     'pp-wizard': Object.assign({}, hidden),
     'pp-step-user': {},
     'pp-step-token': Object.assign({}, hidden),
     'pp-auto-fail': Object.assign({}, hidden),
+    'pp-connect-live': {},
     'pp-live-spinner': {},
     'pp-connect-status': { text: 'Checking Backloggd...' },
     'pp-username': { tag: 'input' },
@@ -144,16 +149,32 @@ function popupSpec() {
     'pp-newlist-link': { tag: 'a', href: 'https://backloggd.com/' },
     'pp-token': { tag: 'code' },
     'pp-code-line': {},
-    'pp-instruct-token': { tag: 'code' },
     'pp-copy': { tag: 'button' },
     'pp-retry': Object.assign({ tag: 'button' }, hidden),
     'pp-expiry': {},
+    'pp-bio-fallback': {},
     'pp-profile-link': { tag: 'a', href: 'https://backloggd.com/settings' },
     'pp-verify-bio': { tag: 'button' },
     'pp-restart': { tag: 'button' },
     'pp-open-options': { tag: 'button' },
   };
 }
+
+// The fake DOM only mirrors the real pages if its id set equals the HTML's:
+// a dead spec entry reads as coverage that does not exist, and a missing one
+// silently nulls a queried element. Checked as a test so drift fails loudly.
+test('the fake DOM specs match the real pages id for id', function () {
+  function htmlIds(file) {
+    const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    const ids = [];
+    const re = /\bid="([^"]+)"/g;
+    let m;
+    while ((m = re.exec(text)) !== null) ids.push(m[1]);
+    return ids.sort();
+  }
+  assert.deepEqual(Object.keys(optionsSpec()).sort(), htmlIds('options.html'), 'options.html');
+  assert.deepEqual(Object.keys(popupSpec()).sort(), htmlIds('popup.html'), 'popup.html');
+});
 
 function baseSettings(extra) {
   return Object.assign(
@@ -218,7 +239,9 @@ function bootOptions(opts) {
   const page = dom.bootPage(Object.assign({
     document: made.document,
     chrome: chrome,
-    scripts: o.withoutExportCore ? [FLOW_SRC, ERRORS_SRC, OPTIONS_SRC] : [EXPORT_SRC, FLOW_SRC, ERRORS_SRC, OPTIONS_SRC],
+    scripts: o.withoutExportCore
+      ? [DEBUG_SRC, FLOW_SRC, ERRORS_SRC, OPTIONS_SRC]
+      : [DEBUG_SRC, EXPORT_SRC, FLOW_SRC, ERRORS_SRC, OPTIONS_SRC],
   }, o.bootOptions || {}));
   return Object.assign({ els: made.els, document: made.document, chrome: chrome, fixtures: fixtures }, page);
 }
@@ -283,7 +306,12 @@ function bootPopup(opts) {
   const page = dom.bootPage(Object.assign({
     document: made.document,
     chrome: chrome,
-    scripts: [FLOW_SRC, ERRORS_SRC, POPUP_SRC],
+    // popup.html loads background/connect.js too. Most tests run the degraded
+    // branch (connectApi absent), which is a real product state; withConnect
+    // boots the normal one.
+    scripts: o.withConnect
+      ? [CONNECT_SRC, FLOW_SRC, ERRORS_SRC, POPUP_SRC]
+      : [FLOW_SRC, ERRORS_SRC, POPUP_SRC],
   }, o.bootOptions || {}));
   return Object.assign({ els: made.els, document: made.document, chrome: chrome, fixtures: fixtures }, page);
 }
@@ -572,7 +600,6 @@ test('options Export button downloads a Blob under the dated filename', async fu
   assert.equal(click.href, ctx.url.created[0].url);
   assert.match(click.download, /^bgd-qs-ratings-\d{4}-\d{2}-\d{2}\.json$/);
   assert.equal(els['backup-result'].textContent, 'Saved ' + click.download + ' with Alice.');
-  assert.equal(els['backup-result'].textContent, 'Saved ' + click.download + ' with Alice.');
   assert.equal(els['backup-result'].classList.contains('ok'), true);
   assert.equal(els['export-accounts'].classList.contains('hidden'), true);
   assert.equal(els['export-button'].disabled, false);
@@ -707,7 +734,6 @@ test('options multi-group import opens the picker and honours the selection', as
   assert.equal(sent.length, 1);
   assertDeep(sent[0].accounts, [1]);
   assert.equal(ctx.els['import-accounts'].classList.contains('hidden'), true);
-  assert.equal(ctx.els['backup-result'].textContent, 'Restored Bob to this computer.');
   assert.equal(ctx.els['backup-result'].textContent, 'Restored Bob to this computer.');
 });
 
@@ -942,7 +968,6 @@ test('options disconnect and device revoke are confirm-gated', async function ()
     { deviceId: 'dev1234567890', account: 'Alice' });
   // Success clears the attention line and the reloaded list has no row.
   assert.equal(ctx.els['attention'].textContent, '');
-  assert.equal(ctx.els['attention'].textContent, '');
   assert.match(ctx.els['device-list'].textContent, /No computers set up for sync yet\./);
 
   ctx.els['disconnect'].click();
@@ -951,6 +976,50 @@ test('options disconnect and device revoke are confirm-gated', async function ()
   assert.equal(ctx.els['choice-local'].getAttribute('aria-pressed'), 'true');
   assert.equal(ctx.els['sync-result'].textContent, '');
   assert.match(ctx.els['account-list'].textContent, /3 ratings/);
+});
+
+test('options covers the busy announcer, computer rename, debug row and debug result', async function () {
+  let busyAtSend = '';
+  const ctx = bootOptions({
+    fixtures: {
+      status: baseStatus({
+        boundUser: 'Alice',
+        devices: [{ deviceId: 'dev1234567890', account: 'Alice', name: 'Alice', current: true }],
+      }),
+    },
+    override: function (msg) {
+      if (msg.type === 'qs2_startChallenge') busyAtSend = ctx.els['busy-status'].textContent;
+      if (msg.type === 'qs2_setDeviceName') return { ok: true };
+      return undefined;
+    },
+  });
+  await flush();
+  const els = ctx.els;
+
+  // busy-status is the aria-live announcer for in-flight work.
+  els['username-input'].value = 'Alice';
+  els['start-challenge'].click();
+  await flush();
+  assert.equal(busyAtSend, 'Getting a code.');
+  assert.equal(els['busy-status'].textContent, '', 'the announcement clears when the work settles');
+
+  // computer-name-result reports the rename result.
+  const nameInput = els['device-list'].querySelector('input.device-name-input');
+  assert.ok(nameInput, 'the self machine row offers a name field');
+  nameInput.value = 'Studio PC';
+  nameInput.fire('change');
+  await flush();
+  assert.equal(els['computer-name-result'].textContent, 'This computer is now named Studio PC.');
+
+  // copy-debug-row follows the verbose switch; copy-debug reports into debug-result.
+  assert.equal(els['copy-debug-row'].classList.contains('hidden'), true);
+  els['verbose-debug'].checked = true;
+  els['verbose-debug'].fire('change');
+  await flush();
+  assert.equal(els['copy-debug-row'].classList.contains('hidden'), false);
+  els['copy-debug'].click();
+  await flush();
+  assert.equal(els['debug-result'].textContent, 'Copied the troubleshooting log.');
 });
 
 test('options account rows: Remove this account drops the account here without a revoke', async function () {
@@ -1076,6 +1145,46 @@ test('options connect steps link straight to Backloggd in a new tab', function (
   assert.doesNotMatch(popupHtml, /—/);
 });
 
+// The static guard above only sees markup. Half the copy is built in JS, so
+// scan the shared string maps and the rendered element text after interactions
+// too: a new em dash or "back up" in a status line must fail like one in HTML.
+function assertPlainCopy(label, text) {
+  assert.doesNotMatch(String(text), /—/, label + ' uses an em dash');
+  assert.doesNotMatch(String(text), /back up/i, label + ' uses "back up"');
+}
+
+function scanElementCopy(label, ctx) {
+  Object.keys(ctx.els).forEach(function (id) {
+    assertPlainCopy(label + ' #' + id, ctx.els[id].textContent);
+  });
+  assertPlainCopy(label + ' body', ctx.document.body.textContent);
+}
+
+test('dynamic copy carries no em dash or "back up" wording', async function () {
+  const errors = require('../../options/error-copy.js');
+  const flow = require('../../options/connect-flow.js');
+  function walk(label, value) {
+    if (typeof value === 'string') assertPlainCopy(label, value);
+    else if (Array.isArray(value)) value.forEach(function (v, i) { walk(label + '[' + i + ']', v); });
+    else if (value && typeof value === 'object') {
+      Object.keys(value).forEach(function (k) { walk(label + '.' + k, value[k]); });
+    }
+  }
+  walk('error-copy', errors.ERROR_MESSAGES);
+  Object.keys(flow).forEach(function (k) { walk('connect-flow.' + k, flow[k]); });
+
+  const opts = bootOptions({ fixtures: { status: baseStatus({ lastError: 'rate_limited' }) } });
+  await flush();
+  opts.els['verbose-debug'].checked = true;
+  opts.els['verbose-debug'].fire('change');
+  await flush();
+  scanElementCopy('options', opts);
+
+  const pop = bootPopup({ fixtures: { status: popupConnectedStatus('Alice', { lastError: 'rate_limited' }) } });
+  await flush();
+  scanElementCopy('popup', pop);
+});
+
 test('options explains the disconnect remove failure in plain language', async function () {
   const ctx = bootOptions({
     fixtures: { status: baseStatus({ boundUser: 'Alice', lastError: 'disconnect_revoke_failed' }) },
@@ -1168,7 +1277,6 @@ test('options per-account and global delete rows send the right messages', async
   await flush();
   assertDeep(callsOf(ctx.chrome, 'qs2_deleteAccountRatings').map((m) => m.account), ['Alice']);
   assert.equal(els['account-result'].textContent, 'Removed ratings for Alice from this computer.');
-  assert.equal(els['account-result'].textContent, 'Removed ratings for Alice from this computer.');
 
   els['delete-all-local'].click();
   await flush();
@@ -1204,6 +1312,17 @@ test('popup boot in local mode shows the local line and hides share', async func
   assert.equal(els['pp-show-others'].checked, true);
   assert.equal(els['pp-disconnect'].classList.contains('hidden'), true);
   assert.equal(els['pp-last-error'].classList.contains('hidden'), true);
+});
+
+test('popup boots the normal connect controller when background/connect.js is present', async function () {
+  const ctx = bootPopup({ withConnect: true, fixtures: { verify: { ok: false, error: 'token_not_found' } } });
+  await flush();
+  assert.equal(typeof ctx.sandbox.QS2Connect, 'object');
+  ctx.els['pp-username'].value = 'Alice';
+  ctx.els['pp-start'].click();
+  await flush(20);
+  assert.equal(ctx.els['pp-step-token'].classList.contains('hidden'), false);
+  assert.doesNotMatch(ctx.els['pp-auto-fail'].textContent, /Automatic checking is not available/);
 });
 
 test('popup boot in cloud mode names the syncing account and surfaces lastError', async function () {

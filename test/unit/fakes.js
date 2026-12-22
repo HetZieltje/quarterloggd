@@ -218,13 +218,16 @@ function createFakeFetch(handler) {
     const result = (await handler(call)) || {};
     const status = result.status === undefined ? 200 : result.status;
     const body = result.body === undefined ? '' : (typeof result.body === 'string' ? result.body : JSON.stringify(result.body));
-    const headers = result.headers || {};
+    const rawHeaders = result.headers || {};
+    // Header names are case-insensitive: store them lowercased so a handler
+    // returning 'Content-Type' is still found by a 'content-type' lookup.
+    const headers = {};
+    Object.keys(rawHeaders).forEach(function (name) { headers[name.toLowerCase()] = rawHeaders[name]; });
     return {
       status: status,
       ok: result.ok !== undefined ? result.ok : status >= 200 && status < 300,
       headers: {
         get: function (name) {
-          if (headers[name] !== undefined) return headers[name];
           return headers[String(name).toLowerCase()];
         },
       },

@@ -435,6 +435,7 @@ test('qs2_revokeDevice clears the binding of the account it is given', async fun
   const del = calls.find(function (c) { return c.method === 'DELETE'; });
   assert.ok(del && del.url.indexOf('/v1/devices/' + otherId) >= 0);
   assert.equal(del.headers['X-QS-Device'], otherId, 'signed by the target device');
+});
 
 /* ---------------- G4: proof gate ---------------- */
 
@@ -469,7 +470,6 @@ test('G4 engine: a mismatched proof leaves sync unbound (no push)', async functi
   assert.equal(rig.engine.getState(), 'unbound');
   const res = await makeRouter(rig).handle({ type: 'qs2_getStatus' });
   assert.equal(res.status.activeAccount, null);
-});
 });
 
 /* ---------------- proof refresh: never downgrade a bind proof ---------------- */

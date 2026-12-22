@@ -70,6 +70,33 @@ function collectShipped() {
   return shipped;
 }
 
+// Release gate: no personal information and no dev-only surface may ship.
+// Shared by BOTH packagers (test/bgd-make-release.js and dev/package-release.js)
+// so the documented release command cannot bypass the scan.
+const LEAKS = [
+  /TestUser/i,
+  /ExampleName/i,
+  /examplename/i,
+  /@gmail\.com/i,
+  /@hotmail\.com/i,
+  /@outlook\.com/i,
+  /@proton\./i,
+  /[A-Za-z]:\\Users|C:\/Users/,
+];
+
+// Scan every shipping file for the leak patterns. Returns "file matches Re"
+// strings; an empty array means clean.
+function findLeaks(shipped) {
+  const leaks = [];
+  for (const file of [...shipped].sort()) {
+    const text = fs.readFileSync(path.join(SRC, file), 'utf8');
+    for (const re of LEAKS) {
+      if (re.test(text)) leaks.push(file + ' matches ' + re);
+    }
+  }
+  return leaks;
+}
+
 function manifestRefs(manifest) {
   const refs = [];
   const push = (value) => {
@@ -137,6 +164,12 @@ function validate(buildDir, manifest, shipped) {
     else if (vm[1] !== manifest.version) {
       errors.push(`preview-inject.js CFG.version ${vm[1]} != manifest version ${manifest.version}`);
     }
+  } else {
+    // The file is gitignored, so a fresh checkout or CI has no copy to check.
+    // Say so loudly instead of passing silently: the "update the constant in
+    // the same release commit" rule is exactly what gets forgotten here.
+    console.warn('WARNING: test/preview-inject.js is absent, so its CFG.version was NOT checked ' +
+      'against manifest.json (' + manifest.version + '). Restore it before a release.');
   }
 
   for (const ref of manifestRefs(copy)) {
@@ -159,14 +192,12 @@ function validate(buildDir, manifest, shipped) {
     if (!actual.includes(file)) errors.push(`shipping file was not copied: ${file}`);
   }
   for (const file of actual) {
-    if (file === '.mirror-manifest.json') continue;
     if (!shipped.has(file)) errors.push(`unexpected file in test mirror: ${file}`);
     if (FORBIDDEN.some((re) => re.test(file))) errors.push(`forbidden file in test mirror: ${file}`);
   }
 
   const jsFiles = actual.filter((file) => file.endsWith('.js')).sort();
   for (const file of jsFiles) {
-    if (file === '.mirror-manifest.json') continue;
     const res = spawnSync(process.execPath, ['--check', path.join(buildDir, file)], { encoding: 'utf8' });
     if (res.error) {
       errors.push(`${file}: node --check could not run: ${res.error.message}`);
@@ -243,7 +274,10 @@ function compareBuild(buildDir, checkDir) {
 
 // Reusable by the release packager (test/bgd-make-release.js) so the shipping
 // file set lives in exactly one place.
-module.exports = { SRC, ROOT_FILES, EXTRA_FILES, FOLDERS, FORBIDDEN, collectShipped, walkFiles, rel };
+module.exports = {
+  SRC, ROOT_FILES, EXTRA_FILES, FOLDERS, FORBIDDEN, LEAKS, collectShipped,
+  findLeaks, walkFiles, rel, manifestRefs, htmlRefs,
+};
 
 if (require.main === module) {
 const manifestPath = path.join(SRC, 'manifest.json');

@@ -20,8 +20,9 @@ test('request canonical: exact field order and body hash', async function () {
     timestamp: 123,
     nonce: 'abc',
     deviceId: 'dev1',
+    serverOrigin: 'http://localhost:8787',
   });
-  assert.equal(canonical, ['POST', '/v1/ratings?since=1', bodyHash, '123', 'abc', 'dev1'].join('\n'));
+  assert.equal(canonical, ['POST', '/v1/ratings?since=1', bodyHash, '123', 'abc', 'dev1', 'http://localhost:8787'].join('\n'));
 });
 
 test('request canonical: bodyless requests hash the empty string', async function () {
@@ -31,8 +32,41 @@ test('request canonical: bodyless requests hash the empty string', async functio
     timestamp: 1,
     nonce: 'n',
     deviceId: 'd',
+    serverOrigin: 'http://localhost:8787',
   });
-  assert.equal(canonical, ['GET', '/v1/ratings', EMPTY_SHA256, '1', 'n', 'd'].join('\n'));
+  assert.equal(canonical, ['GET', '/v1/ratings', EMPTY_SHA256, '1', 'n', 'd', 'http://localhost:8787'].join('\n'));
+});
+
+test('request canonical: serverOrigin appends the normalized seventh line', async function () {
+  const body = '{"ratings":[]}';
+  const bodyHash = await QS2Identity.sha256hex(crypto, body);
+  const base = {
+    method: 'post',
+    pathAndQuery: '/v1/ratings?since=1',
+    body: body,
+    timestamp: 123,
+    nonce: 'abc',
+    deviceId: 'dev1',
+  };
+  const six = ['POST', '/v1/ratings?since=1', bodyHash, '123', 'abc', 'dev1'];
+  // No origin: the legacy six-field form is no longer built. The server stops
+  // accepting it at the cutoff, so signing one would be a silent portability
+  // hole; canonicalRequest refuses instead.
+  await assert.rejects(function () { return QS2Identity.canonicalRequest(crypto, base); }, /identity_server_origin_required/);
+  // A path-bearing, trailing-slash origin still signs the BARE origin: the
+  // server rebuilds it from its own request URL, so a prefix here would make
+  // every signed request fail invalid_signature.
+  const withOrigin = await QS2Identity.canonicalRequest(crypto, Object.assign({}, base, {
+    serverOrigin: 'https://qs-sync.qs-sync.workers.dev/prefix/',
+  }));
+  assert.equal(withOrigin, six.concat('https://qs-sync.qs-sync.workers.dev').join('\n'));
+  assert.equal(withOrigin.split('\n').length, 7);
+  assert.equal(withOrigin.split('\n')[6], 'https://qs-sync.qs-sync.workers.dev');
+  // Same normalization as the verify canonical's serverOrigin edge cases.
+  for (const raw of ['https://sync.example.com:8443/deep/path?x=1', 'https://sync.example.com/']) {
+    const c = await QS2Identity.canonicalRequest(crypto, Object.assign({}, base, { serverOrigin: raw }));
+    assert.equal(c.split('\n')[6], QS2Identity.normalizeOrigin(raw));
+  }
 });
 
 test('verify canonical: bound form binds carrier and claim before serverOrigin', function () {
@@ -99,11 +133,16 @@ test('buildSignedHeaders emits the four X-QS headers', async function () {
     body: '{}',
     timestamp: 42,
     nonce: 'n1',
+    serverOrigin: 'https://qs-sync.qs-sync.workers.dev/prefix/',
   });
   assert.equal(built.headers['X-QS-Device'], 'dev1');
   assert.equal(built.headers['X-QS-Timestamp'], '42');
   assert.equal(built.headers['X-QS-Nonce'], 'n1');
   assert.ok(built.headers['X-QS-Signature'].length > 0);
+  // The signed canonical is the shipped origin-bound form, normalized.
+  const bodyHash = await QS2Identity.sha256hex(crypto, '{}');
+  assert.equal(built.canonical,
+    ['POST', '/v1/ratings', bodyHash, '42', 'n1', 'dev1', 'https://qs-sync.qs-sync.workers.dev'].join('\n'));
   assert.equal(await QS2Identity.verifyCanonical(crypto, pair.publicKey, built.canonical, built.headers['X-QS-Signature']), true);
 });
 
