@@ -3,10 +3,15 @@
 //   { token, deviceId, signature, carrier?, claimNewAccount?, siteUserId? }
 //     -> { userId, publicId, username }
 //
-// signature = base64(ECDSA-P256-SHA256(verifyCanonical)) where
-//   verifyCanonical = "QS-VERIFY" \n token \n deviceId [\n siteUserId] \n serverOrigin
+// signature = base64(ECDSA-P256-SHA256(verifyCanonicalBound)) where
+//   verifyCanonicalBound = "QS-VERIFY" \n token \n deviceId [\n siteUserId]
+//                          \n carrier \n claim \n serverOrigin
 // signed by the challenge's keypair. siteUserId is the optional Backloggd
 // numeric user id; its canonical line is present only when the field is.
+// carrier/claim are always present in the bound form; the legacy forms
+// (buildVerifyCanonical and the origin-less join) stay accepted only until
+// LEGACY_VERIFY_CANONICAL_CUTOFF_MS and only for a default bio/no-claim
+// request, where the unsigned fields cannot change behavior.
 //
 // carrier selects where the token is read from (release 2.3.0, "two-reader
 // verify"):
@@ -63,6 +68,14 @@ export async function unverifyUsernameKey(db, usernameKey) {
 
 /** The verify carriers, mapped to how the token is read. */
 export const VERIFY_CARRIERS = ['bio', 'list_title'];
+
+/**
+ * Hard expiry for the legacy verify canonical fallbacks (the origin-bearing
+ * four-line form and the origin-less three/four-line form): pre-bound clients
+ * keep working until this instant, then only buildVerifyCanonicalBound
+ * verifies. Same ~90-day window as the request canonical's cutoff.
+ */
+export const LEGACY_VERIFY_CANONICAL_CUTOFF_MS = Date.UTC(2027, 2, 22);
 
 /**
  * Load the pending challenge row and enforce the single-use + TTL rules.
@@ -197,7 +210,7 @@ export async function precheckBinding(db, usernameKey, deviceId, pubkeyJwk, site
         return { ok: false, response: { code: error, status: 409 } };
       }
       // The row's own device may correct the row's site id after the token
-      // validates: finalize releases the old id and adopts the new one.
+      // validates: finalize swaps the old id for the new one atomically.
     } else if (!deviceUser || deviceUser.username_key != null) {
       return { ok: false, response: { code: 'device_conflict', status: 409 } };
     }
@@ -291,20 +304,6 @@ async function renameUserRow(db, request, env, userId, canonicalUsername, newUse
 }
 
 /**
- * Drop site_user_id from the row that currently holds it, so the presenting
- * row can take the id. Conditional on the holder still holding it: a
- * concurrent release is a no-op, and the holder's own username is untouched,
- * so it can re-claim later (the move is reversible). Runs only after the
- * token has validated.
- */
-async function releaseSiteUserHolder(db, holderId, siteUserId) {
-  await db
-    .prepare('UPDATE users SET site_user_id = NULL WHERE id = ? AND site_user_id = ?')
-    .bind(holderId, siteUserId)
-    .run();
-}
-
-/**
  * Claim a site_user_id for an existing unanchored row (legacy row with NULL
  * site_user_id). Returns false when another row already holds the id.
  */
@@ -338,10 +337,11 @@ async function adoptSiteUserId(db, userId, siteUserId) {
  * holds the challenge name, and only from a device already bound to the row
  * once the row has been renamed away (the same takeover guard precheckBinding
  * enforces before the fetch, re-checked here against the race). When the
- * presenting username already belongs to a different row, the id moves: the
- * current holder is released (site_user_id NULL) after the token validates
- * and the presenting row takes the id, so the previous holder can re-claim
- * later. A new one is stored on the newly created (or unanchored legacy) row;
+ * presenting username already belongs to a different row, the id moves in one
+ * conditional UPDATE (the holder's row swaps old id for new only while it
+ * still holds the old one and the new one is unclaimed), so the previous
+ * holder can re-claim later. A new one is stored on the newly created (or
+ * unanchored legacy) row;
  * when absent the original username-key/device logic applies unchanged.
  */
 export async function finalizeBinding(opts) {
@@ -353,8 +353,11 @@ export async function finalizeBinding(opts) {
   let { canonicalUsername } = opts;
   const claimNewAccount = opts.claimNewAccount === true;
   // The id this verify may use: precheck already dropped one that belongs to
-  // another row, and the re-checks below can drop it on a race.
-  let siteUserId = opts.siteUserId == null ? null : opts.siteUserId;
+  // another row, and the re-checks below can drop it on a race. claimedSiteUserId
+  // stays the id the client actually signed; siteUserId is the mutable "may
+  // use" copy the race re-checks narrow.
+  const claimedSiteUserId = opts.siteUserId == null ? null : opts.siteUserId;
+  let siteUserId = claimedSiteUserId;
 
   // A canonical that is not a valid username is extractor chrome (a page
   // title mis-read as the account name), not a real rename signal: treat it
@@ -454,9 +457,11 @@ export async function finalizeBinding(opts) {
   }
 
   // An authenticated row correcting its own site id (its device signed this
-  // verify): release the old id, then adopt the presented one. Both writes
-  // are reversible: a failed adopt restores the old id, and a released id can
-  // be re-claimed later.
+  // verify). One conditional UPDATE swaps the old id for the presented one:
+  // it lands only while the row still holds the old id AND no other row
+  // holds the new one, so a concurrent claim or release turns it into a
+  // no-op instead of leaving the id dropped between two writes. The swap is
+  // reversible: the previous holder can re-claim its id later.
   if (
     siteUserId != null &&
     !siteUser &&
@@ -465,11 +470,16 @@ export async function finalizeBinding(opts) {
     existingUser.site_user_id !== siteUserId
   ) {
     const oldSiteId = existingUser.site_user_id;
-    await releaseSiteUserHolder(db, existingUser.id, oldSiteId);
-    if (await adoptSiteUserId(db, existingUser.id, siteUserId)) {
+    const swapped = await db
+      .prepare(
+        `UPDATE users SET site_user_id = ?
+         WHERE id = ? AND site_user_id = ?
+           AND NOT EXISTS (SELECT 1 FROM users WHERE site_user_id = ? AND id != ?)`,
+      )
+      .bind(siteUserId, existingUser.id, oldSiteId, siteUserId, existingUser.id)
+      .run();
+    if (swapped.meta && swapped.meta.changes > 0) {
       existingUser = { ...existingUser, site_user_id: siteUserId };
-    } else {
-      await adoptSiteUserId(db, existingUser.id, oldSiteId);
     }
   }
 
@@ -602,7 +612,7 @@ export async function finalizeBinding(opts) {
       // binding state instead of guessing which constraint fired; the batch
       // rolled back, so no user row was stranded.
       if (!/UNIQUE/i.test(String(err && err.message))) throw err;
-      const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, siteUserId);
+      const fresh = await precheckBinding(db, usernameKey, deviceId, pubkeyJwk, claimedSiteUserId);
       if (!fresh.ok) {
         return jsonError(fresh.response.code, request, env, fresh.response.status);
       }
@@ -832,8 +842,10 @@ export async function gateVerify(request, env, now, body) {
     signature,
   );
   // Transition window: the legacy forms are only safe for a default request
-  // (bio carrier, no claim), where the unsigned fields cannot change behavior.
-  if (!signatureOk && carrier === 'bio' && !claimNewAccount) {
+  // (bio carrier, no claim), where the unsigned fields cannot change
+  // behavior, and only until the cutoff - after it the bound canonical is
+  // the only accepted shape.
+  if (!signatureOk && now < LEGACY_VERIFY_CANONICAL_CUTOFF_MS && carrier === 'bio' && !claimNewAccount) {
     signatureOk = await verifySignature(
       pubkeyJwk,
       buildVerifyCanonical(token, deviceId, origin, siteUserId),

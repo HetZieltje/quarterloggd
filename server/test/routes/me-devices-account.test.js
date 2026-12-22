@@ -117,6 +117,20 @@ describe('GET/PATCH /v1/me', () => {
       expect((await res.json()).error).toBe('invalid_share_enabled');
     }
   });
+
+  it('answers 405 with an Allow header on a method mismatch', async () => {
+    const bound = await makeUser();
+    const res = await signedFetch({
+      method: 'PUT',
+      pathAndQuery: '/v1/me',
+      body: { shareEnabled: true },
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(res.status).toBe(405);
+    expect((await res.json()).error).toBe('method_not_allowed');
+    expect(res.headers.get('allow')).toBe('GET, PATCH');
+  });
 });
 
 describe('DELETE /v1/devices/{deviceId}', () => {
@@ -356,6 +370,55 @@ describe('DELETE /v1/account', () => {
     expect(
       await testEnv.DB.prepare('SELECT 1 FROM verify_challenges WHERE token = ?').bind(token).first(),
     ).toBeFalsy();
+  });
+
+  it('chunks the pubkey_jwk challenge purge past D1\'s parameter ceiling', async () => {
+    const bound = await makeUser();
+    // A user can accumulate many revoked device rows (the cap counts only
+    // live ones): seed enough distinct keys to force the chunked deletes.
+    const keys = [];
+    for (let i = 0; i < 120; i++) {
+      const jwk = JSON.stringify({ kty: 'EC', crv: 'P-256', x: `x${i}`, y: `y${i}` });
+      keys.push(jwk);
+      await testEnv.DB.prepare(
+        `INSERT INTO devices (user_id, device_id, pubkey_jwk, created_at, last_seen_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(bound.userId, `ghost_${i}`, jwk, Date.now(), Date.now(), Date.now())
+        .run();
+    }
+    // Challenges keyed on device keys in the LAST chunk must still be purged.
+    const seededTokens = [];
+    for (const i of [0, 89, 90, 119]) {
+      const token = freshToken();
+      seededTokens.push(token);
+      await testEnv.DB.prepare(
+        `INSERT INTO verify_challenges (token, username_key, pubkey_jwk, created_ip, created_at, expires_at, used_at)
+         VALUES (?, 'othername', ?, 'test', ?, ?, NULL)`,
+      )
+        .bind(token, keys[i], Date.now(), Date.now() + 900_000)
+        .run();
+    }
+
+    const res = await signedFetch({
+      method: 'DELETE',
+      pathAndQuery: '/v1/account',
+      body: null,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(res.status).toBe(200);
+    // No challenge carrying any of the seeded device keys survived - keys in
+    // every chunk were purged, not just the first 90. Check the seeded
+    // boundary tokens directly (an IN-list over all 120 keys would itself
+    // exceed D1's parameter ceiling).
+    for (const token of seededTokens) {
+      const left = await testEnv.DB
+        .prepare('SELECT 1 FROM verify_challenges WHERE token = ?')
+        .bind(token)
+        .first();
+      expect(left).toBeFalsy();
+    }
   });
 
   it('deletion does not touch other users', async () => {

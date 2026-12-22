@@ -24,6 +24,13 @@ export const BATCH_CAP = 500;
 export const PAGE_CAP = 500;
 export const USER_RATINGS_CAP = 100_000;
 
+// The per-user row cap is enforced inside the write statements themselves
+// (the cap subquery on users.ratings_count), so it cannot be raced by a
+// concurrent push between a pre-check read and the batch commit. The count
+// is maintained atomically by the ratings_count triggers (migration 0013),
+// never by app-level increments.
+const CAP_GUARD = `(SELECT ratings_count FROM users WHERE id = ?) < ${USER_RATINGS_CAP}`;
+
 // Overlap applied backwards to a since= watermark so a push that committed
 // after the previous pull's SELECT but before its serverNow is re-delivered
 // instead of skipped forever (see handleGetRatings).
@@ -41,11 +48,10 @@ function ratingRow(r) {
 
 export async function handleGetRatings(request, env, now, auth, query) {
   const userId = auth.device.user_id;
-  const url = new URL(request.url);
 
   // since= parameter: full pull when retention may have expired.
   let since = null;
-  const sinceRaw = url.searchParams.get('since');
+  const sinceRaw = query.get('since');
   if (sinceRaw != null && sinceRaw !== '') {
     const parsed = Number(sinceRaw);
     if (!Number.isInteger(parsed) || parsed <= 0) {
@@ -61,7 +67,7 @@ export async function handleGetRatings(request, env, now, auth, query) {
 
   // Cursor: the game_id of the last row of the previous page (ordered by
   // game_id ASC for a stable total order).
-  const cursor = url.searchParams.get('cursor');
+  const cursor = query.get('cursor');
   if (cursor != null && cursor !== '' && !isValidGameId(cursor)) {
     return jsonError('invalid_cursor', request, env, 400);
   }
@@ -114,8 +120,21 @@ export async function handleGetRatings(request, env, now, auth, query) {
 // no-op. It has to live in the statement. A prior SELECT plus an
 // unconditional upsert lets two devices both read the old row and both
 // write; the later write then lands even when it is the older record.
+// INSERT ... ON CONFLICT DO UPDATE ... WHERE guards only the conflict-update
+// path; a fresh insert is unconditional, so the per-user cap cannot live in
+// that clause alone. One statement shape covers both paths atomically: the
+// SELECT's WHERE admits the row when the corpus is under the cap OR the
+// (user_id, game_id) row already exists (an update never grows the corpus,
+// and ROW_EXISTS also lets a row a concurrent push just inserted reach the
+// LWW update). The guard is evaluated per statement inside the batch, after
+// earlier inserts' triggers have already bumped ratings_count.
+// users.ratings_count is maintained by the ratings_count triggers, so the
+// guarded count is always current inside the same transaction.
+const ROW_EXISTS = `EXISTS (SELECT 1 FROM ratings WHERE user_id = ? AND game_id = ?)`;
+
 const APPLY_SQL = `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
-     VALUES (?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?
+     WHERE ${CAP_GUARD} OR ${ROW_EXISTS}
      ON CONFLICT(user_id, game_id) DO UPDATE SET
        stars = excluded.stars,
        updated_at = excluded.updated_at,
@@ -126,30 +145,60 @@ const APPLY_SQL = `INSERT INTO ratings (user_id, game_id, stars, updated_at, rec
             AND excluded.device_id > ratings.device_id)
      RETURNING stars, updated_at, device_id`;
 
+// Tombstone variant for DELETE /v1/ratings/{gameId}: same LWW guard plus the
+// cap check for the fresh-tombstone case, folded into one statement so the
+// cap cannot be raced between a pre-check read and the write. RETURNING
+// emits the written row's stars so the caller can tell "wrote the tombstone"
+// (stars 0) from "guard rejected" (no row).
+const DELETE_APPLY_SQL = `INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
+     SELECT ?, ?, 0, ?, ?, ?
+     WHERE ${CAP_GUARD} OR ${ROW_EXISTS}
+     ON CONFLICT(user_id, game_id) DO UPDATE SET
+       stars = 0,
+       updated_at = excluded.updated_at,
+       received_at = excluded.received_at,
+       device_id = excluded.device_id
+     WHERE excluded.updated_at > ratings.updated_at
+        OR (excluded.updated_at = ratings.updated_at
+            AND excluded.device_id > ratings.device_id)
+     RETURNING stars`;
+
 /**
  * Apply one validated record with clamped LWW, atomically, and read the
  * survivor back. Used by the single-record delete path, whose response
  * reports the surviving value. The push path runs the same statement for the
  * whole batch in one env.DB.batch() and counts outcomes from the statements'
  * RETURNING rows instead of reading survivors back per record.
- * Returns { outcome: 'written' } when this record is now the row, or
- * { outcome: 'stale', stars, updatedAt, deviceId } for the row that won.
- * A missing survivor (the row vanished between the guarded write and the
- * read) is reported as 'stale' with no row fields.
+ * Returns { outcome: 'written' } when this record is now the row,
+ * { outcome: 'user_cap' } when the per-user cap guard rejected a fresh
+ * tombstone, or { outcome: 'stale', stars, updatedAt, deviceId } for the row
+ * that won. A missing survivor (the row vanished between the guarded write
+ * and the read) is reported as 'stale' with no row fields.
  */
-async function applyRecord(db, userId, gameId, stars, clampedUpdatedAt, deviceId, now) {
-  const written = await db.prepare(APPLY_SQL)
-    .bind(userId, gameId, stars, clampedUpdatedAt, now, deviceId)
+async function applyRecord(db, userId, gameId, clampedUpdatedAt, deviceId, now) {
+  const written = await db.prepare(DELETE_APPLY_SQL)
+    .bind(userId, gameId, clampedUpdatedAt, now, deviceId, userId, userId, gameId)
     .first();
   if (written) return { outcome: 'written' };
 
-  // The upsert condition failed, so another row won. Read it back for the
-  // caller; this read cannot change who won.
+  // The write was rejected: either the LWW guard kept an existing row or the
+  // cap guard blocked a fresh tombstone. Read the survivor back; this read
+  // cannot change who won. No survivor + a full corpus is the user_cap case;
+  // a missing survivor with room left is the vanished-row stale.
   const survivor = await db
     .prepare('SELECT stars, updated_at, device_id FROM ratings WHERE user_id = ? AND game_id = ?')
     .bind(userId, gameId)
     .first();
-  if (!survivor) return { outcome: 'stale' };
+  if (!survivor) {
+    const user = await db
+      .prepare('SELECT ratings_count FROM users WHERE id = ?')
+      .bind(userId)
+      .first();
+    if (user && (user.ratings_count || 0) >= USER_RATINGS_CAP) {
+      return { outcome: 'user_cap' };
+    }
+    return { outcome: 'stale' };
+  }
   return {
     outcome: 'stale',
     stars: survivor.stars,
@@ -184,10 +233,11 @@ export async function handlePostRatings(request, env, now, auth) {
   }
 
   // Unverified (renamed) accounts cannot push until they re-verify.
-  // ratings_count is the per-user row count, maintained by the writes here
-  // and by the cron's tombstone purge, so the cap never counts the corpus.
+  // ratings_count is the per-user row count, maintained atomically by the
+  // ratings_count triggers on every ratings write, so the cap never counts
+  // the corpus and can never drift from it.
   const user = await env.DB
-    .prepare('SELECT username_key, ratings_count FROM users WHERE id = ?')
+    .prepare('SELECT username_key FROM users WHERE id = ?')
     .bind(userId)
     .first();
   if (!user || user.username_key == null) {
@@ -197,7 +247,6 @@ export async function handlePostRatings(request, env, now, auth) {
   const rejected = [];
   let accepted = 0;
   let stale = 0;
-  let newRows = 0;
 
   // Validate the whole batch first so the existence lookup below can be one
   // chunked query per 100 ids instead of one SELECT per record: a full
@@ -239,7 +288,9 @@ export async function handlePostRatings(request, env, now, auth) {
   }
 
   // One chunked existence lookup for the batch's game ids (D1's bound-parameter
-  // limit is 100), replacing the per-record SELECT.
+  // limit is 100), replacing the per-record SELECT. It only selects the
+  // statement SHAPE per record (insert-guarded vs update); the cap itself is
+  // enforced inside the write statements, so this read can never be raced.
   const existingIds = new Set();
   // 99 game ids plus the user id keeps each chunk at D1's 100 bound-parameter
   // ceiling exactly.
@@ -256,70 +307,86 @@ export async function handlePostRatings(request, env, now, auth) {
     for (const row of rows.results) existingIds.add(row.game_id);
   }
 
-  // Per-user cap accounting: the maintained row count on the user row, read
-  // only when this push can insert (a push that only updates existing games
-  // can never grow the corpus).
-  const needsCapCheck = valid.some((r) => !existingIds.has(r.gameId));
-  const existingCount = user.ratings_count || 0;
-
-  const seen = new Set();
   const statements = [];
+  // Per-statement bookkeeping, aligned with `statements`: whether the game
+  // had no row at read time (a 0-row result then means user_cap rather than
+  // LWW-stale, resolved by the survivor read below) and the gameId for
+  // staleIds. Every record uses the same cap-guarded statement, so a
+  // duplicated game_id in one push cannot slip an unconditional insert past
+  // the cap.
+  const statementMeta = [];
   for (const { gameId, stars, updatedAt } of valid) {
     // Clamp to server receive time: a stolen device cannot stamp the future.
     const clamped = clampUpdatedAt(updatedAt, now);
 
-    if (!existingIds.has(gameId) && !seen.has(gameId)) {
-      if (needsCapCheck && existingCount + newRows >= USER_RATINGS_CAP) {
-        rejected.push({ gameId, reason: 'user_cap' });
-        continue;
-      }
-      newRows++;
-    }
-    seen.add(gameId);
-
     statements.push(
-      env.DB.prepare(APPLY_SQL).bind(userId, gameId, stars, clamped, now, deviceId),
+      env.DB
+        .prepare(APPLY_SQL)
+        // Cap-guard user id, then the exists-check's (user_id, game_id).
+        .bind(userId, gameId, stars, clamped, now, deviceId, userId, userId, gameId),
     );
+    statementMeta.push({ gameId, isNew: !existingIds.has(gameId) });
   }
 
   // One batch for the whole write phase: the guarded upserts run in a single
   // transaction instead of one round-trip (and one transaction) per record,
   // which is what the free-tier ceiling punishes on a full 500-record push.
   // Each statement's RETURNING rows decide its outcome: a row came back means
-  // this record is now the row ('written'); an empty result means the LWW
-  // guard kept the existing value ('stale'). The push response only counts
-  // outcomes, so the per-record survivor read-back the single-record path
-  // needs is never made here. Statements run in order inside the batch, so a
-  // repeated game_id in one push still sees the earlier record's write.
-  // Keep the user row's count in the same transaction as the inserts, so a
-  // failed push never leaves the count ahead of the corpus.
-  const ratingStatementCount = statements.length;
-  if (newRows > 0) {
-    statements.push(
-      env.DB
-        .prepare('UPDATE users SET ratings_count = ratings_count + ? WHERE id = ?')
-        .bind(newRows, userId),
-    );
-  }
+  // this record is now the row ('written'); an empty result means a guard
+  // rejected it - LWW-stale for an update-shaped statement, user_cap for a
+  // fresh insert at the cap. The push response only counts outcomes (plus
+  // staleIds for the exact games the LWW guard kept), so the per-record
+  // survivor read-back the single-record path needs is never made here.
+  // Statements run in order inside the batch, so a repeated game_id in one
+  // push still sees the earlier record's write, and each insert's cap guard
+  // observes the count left by the inserts before it.
   const results = statements.length ? await env.DB.batch(statements) : [];
-  for (const result of results.slice(0, ratingStatementCount)) {
+  const staleIds = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const meta = statementMeta[i];
     // A statement that wrote reports one changed row (and its RETURNING row);
-    // a statement whose LWW guard failed reports zero of both.
+    // a statement whose guard failed reports zero of both.
     const wrote = Boolean(
       result &&
         ((result.meta && result.meta.changes > 0) ||
           (Array.isArray(result.results) && result.results.length > 0)),
     );
-    // accepted stays "valid record processed" (clients rely on it);
-    // stale tells them the server kept an existing newer value instead.
-    if (!wrote) stale++;
+    if (!wrote && meta.isNew) {
+      // A fresh insert can only fail on the cap guard - unless a concurrent
+      // push inserted the same game between the existence read and this
+      // batch, in which case the conflict-update's LWW guard rejected it.
+      // One follow-up read tells the two apart (failures are rare, so the
+      // extra query costs nothing on the hot path).
+      const survivor = await env.DB
+        .prepare('SELECT 1 FROM ratings WHERE user_id = ? AND game_id = ?')
+        .bind(userId, meta.gameId)
+        .first();
+      if (!survivor) {
+        rejected.push({ gameId: meta.gameId, reason: 'user_cap' });
+        continue;
+      }
+      stale++;
+      staleIds.push(meta.gameId);
+      accepted++;
+      continue;
+    }
+    if (!wrote) {
+      stale++;
+      staleIds.push(meta.gameId);
+    }
+    // accepted stays "valid record processed" (clients rely on it), so a
+    // stale record counts here exactly as before; stale/staleIds tell them
+    // the server kept an existing newer value instead.
     accepted++;
   }
 
   // serverNow lets the client anchor its push clock reconciliation on the
   // server's exact receive time instead of falling back to the one-second HTTP
   // Date header (background/sync.js pushServerClock prefers this field).
-  return json({ accepted, rejected, stale, serverNow: now }, request, env, 200);
+  // staleIds names the exact games the LWW guard kept, so a client can drop
+  // just those local values instead of diffing the whole corpus.
+  return json({ accepted, rejected, stale, staleIds, serverNow: now }, request, env, 200);
 }
 
 export async function handleDeleteRating(request, env, now, auth, params) {
@@ -335,35 +402,23 @@ export async function handleDeleteRating(request, env, now, auth, params) {
   // state. A tombstone here is stamped updated_at = now, so it would win LWW
   // against every honest row and propagate to peers on their next pull.
   const user = await env.DB
-    .prepare('SELECT username_key, ratings_count FROM users WHERE id = ?')
+    .prepare('SELECT username_key FROM users WHERE id = ?')
     .bind(userId)
     .first();
   if (!user || user.username_key == null) {
     return jsonError('unverified_account', request, env, 403);
   }
 
-  // A tombstone for a game this user never had still costs a row: enforce the
-  // same per-user cap as pushes so a signed device cannot create unbounded
-  // tombstones past it.
-  const existing = await env.DB
-    .prepare('SELECT 1 FROM ratings WHERE user_id = ? AND game_id = ?')
-    .bind(userId, gameId)
-    .first();
-  if (!existing && (user.ratings_count || 0) >= USER_RATINGS_CAP) {
-    return jsonError('user_cap', request, env, 409);
-  }
-
   // Tombstone: stars = 0, never removes the row (peers must see the clear).
   // Server-time updatedAt; the same guarded upsert applies, so a delete that
   // loses the tie (or lands behind a newer row) must not claim the row is 0.
+  // A tombstone for a game this user never had still costs a row: the same
+  // per-user cap as pushes is enforced inside DELETE_APPLY_SQL itself, so a
+  // concurrent push cannot race the count between a pre-check and the write.
   const clamped = clampUpdatedAt(now, now);
-  const applied = await applyRecord(env.DB, userId, gameId, 0, clamped, deviceId, now);
-  if (applied.outcome === 'written' && !existing) {
-    // The tombstone added a row: keep the cap's row count in step.
-    await env.DB
-      .prepare('UPDATE users SET ratings_count = ratings_count + 1 WHERE id = ?')
-      .bind(userId)
-      .run();
+  const applied = await applyRecord(env.DB, userId, gameId, clamped, deviceId, now);
+  if (applied.outcome === 'user_cap') {
+    return jsonError('user_cap', request, env, 409);
   }
   const stars = applied.outcome === 'written' ? 0 : (applied.stars ?? null);
 

@@ -3,6 +3,7 @@
 // nonce replay + purge, and per-device rate limits.
 import { describe, it, expect, beforeEach } from 'vitest';
 
+import worker from '../../src/index.js';
 import {
   testEnv,
   fetchWorker,
@@ -230,7 +231,9 @@ describe('auth middleware', () => {
     expect(replay.status).toBe(401);
     expect((await replay.json()).error).toBe('replayed_nonce');
 
-    // A stale nonce row is purged on the next authenticated request.
+    // A stale nonce row is NOT purged per request anymore: the daily cron
+    // owns nonce expiry, so the row survives the next authenticated request
+    // and is gone only after the cron runs.
     const now = Date.now();
     await testEnv.DB.prepare(
       'INSERT INTO nonces (device_id, nonce, seen_at) VALUES (?, ?, ?)',
@@ -242,6 +245,12 @@ describe('auth middleware', () => {
       keyPair: bound.keyPair,
     });
     expect(after.status).toBe(200);
+    const stillThere = await testEnv.DB
+      .prepare('SELECT 1 FROM nonces WHERE device_id = ? AND nonce = ?')
+      .bind(bound.deviceId, 'a'.repeat(32))
+      .first();
+    expect(stillThere).toBeTruthy();
+    await worker.scheduled({}, testEnv, {});
     const stale = await testEnv.DB
       .prepare('SELECT 1 FROM nonces WHERE device_id = ? AND nonce = ?')
       .bind(bound.deviceId, 'a'.repeat(32))

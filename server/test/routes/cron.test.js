@@ -103,8 +103,8 @@ describe('cron purge', () => {
     const now = Date.now();
     const user = await testEnv.DB
       .prepare(
-        `INSERT INTO users (username, username_key, public_id, share_enabled, created_at, ratings_count)
-         VALUES ('croncount', 'croncount', '${'a'.repeat(32)}', 1, ?, 2)`,
+        `INSERT INTO users (username, username_key, public_id, share_enabled, created_at)
+         VALUES ('croncount', 'croncount', '${'a'.repeat(32)}', 1, ?)`,
       )
       .bind(now)
       .run();

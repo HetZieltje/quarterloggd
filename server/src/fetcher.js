@@ -100,8 +100,35 @@ function landedOnPinned(res, url, pathPrefix) {
     return false;
   }
   if (landed.host !== pinned.host) return false;
-  if (pathPrefix && !landed.pathname.startsWith(pathPrefix)) return false;
+  // Path compare is case-insensitive: the site canonicalizes the /u/<name>/
+  // username segment's case, so a redirect that only re-cases it is still the
+  // pinned page.
+  if (pathPrefix && !landed.pathname.toLowerCase().startsWith(pathPrefix.toLowerCase())) {
+    return false;
+  }
   return true;
+}
+
+/**
+ * Exact-path variant of the pinned-landing guard for fetches whose target is
+ * a single document (the relayed Anubis dance): the landed URL must keep the
+ * pinned host AND the pinned pathname (case-insensitive, same /u/<name>/
+ * canonicalization rule), so a same-host redirect to a different page can
+ * never supply the challenge or the verdict content.
+ */
+export function landedOnPinnedPath(res, url) {
+  let pinned;
+  let landed;
+  try {
+    pinned = new URL(url);
+    landed = new URL((res && res.url) || url);
+  } catch {
+    return false;
+  }
+  return (
+    landed.host === pinned.host &&
+    landed.pathname.toLowerCase() === pinned.pathname.toLowerCase()
+  );
 }
 
 /**
@@ -128,6 +155,8 @@ export function extractCanonicalUsername(html) {
 
   const ogTitle = html.match(
     /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+  ) || html.match(
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
   );
   if (ogTitle && ogTitle[1].trim()) {
     return ogTitle[1].trim().replace(/\s*[-|]\s*Backloggd\s*$/i, '');
@@ -183,7 +212,7 @@ function balancedInner(html, openEnd, tagName) {
     if (depth === 0) return html.slice(openEnd, m.index);
   }
   const rest = html.slice(openEnd);
-  const lazy = rest.match(/[\s\S]*?<\/(?:div|p|span)>/i);
+  const lazy = rest.match(new RegExp(`[\\s\\S]*?</${tagName}>`, 'i'));
   if (!lazy) return rest;
   return lazy[0].slice(0, lazy[0].lastIndexOf('</'));
 }

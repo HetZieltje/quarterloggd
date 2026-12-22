@@ -43,6 +43,7 @@ import {
   extractListInfo,
   extractOwnedText,
   fetchTimeoutMs,
+  landedOnPinnedPath,
   userAgent,
 } from '../fetcher.js';
 import {
@@ -160,12 +161,11 @@ export async function handleVerifyPowBegin(request, env, now) {
     return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
   }
 
-  // A redirect must never steer the challenge: the landed URL must be the
-  // pinned target's host and path (the same guard the relayed read applies),
-  // or a redirect could store a challenge minted by an arbitrary host.
-  const pinnedTarget = new URL(targetUrl);
-  const landed = new URL(res.url || targetUrl);
-  if (landed.host !== pinnedTarget.host || landed.pathname !== pinnedTarget.pathname) {
+  // A redirect must never steer the challenge: the landed URL must keep the
+  // pinned target's host AND path (the same guard the relayed read applies),
+  // or a redirect could store a challenge minted by an arbitrary host or
+  // page.
+  if (!landedOnPinnedPath(res, targetUrl)) {
     return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
   }
 
@@ -351,10 +351,9 @@ export async function handleVerifyPowComplete(request, env, now) {
         return failAnubis();
       }
       // Same pinned-target guard as the cleared fetch: a redirect must
-      // never steer the verdict.
-      const landed = new URL(result.finalUrl || targetUrl);
-      const pinned = new URL(targetUrl);
-      if (landed.host !== pinned.host || landed.pathname !== pinned.pathname) {
+      // never steer the verdict. The no_challenge result carries finalUrl,
+      // not the Response's url field.
+      if (!landedOnPinnedPath({ url: result.finalUrl }, targetUrl)) {
         logRun({ phase: 'complete', carrier, outcome: 'target_guard', anubisVersion: result.anubisVersion });
         return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
       }
@@ -398,8 +397,9 @@ export async function handleVerifyPowComplete(request, env, now) {
         canonicalUsername: info.owner,
       });
     }
-    if (info.title && !info.title.toLowerCase().includes(token.toLowerCase())) {
-      // The page resolved but its title is not the token: never consume.
+    if (!info.title || !info.title.toLowerCase().includes(token.toLowerCase())) {
+      // The page resolved but carries no title, or its title is not the
+      // token: never consume. A missing title is as unproven as a wrong one.
       logRun({ phase: 'complete', carrier, outcome: 'title_mismatch', anubisVersion: result.anubisVersion });
       return jsonError('token_not_found', request, env, 404);
     }

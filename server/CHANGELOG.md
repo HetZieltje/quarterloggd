@@ -3,6 +3,44 @@
 Releases of the `qs-sync-server` package in this directory. The root
 `CHANGELOG.md` covers the extension and cross-cutting releases.
 
+## 2.8.3
+
+- Push: `users.ratings_count` is now maintained by AFTER INSERT/UPDATE/DELETE
+  triggers on `ratings`, so the cap guard inside the guarded upsert statement
+  is always current and the count can no longer drift or be raced by
+  concurrent pushes, deletes or the cron purge. The per-user cap is enforced
+  inside the statement, not by a pre-check read.
+- Push: the response now carries `staleIds` alongside the batch-wide `stale`
+  count, naming the exact games whose guarded upsert kept the existing row, so
+  the client retries only the genuinely losing tombstones instead of every
+  tombstone of a stale batch.
+- Rate limits: the distinct-username check claims its `rate_reads_seen` marker
+  first and lets the counter statement enforce the cap atomically, closing the
+  parallel-request bypass and the same-username double charge. Read-tier rate
+  keys are prefixed by caller kind (`ip:` vs `dev:`) so an `unknown` device id
+  can no longer merge with the anonymous IP bucket, signed reads also carry an
+  explicit per-IP ceiling, and the signed tier is differentiated from the
+  anonymous one. IPv6 addresses collapse to their `/64` prefix so a standard
+  allocation cannot evade the per-IP buckets.
+- Deletes: account delete deduplicates device keys, chunks the challenge
+  deletes under D1's bound-parameter ceiling and batches the per-device
+  nonce/rate-key cleanup; hard-deleting a revoked device now orphans nothing.
+  Challenge eviction deletes run in one batch.
+- Auth: the request body is hashed once and shared by both canonical builds;
+  the per-request nonce delete is gone (cron owns expiry); the legacy
+  origin-less request and verify canonicals are gated behind a hard
+  deprecation cutoff; `QS_SERVER_ORIGIN` is trimmed before use and the
+  duplicate clock-window check is gone.
+- Fetcher/redirect guards: the landed document must match the pinned host and,
+  case-insensitively for `/u/<name>/`, the pinned pathname before any body is
+  read; the verify-pow title check rejects a missing title instead of passing
+  it; reversed `og:title` attribute order and dynamic tag names are handled.
+- CORS: `QS_CORS_ORIGINS` entries are normalized (extension origins preserved
+  without becoming `null`), `json()` always emits `Vary: Origin`, and
+  `https://www.backloggd.com` joins the default allowed origins.
+- Schema: new migration adds the ratings triggers, a partial live-corpus index
+  for the read tier and an index on `verify_challenges(pubkey_jwk)`.
+
 ## 2.8.2
 
 - Verify: a followed redirect must land on the pinned host, and a profile read

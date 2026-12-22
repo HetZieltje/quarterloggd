@@ -2,6 +2,27 @@
 
 ### Changed
 
+- (2.8.128) Server audit implementation. users.ratings_count is now maintained
+  by AFTER INSERT/UPDATE/DELETE triggers on ratings and the per-user cap is
+  enforced inside the guarded upsert statement, closing the double-increment
+  drift and the cap race. The push response carries staleIds naming the exact
+  games whose guarded upsert kept the existing row, and the sync engine now
+  retries only those tombstones instead of every tombstone of a stale batch,
+  falling back to the old behavior against an older worker. The
+  distinct-username rate check claims its marker first and lets the counter
+  statement enforce the cap atomically. Read-tier rate keys are prefixed by
+  caller kind so an unknown device id cannot merge with the anonymous IP
+  bucket, signed reads carry an explicit per-IP ceiling, and IPv6 addresses
+  collapse to their /64 prefix. Account delete deduplicates device keys,
+  chunks challenge deletes under the bound-parameter ceiling and batches the
+  per-device cleanup; hard-deleting a revoked device orphans nothing. The
+  request body is hashed once for both canonical builds, the per-request nonce
+  delete is gone, the legacy origin-less canonicals are gated behind a hard
+  deprecation cutoff, redirect guards check host and pathname before reading
+  bodies, the verify-pow title check rejects a missing title, CORS origins are
+  normalized with Vary always emitted and www.backloggd.com added. New
+  migration 0013 adds the triggers, the partial live-corpus index and the
+  verify_challenges pubkey index.
 - (2.8.127) Content audit follow-ups. Clearing the last quarter rating now
   puts the site's saved native histogram columns and axis legend back instead
   of leaving the quarter-split chart standing. The show-others undo no longer

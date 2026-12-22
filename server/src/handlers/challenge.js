@@ -115,12 +115,14 @@ export async function handleChallenge(request, env, now) {
     .all();
   const own = outstanding.results.filter((row) => samePublicKey(row.pubkey_jwk, jwk));
   if (own.length >= CHALLENGE_OUTSTANDING_CAP) {
-    for (const row of own.slice(0, own.length - CHALLENGE_OUTSTANDING_CAP + 1)) {
-      await env.DB
-        .prepare('DELETE FROM verify_challenges WHERE token = ?')
-        .bind(row.token)
-        .run();
-    }
+    // One batch for the evictions instead of a DELETE per stale row.
+    await env.DB.batch(
+      own
+        .slice(0, own.length - CHALLENGE_OUTSTANDING_CAP + 1)
+        .map((row) =>
+          env.DB.prepare('DELETE FROM verify_challenges WHERE token = ?').bind(row.token),
+        ),
+    );
   }
 
   // Insert a unique token. INSERT ... ON CONFLICT DO NOTHING closes the

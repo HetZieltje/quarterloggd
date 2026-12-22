@@ -22,7 +22,7 @@
 //   - A fetched page that still looks like an Anubis page is NEVER parsed as
 //     content (ANUBIS_PAGE_RE guard).
 
-import { baseUrl, fetchTimeoutMs, userAgent } from './fetcher.js';
+import { baseUrl, fetchTimeoutMs, landedOnPinnedPath, userAgent } from './fetcher.js';
 import { readTextCapped } from './http.js';
 
 // An Anubis challenge page carries the challenge script and/or the app shell
@@ -153,10 +153,10 @@ export async function redeemAndFetch(opts) {
       signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
     // The worker chose this URL: a redirect must never steer the challenge.
-    // Same host guard as the cleared fetch below; a challenge minted by an
-    // arbitrary host must never be parsed or stored.
-    const landed = new URL(first.url || targetUrl);
-    if (landed.host !== pinned.host) {
+    // Host AND path must stay pinned (same guard as the cleared fetch
+    // below); a challenge minted by an arbitrary host or page must never be
+    // parsed or stored.
+    if (!landedOnPinnedPath(first, targetUrl)) {
       return { ok: false, reason: 'target_guard', status: first.status };
     }
     firstBody = await readTextCapped(first);
@@ -242,9 +242,9 @@ export async function redeemAndFetch(opts) {
 
   // (e) The worker chose this URL; a redirect must never steer the token
   // search. Host must be the pinned host (backloggd.com in production) and
-  // the final path must equal the pinned path.
-  const landed = new URL(cleared.url || targetUrl);
-  if (landed.host !== pinned.host || landed.pathname !== pinned.pathname) {
+  // the final path must equal the pinned path (case-insensitive on the
+  // /u/<name>/ username segment, which the site canonicalizes).
+  if (!landedOnPinnedPath(cleared, targetUrl)) {
     return {
       ok: false,
       reason: 'target_guard',

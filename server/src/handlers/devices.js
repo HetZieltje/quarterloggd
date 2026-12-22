@@ -6,6 +6,7 @@
 
 import { json, jsonError } from '../http.js';
 import { isValidDeviceId } from '../validation.js';
+import { deviceCleanupStatements } from './device-cleanup.js';
 
 export async function handleDeleteDevice(request, env, now, auth, params) {
   const deviceId = params.deviceId;
@@ -24,11 +25,14 @@ export async function handleDeleteDevice(request, env, now, auth, params) {
   if (device.revoked_at != null) {
     // Already revoked: the per-user cap counts live devices, so a repeat
     // revoke frees the row instead of keeping a dead slot forever. Same
-    // owner scope as the revoke itself.
-    await env.DB
-      .prepare('DELETE FROM devices WHERE device_id = ? AND user_id = ?')
-      .bind(deviceId, auth.device.user_id)
-      .run();
+    // owner scope as the revoke itself. The device-keyed rows go with it in
+    // one batch so nonces and rate buckets are not inherited by a reused id.
+    await env.DB.batch([
+      env.DB
+        .prepare('DELETE FROM devices WHERE device_id = ? AND user_id = ?')
+        .bind(deviceId, auth.device.user_id),
+      ...deviceCleanupStatements(env.DB, deviceId),
+    ]);
   } else {
     await env.DB
       .prepare('UPDATE devices SET revoked_at = ? WHERE device_id = ? AND user_id = ?')

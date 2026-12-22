@@ -202,6 +202,29 @@ describe('clamped LWW', () => {
     expect(row.updated_at).toBe(now - 500);
   });
 
+  it('reports staleIds for exactly the games the LWW guard kept', async () => {
+    const bound = await makeUser();
+    const now = Date.now();
+    await pushRatings(bound, [
+      { gameId: '710', stars: 4.5, updatedAt: now - 500 },
+      { gameId: '711', stars: 2, updatedAt: now - 500 },
+    ]);
+    const res = await pushRatings(bound, [
+      { gameId: '710', stars: 1, updatedAt: now - 5000 }, // stale: older stamp
+      { gameId: '711', stars: 5, updatedAt: now - 1000 }, // stale: older stamp
+      { gameId: '712', stars: 3, updatedAt: now - 100 }, // fresh: accepted
+    ]);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.accepted).toBe(3);
+    expect(data.stale).toBe(2);
+    expect(data.staleIds.sort()).toEqual(['710', '711']);
+    // The kept values are untouched.
+    expect((await storedRow(bound.userId, '710')).stars).toBe(4.5);
+    expect((await storedRow(bound.userId, '711')).stars).toBe(2);
+    expect((await storedRow(bound.userId, '712')).stars).toBe(3);
+  });
+
   it('ties break by lexicographically greater deviceId', async () => {
     const username = nextUsername('tiebreak');
     const alpha = await bindDevice({ username, deviceId: 'dev-alpha-1' });

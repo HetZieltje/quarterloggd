@@ -241,7 +241,7 @@ describe('read tier rate limits', () => {
       `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
        ON CONFLICT(bucket) DO UPDATE SET count = ?`,
     )
-      .bind(`r:${ip}:${hourStart}`, hourStart, READ_ANON_PER_HOUR - 1, READ_ANON_PER_HOUR - 1)
+      .bind(`r:ip:${ip}:${hourStart}`, hourStart, READ_ANON_PER_HOUR - 1, READ_ANON_PER_HOUR - 1)
       .run();
 
     const atLimit = await anonRead(bound.username.toLowerCase(), '', {
@@ -267,7 +267,7 @@ describe('read tier rate limits', () => {
       `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
        ON CONFLICT(bucket) DO UPDATE SET count = ?`,
     )
-      .bind(`r:${ip}:${hourStart}`, hourStart, READ_ANON_PER_HOUR - 1, READ_ANON_PER_HOUR - 1)
+      .bind(`r:ip:${ip}:${hourStart}`, hourStart, READ_ANON_PER_HOUR - 1, READ_ANON_PER_HOUR - 1)
       .run();
 
     const [a, b] = await Promise.all([
@@ -290,7 +290,7 @@ describe('read tier rate limits', () => {
        ON CONFLICT(bucket) DO UPDATE SET count = ?`,
     )
       .bind(
-        `ru:${ip}:${hourStart}`,
+        `ru:ip:${ip}:${hourStart}`,
         hourStart,
         READ_ANON_USERNAMES_PER_HOUR,
         READ_ANON_USERNAMES_PER_HOUR,
@@ -308,13 +308,13 @@ describe('read tier rate limits', () => {
     await testEnv.DB.prepare(
       'INSERT INTO rate_reads_seen (ip, username_key, hour_start) VALUES (?, ?, ?)',
     )
-      .bind(ip, bound.username.toLowerCase(), hourStart)
+      .bind(`ip:${ip}`, bound.username.toLowerCase(), hourStart)
       .run();
     const seen = await anonRead(bound.username.toLowerCase(), '', { 'cf-connecting-ip': ip });
     expect(seen.status).toBe(200);
   });
 
-  it('signed devices get 120 reads/hour and 30 distinct usernames/hour', async () => {
+  it('signed devices get the higher per-device tier plus a shared per-IP ceiling', async () => {
     const bound = await sharerWithRating();
     const now = Date.now();
     const hourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
@@ -325,7 +325,7 @@ describe('read tier rate limits', () => {
        ON CONFLICT(bucket) DO UPDATE SET count = ?`,
     )
       .bind(
-        `r:${bound.deviceId}:${hourStart}`,
+        `r:dev:${bound.deviceId}:${hourStart}`,
         hourStart,
         READ_SIGNED_PER_HOUR,
         READ_SIGNED_PER_HOUR,
@@ -344,7 +344,7 @@ describe('read tier rate limits', () => {
 
     // Clear the reads bucket so the next request reaches the distinct check.
     await testEnv.DB.prepare('DELETE FROM rate_counters WHERE bucket = ?')
-      .bind(`r:${bound.deviceId}:${hourStart}`)
+      .bind(`r:dev:${bound.deviceId}:${hourStart}`)
       .run();
 
     // Distinct-username limit for signed devices is keyed on the device.
@@ -353,7 +353,7 @@ describe('read tier rate limits', () => {
        ON CONFLICT(bucket) DO UPDATE SET count = ?`,
     )
       .bind(
-        `ru:${bound.deviceId}:${hourStart}`,
+        `ru:dev:${bound.deviceId}:${hourStart}`,
         hourStart,
         READ_SIGNED_USERNAMES_PER_HOUR,
         READ_SIGNED_USERNAMES_PER_HOUR,

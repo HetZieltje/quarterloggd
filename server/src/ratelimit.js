@@ -11,14 +11,20 @@ export const HOUR_MS = 60 * 60 * 1000;
 export const CHALLENGE_PER_IP_PER_HOUR = 30;
 export const CHALLENGE_PER_USERNAME_PER_HOUR = 20; // retry cycles must not lock a real user out
 export const CHALLENGE_OUTSTANDING_CAP = 3; // outstanding unused challenges per username
-// The anonymous read tier matches the signed tier: a normal browsing minute (a
-// few pages, each showing a dozen distinct reviewers) must never hit the cap,
-// or the extension reads itself into a 429 throttle. Per-IP bounding is the
-// abuse control, not a tight per-hour ceiling.
+// The anonymous read tier matches the signed tier's per-device budget: a
+// normal browsing minute (a few pages, each showing a dozen distinct
+// reviewers) must never hit the cap, or the extension reads itself into a
+// 429 throttle. Per-IP bounding is the abuse control, not a tight per-hour
+// ceiling.
 export const READ_ANON_PER_HOUR = 120;
 export const READ_ANON_USERNAMES_PER_HOUR = 30;
-export const READ_SIGNED_PER_HOUR = 120;
-export const READ_SIGNED_USERNAMES_PER_HOUR = 30;
+// Signed read tier: a device id is client-chosen, so the per-device limits
+// alone let one IP mint unlimited device ids. The signed tier therefore gets
+// a higher per-device budget (240/60) AND an explicit per-IP ceiling
+// (READ_SIGNED_PER_IP_PER_HOUR) charged on every signed read.
+export const READ_SIGNED_PER_HOUR = 240;
+export const READ_SIGNED_USERNAMES_PER_HOUR = 60;
+export const READ_SIGNED_PER_IP_PER_HOUR = 480;
 export const DEVICE_REQUESTS_PER_HOUR = 600; // section 5.2 "per-device rate limits"
 export const VERIFY_PER_IP_PER_HOUR = 60; // cheap per-IP cap on /v1/verify attempts
 // Per-IP cap on signed-route requests, charged BEFORE the device lookup and
@@ -77,36 +83,45 @@ export async function checkDistinctUsername(db, key, usernameKey, now, limit) {
   const hourStart = windowStart(now);
   const bucket = `ru:${key}:${hourStart}`;
 
-  const seen = await db
-    .prepare(
-      'SELECT 1 FROM rate_reads_seen WHERE ip = ? AND username_key = ? AND hour_start = ?',
-    )
-    .bind(key, usernameKey, hourStart)
-    .first();
-  if (seen) return { allowed: true, distinct: null };
-
-  const counter = await db
-    .prepare('SELECT window_start, count FROM rate_counters WHERE bucket = ?')
-    .bind(bucket)
-    .first();
-  const count = counter && counter.window_start === hourStart ? counter.count : 0;
-
-  if (count >= limit) {
-    return { allowed: false, distinct: count, retryAfter: retryAfterSeconds(now) };
-  }
-
-  await db
+  // Claim the (key, username, hour) marker FIRST: INSERT OR IGNORE lands for
+  // exactly one of any concurrent first-asks (the primary key decides), so
+  // racing requests cannot double-charge the distinct-username budget. Only
+  // the request that lands the marker pays; a denied charge deletes the
+  // marker again so "marker exists" keeps meaning "this key already paid".
+  // A missing meta is treated as claimed - over-charging is the safe
+  // direction.
+  const marker = await db
     .prepare('INSERT OR IGNORE INTO rate_reads_seen (ip, username_key, hour_start) VALUES (?, ?, ?)')
     .bind(key, usernameKey, hourStart)
     .run();
-  await db
+  if (marker.meta && marker.meta.changes === 0) {
+    return { allowed: true, distinct: null };
+  }
+
+  // Charge the counter atomically: the upsert's WHERE admits the increment
+  // only while the stored count is still under the limit, so parallel
+  // claimants are serialized by the row instead of both acting on the same
+  // old count. The bucket embeds the hour, so the row's window_start always
+  // equals hourStart once written. A rejected increment returns no row.
+  const row = await db
     .prepare(
       `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, 1)
-       ON CONFLICT(bucket) DO UPDATE SET count = count + 1`,
+       ON CONFLICT(bucket) DO UPDATE SET count = count + 1
+       WHERE rate_counters.count < ?
+       RETURNING count`,
     )
-    .bind(bucket, hourStart)
-    .run();
-  return { allowed: true, distinct: count + 1, retryAfter: retryAfterSeconds(now) };
+    .bind(bucket, hourStart, limit)
+    .first();
+  if (!row) {
+    // Over the limit: release the marker claim so "marker exists" keeps
+    // meaning "this key already paid".
+    await db
+      .prepare('DELETE FROM rate_reads_seen WHERE ip = ? AND username_key = ? AND hour_start = ?')
+      .bind(key, usernameKey, hourStart)
+      .run();
+    return { allowed: false, distinct: limit, retryAfter: retryAfterSeconds(now) };
+  }
+  return { allowed: true, distinct: row.count, retryAfter: retryAfterSeconds(now) };
 }
 
 /**

@@ -1711,9 +1711,15 @@
               return { ok: false };
             }
             const pushClock = pushServerClock(res);
-            // The worker only counts records whose guarded upsert kept an
-            // existing row; it names no ids.
+            // The worker counts records whose guarded upsert kept an existing
+            // row and, when it can, names the exact games whose apply wrote 0
+            // rows. Only those tombstones lose the tie and need the bumped
+            // retry stamp; an older worker without staleIds falls back to
+            // retrying every tombstone of a stale batch.
             const staleCount = Number(pushBody.stale) || 0;
+            const staleIds = Array.isArray(pushBody.staleIds)
+              ? new Set(pushBody.staleIds.map(function (g) { return String(g); }))
+              : null;
             // The server rejects with [{gameId, reason}]; key retries by the
             // actual game id, not String(object) -> "[object Object]".
             const rejectedByGame = new Map();
@@ -1737,13 +1743,15 @@
                 // A tombstone that tied the server row loses on deviceId in
                 // the guarded upsert, so it is never written and would be
                 // dropped here, leaving the server rating alive forever.
-                // Keep every tombstone of a stale batch and retry it with a
-                // stamp that breaks the tie.
-                if (staleCount > 0 && snapshot.stars === 0) {
-                  // Bounded like every other retry: the server names no ids, so
-                  // a stale batch retries every tombstone with a tie-breaking
-                  // stamp, and without a cap an already-accepted tombstone that
-                  // keeps losing the guard would loop forever.
+                // Retry the losing tombstones with a stamp that breaks the
+                // tie: the named staleIds when the worker provides them, every
+                // tombstone of a stale batch otherwise.
+                const tombstoneStale = staleCount > 0 && snapshot.stars === 0 &&
+                  (staleIds === null || staleIds.has(gameId));
+                if (tombstoneStale) {
+                  // Bounded like every other retry: without a cap an
+                  // already-accepted tombstone that keeps losing the guard
+                  // would loop forever.
                   const attempts = (Number(e.attempts) || 0) + 1;
                   if (attempts >= PUSH_MAX_ATTEMPTS) {
                     reasons.add('stale_tombstone');

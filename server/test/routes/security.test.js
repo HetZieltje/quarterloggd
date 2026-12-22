@@ -445,7 +445,7 @@ describe('security cases (section 11)', () => {
       `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
        ON CONFLICT(bucket) DO UPDATE SET count = ?`,
     )
-      .bind(`r:${ip}:${hourStart}`, hourStart, READ_ANON_PER_HOUR - 1, READ_ANON_PER_HOUR - 1)
+      .bind(`r:ip:${ip}:${hourStart}`, hourStart, READ_ANON_PER_HOUR - 1, READ_ANON_PER_HOUR - 1)
       .run();
     const pass = await fetchWorker(
       'GET',
@@ -463,7 +463,7 @@ describe('security cases (section 11)', () => {
 
     // Clear the reads bucket so the next request reaches the distinct check.
     await testEnv.DB.prepare('DELETE FROM rate_counters WHERE bucket = ?')
-      .bind(`r:${ip}:${hourStart}`)
+      .bind(`r:ip:${ip}:${hourStart}`)
       .run();
 
     // Distinct-username limit: seed at the limit; a fresh username is denied.
@@ -472,7 +472,7 @@ describe('security cases (section 11)', () => {
        ON CONFLICT(bucket) DO UPDATE SET count = ?`,
     )
       .bind(
-        `ru:${ip}:${hourStart}`,
+        `ru:ip:${ip}:${hourStart}`,
         hourStart,
         READ_ANON_USERNAMES_PER_HOUR,
         READ_ANON_USERNAMES_PER_HOUR,

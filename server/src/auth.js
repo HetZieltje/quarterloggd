@@ -19,10 +19,14 @@
 // never a guessed or partial variant. A seven-field signature still fails on
 // any other origin, and a signature over tampered fields fails both forms.
 //
+// The six-field fallback is a transition window for pre-origin clients and
+// hard-expires at LEGACY_REQUEST_CANONICAL_CUTOFF_MS (epoch ms): after it,
+// only the seven-field form is accepted.
+//
 // Server checks, in order: cheap format/clock-window shed pre-checks (no DB
 // or ECDSA spend); device exists and is not revoked (device_id is globally
-// unique); signature valid; |now - timestamp| <= 5 min; nonce unseen
-// (insert; purge entries older than 15 min); per-device rate limits.
+// unique); signature valid; nonce unseen (insert; the daily cron purges
+// entries older than 15 min); per-device rate limits.
 
 import {
   buildRequestCanonical,
@@ -36,7 +40,7 @@ import {
   isValidDeviceId,
   isValidNonce,
 } from './validation.js';
-import { CLOCK_WINDOW_MS, NONCE_PURGE_MS } from './lww.js';
+import { CLOCK_WINDOW_MS } from './lww.js';
 import {
   checkAndIncrement,
   DEVICE_REQUESTS_PER_HOUR,
@@ -77,13 +81,24 @@ export function pathAndQueryOf(url) {
  * fail the other.
  */
 export function serverOriginOf(request, env) {
-  if (env && env.QS_SERVER_ORIGIN) return normalizeOrigin(String(env.QS_SERVER_ORIGIN));
+  const configured = env && typeof env.QS_SERVER_ORIGIN === 'string'
+    ? env.QS_SERVER_ORIGIN.trim()
+    : '';
+  if (configured) return normalizeOrigin(configured);
   return new URL(request.url).origin;
 }
 
 // last_seen_at is bookkeeping, not security: refresh it at most every few
 // minutes instead of writing on every authenticated request.
 const LAST_SEEN_WRITE_MS = 5 * 60 * 1000;
+
+/**
+ * Hard expiry for the six-field (origin-less) request canonical: clients
+ * older than the origin append keep working until this instant, then only
+ * the seven-field form verifies. 2027-03-22 is ~90 days after the 2.5.12
+ * origin-binding release, long enough for the extension fleet to update.
+ */
+export const LEGACY_REQUEST_CANONICAL_CUTOFF_MS = Date.UTC(2027, 2, 22);
 
 /**
  * Cheap per-IP counter charged before the device lookup + ECDSA verify.
@@ -180,14 +195,6 @@ export async function authenticate(request, env, now) {
     };
   }
   const rawBody = bodyToBytes(read.bytes);
-  const canonicalParts = {
-    method: request.method,
-    pathAndQuery: pathAndQueryOf(url),
-    body: rawBody,
-    timestamp: timestampRaw,
-    nonce,
-    deviceId,
-  };
   let pubkeyJwk;
   try {
     pubkeyJwk = JSON.parse(device.pubkey_jwk);
@@ -199,20 +206,30 @@ export async function authenticate(request, env, now) {
   }
   // Current contract first: the seven-field canonical binds the signature to
   // this worker's origin, so a signature made for one server is not
-  // replayable against another. Only when it fails do we rebuild the legacy
-  // six-field canonical (same request fields, no origin line) for clients
-  // older than the origin append. Both candidates are fixed shapes derived
-  // from the request itself; accepting either cannot validate a signature
-  // over different field values.
+  // replayable against another. Only while the transition window is open do
+  // we rebuild the legacy six-field canonical (same request fields, no
+  // origin line) for clients older than the origin append. Both candidates
+  // are fixed shapes derived from the request itself; accepting either
+  // cannot validate a signature over different field values. The body hash
+  // is computed once and shared by both canonical builds.
+  const bodyHash = await sha256Hex(rawBody);
+  const canonicalBase = {
+    method: request.method,
+    pathAndQuery: pathAndQueryOf(url),
+    bodyHash,
+    timestamp: timestampRaw,
+    nonce,
+    deviceId,
+  };
   let signatureOk = await verifySignature(
     pubkeyJwk,
-    await buildRequestCanonical({ ...canonicalParts, origin: serverOriginOf(request, env) }),
+    await buildRequestCanonical({ ...canonicalBase, origin: serverOriginOf(request, env) }),
     signature,
   );
-  if (!signatureOk) {
+  if (!signatureOk && now < LEGACY_REQUEST_CANONICAL_CUTOFF_MS) {
     signatureOk = await verifySignature(
       pubkeyJwk,
-      await buildRequestCanonical(canonicalParts),
+      await buildRequestCanonical(canonicalBase),
       signature,
     );
   }
@@ -220,19 +237,10 @@ export async function authenticate(request, env, now) {
     return { ok: false, response: jsonError('invalid_signature', request, env, 401) };
   }
 
-  // 3. Clock window: |now - timestamp| <= 5 min.
-  if (Math.abs(now - timestamp) > CLOCK_WINDOW_MS) {
-    return { ok: false, response: jsonError('timestamp_out_of_window', request, env, 401) };
-  }
-
-  // 4. Nonce unseen: purge old entries, then insert; conflict means replay.
-  // The purge seeks on nonces_age (seen_at index, migrations/0001-schema.sql),
-  // so no schema change is needed to bound its cost: an empty range is an
-  // index seek, and expired rows are deleted once then gone.
-  await db
-    .prepare('DELETE FROM nonces WHERE seen_at < ?')
-    .bind(now - NONCE_PURGE_MS)
-    .run();
+  // 4. Nonce unseen: insert; conflict means replay. The clock window was
+  // already enforced by the cheap pre-check (signature -> window -> nonce
+  // order is preserved: a bad timestamp never reaches the nonce write), and
+  // expired nonces are purged by the daily cron, not per request.
   try {
     await db
       .prepare('INSERT INTO nonces (device_id, nonce, seen_at) VALUES (?, ?, ?)')

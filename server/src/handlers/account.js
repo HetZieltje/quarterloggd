@@ -7,6 +7,11 @@
 // purge.
 
 import { json } from '../http.js';
+import { deviceCleanupStatements } from './device-cleanup.js';
+
+// D1's bound-parameter ceiling is 100; a verify_challenges delete keyed on
+// pubkey_jwk also binds username_key and username, so chunks stay well under.
+const CHALLENGE_KEY_CHUNK = 90;
 
 export async function handleDeleteAccount(request, env, now, auth) {
   const db = env.DB;
@@ -35,31 +40,33 @@ export async function handleDeleteAccount(request, env, now, auth) {
   // NULL) does not leave pending challenges behind; challenges expire in
   // 15 minutes regardless. Also match the devices' public keys: a challenge
   // created for a different username still carries the device key and the IP
-  // it was issued from.
+  // it was issued from. Keys are deduplicated and chunked so a user with
+  // many devices cannot exceed D1's bound-parameter ceiling.
   if (user && (user.username_key != null || user.username != null)) {
-    const deviceKeys = deviceRows.results.map((row) => row.pubkey_jwk).filter(Boolean);
-    const keyPlaceholders = deviceKeys.map(() => '?').join(', ');
-    const keyClause = deviceKeys.length ? ` OR pubkey_jwk IN (${keyPlaceholders})` : '';
-    statements.push(
-      db
-        .prepare(
-          `DELETE FROM verify_challenges WHERE username_key = ? OR username_key = lower(?)${keyClause}`,
-        )
-        .bind(user.username_key, user.username, ...deviceKeys),
-    );
-  }
-  for (const row of deviceRows.results) {
-    // Purge this device's nonces and device-keyed rate buckets: they would
-    // otherwise survive deletion and be inherited by a reused device id.
-    statements.push(db.prepare('DELETE FROM nonces WHERE device_id = ?').bind(row.device_id));
-    for (const prefix of ['d:', 'r:', 'ru:']) {
+    const deviceKeys = [
+      ...new Set(deviceRows.results.map((row) => row.pubkey_jwk).filter(Boolean)),
+    ];
+    for (let i = 0; i < deviceKeys.length; i += CHALLENGE_KEY_CHUNK) {
+      const chunk = deviceKeys.slice(i, i + CHALLENGE_KEY_CHUNK);
+      const keyPlaceholders = chunk.map(() => '?').join(', ');
       statements.push(
         db
-          .prepare('DELETE FROM rate_counters WHERE bucket GLOB ?')
-          .bind(`${prefix}${row.device_id}:*`),
+          .prepare(
+            `DELETE FROM verify_challenges WHERE username_key = ? OR username_key = lower(?) OR pubkey_jwk IN (${keyPlaceholders})`,
+          )
+          .bind(user.username_key, user.username, ...chunk),
       );
     }
-    statements.push(db.prepare('DELETE FROM rate_reads_seen WHERE ip = ?').bind(row.device_id));
+    if (deviceKeys.length === 0) {
+      statements.push(
+        db
+          .prepare('DELETE FROM verify_challenges WHERE username_key = ? OR username_key = lower(?)')
+          .bind(user.username_key, user.username),
+      );
+    }
+  }
+  for (const row of deviceRows.results) {
+    statements.push(...deviceCleanupStatements(db, row.device_id));
   }
   await db.batch(statements);
 

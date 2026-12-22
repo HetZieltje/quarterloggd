@@ -81,10 +81,12 @@ export function normalizeOrigin(origin) {
  * @param {string} parts.nonce
  * @param {string} parts.deviceId
  * @param {string} [parts.origin]  server origin to bind the signature to
+ * @param {string} [parts.bodyHash]  precomputed sha256hex of the body; skips
+ *   re-hashing when the caller already hashed the exact signed bytes
  * @returns {Promise<string>}
  */
 export async function buildRequestCanonical(parts) {
-  const bodyHash = await sha256Hex(bodyToBytes(parts.body));
+  const bodyHash = parts.bodyHash != null ? String(parts.bodyHash) : await sha256Hex(bodyToBytes(parts.body));
   const lines = [
     String(parts.method).toUpperCase(),
     parts.pathAndQuery,

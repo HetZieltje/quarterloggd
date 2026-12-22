@@ -21,24 +21,17 @@ export async function runCron(env, now) {
     // expire within 15 minutes of issuance. A used_at predicate would only
     // match fabricated rows and scan without an index.
     db.prepare('DELETE FROM verify_challenges WHERE expires_at < ?').bind(now),
-    // Keep the per-user row count in step with the tombstone purge below:
-    // subtract exactly the rows about to be deleted, for the affected users.
-    db
-      .prepare(
-        `UPDATE users SET ratings_count = MAX(0, ratings_count - (
-           SELECT COUNT(*) FROM ratings
-           WHERE ratings.user_id = users.id AND stars = 0 AND received_at < ?))
-         WHERE id IN (SELECT user_id FROM ratings WHERE stars = 0 AND received_at < ?)`,
-      )
-      .bind(tombstoneCutoff, tombstoneCutoff),
     // Tombstones past the documented 90-day retention. A device that has not
     // pulled within retention degrades to a full pull (lww.js shouldFullPull),
     // so the delete can never be missed by an in-retention peer. received_at,
     // not updated_at: retention runs from when the server accepted the delete.
     // The partial index ratings_tombstones_received (migration 0007) covers
-    // this predicate, so the scan stays on stars = 0 rows.
+    // this predicate, so the scan stays on stars = 0 rows. The ratings_count
+    // triggers (migration 0013) decrement users.ratings_count for each row
+    // deleted here, so no manual count fix-up runs.
     db.prepare('DELETE FROM ratings WHERE stars = 0 AND received_at < ?').bind(tombstoneCutoff),
-    // Nonces older than 15 min (the auth middleware also purges per request).
+    // Nonces older than 15 min; the only purge site (auth no longer deletes
+    // per request).
     db.prepare('DELETE FROM nonces WHERE seen_at < ?').bind(now - NONCE_PURGE_MS),
   ]);
   // Stale rate-limit windows and membership rows.

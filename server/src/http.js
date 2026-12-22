@@ -4,7 +4,10 @@
 // counters are. Explicit origin allowlist only (extension origins plus
 // https://backloggd.com); no wildcard; no credentials.
 
-const DEFAULT_ALLOWED_ORIGINS = ['https://backloggd.com'];
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://backloggd.com',
+  'https://www.backloggd.com',
+];
 
 // Request-body caps (bytes): JSON payloads are small, so anything larger is
 // abuse. Unauthenticated endpoints (challenge, verify) get the tight cap; the
@@ -27,10 +30,33 @@ export function allowedOrigins(env) {
   if (typeof extra === 'string') {
     for (const part of extra.split(',')) {
       const trimmed = part.trim();
-      if (trimmed.length > 0) origins.add(trimmed);
+      if (trimmed.length === 0) continue;
+      // chrome-extension://<id> is a valid origin but new URL() reports an
+      // opaque 'null' origin for it, so it must not go through origin
+      // normalization (which would collapse it to 'null' and deny every
+      // extension caller).
+      if (/^chrome-extension:\/\/[A-Za-z0-9]+$/.test(trimmed)) {
+        origins.add(trimmed);
+        continue;
+      }
+      origins.add(normalizeOriginForCors(trimmed));
     }
   }
   return origins;
+}
+
+/**
+ * Reduce a configured origin entry to its bare origin the same way the wire
+ * does (new URL().origin), keeping entries that have no URL-parseable origin
+ * (e.g. 'null') verbatim so an operator sees the misconfiguration instead of
+ * silently widening or narrowing the allowlist.
+ */
+function normalizeOriginForCors(value) {
+  try {
+    const parsed = new URL(value);
+    if (parsed.origin && parsed.origin !== 'null') return parsed.origin;
+  } catch { /* keep the trimmed entry */ }
+  return value.replace(/\/+$/, '');
 }
 
 /** CORS headers for a request, or {} when the origin is not allowed. */
@@ -57,6 +83,10 @@ export function json(data, request, env, status = 200, extraHeaders = {}) {
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      // Origin is part of the response's cache key even when the origin is not
+      // allowed (no ACAO then): without Vary a shared cache could serve an
+      // allowed-origin answer to a disallowed one.
+      vary: 'Origin',
       ...corsHeaders(request, env),
       ...extraHeaders,
     },
@@ -95,13 +125,63 @@ export function preflight(request, env) {
  */
 export function clientIp(request) {
   const cf = request.headers.get('cf-connecting-ip');
-  if (cf && cf.trim()) return cf.trim();
+  if (cf && cf.trim()) return normalizeIp(cf.trim());
   const xff = request.headers.get('x-forwarded-for');
   if (xff) {
     const hops = xff.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
-    if (hops.length > 0) return hops[hops.length - 1];
+    if (hops.length > 0) return normalizeIp(hops[hops.length - 1]);
   }
   return 'unknown';
+}
+
+/**
+ * Collapse an IPv6 address to its /64 prefix for rate-limit keys: a host
+ * controls all 2^64 addresses in its prefix, so per-address keys let one
+ * machine mint unlimited buckets. IPv4 and unparseable values pass through.
+ */
+function normalizeIp(ip) {
+  if (!ip.includes(':')) return ip;
+  try {
+    const parts = expandIpv6(ip);
+    if (!parts) return ip;
+    return `${parts.slice(0, 4).map((h) => h.toString(16)).join(':')}::/64`;
+  } catch {
+    return ip;
+  }
+}
+
+/**
+ * Expand an IPv6 literal (with optional zone id and embedded IPv4 tail) into
+ * eight 16-bit groups, or null when it is not IPv6. Handles '::' compression.
+ */
+function expandIpv6(ip) {
+  let s = ip.split('%')[0]; // strip zone id
+  // Embedded IPv4 tail (::ffff:1.2.3.4): convert to two hex groups.
+  const v4 = s.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const n =
+      (Number(v4[1]) << 24) | (Number(v4[2]) << 16) | (Number(v4[3]) << 8) | Number(v4[4]);
+    s = s.slice(0, s.length - v4[0].length) +
+      ((n >>> 16) & 0xffff).toString(16) + ':' + (n & 0xffff).toString(16);
+  }
+  if (!s.includes(':')) return null;
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  let groups;
+  if (halves.length === 1) {
+    if (head.length !== 8) return null;
+    groups = head;
+  } else {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null; // '::' must compress at least one group
+    groups = [...head, ...Array(missing).fill('0'), ...tail];
+  }
+  const out = groups.map((g) => parseInt(g || '0', 16));
+  return out.length === 8 && out.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff)
+    ? out
+    : null;
 }
 
 /**
