@@ -1065,7 +1065,9 @@
         if (meta && isNewer(meta, { updatedAt: updatedAt, deviceId: deviceId })) {
           // Local value is newer than the server copy: make sure it is queued.
           const q = ctx && ctx.queue ? ctx.queue : await store.getQueue(dev.account);
-          if (!q[gameId]) {
+          // A dead entry is not "already queued": it must be replaced, or the
+          // local edit for that game is never revived.
+          if (!(q[gameId] && !q[gameId].dead)) {
             const raw = ctx && ctx.stars ? ctx.stars[gameId] : await store.getStars(dev.account, gameId);
             // Only a PRESENT local value can be re-queued: an absent capture key is
             // ambiguous (no rating vs a failed read) and queueing 0 would push
@@ -1396,7 +1398,7 @@
         Object.keys(metas).forEach(function (g) { games[g] = true; });
         for (const gameId of Object.keys(games)) {
           if (syncEpoch !== epoch) return null;
-          if (queue[gameId]) continue; // already queued (mergeRecord's rule)
+          if (queue[gameId] && !queue[gameId].dead) continue; // already queued (mergeRecord's rule)
           const meta = metas[gameId] || null;
           // Pushed already: drain stamps syncedAt on acceptance and
           // mergeRecord's apply stamps it too. Local-mode edits reset it
@@ -1468,7 +1470,15 @@
       server.records.forEach(function (rec) {
         if (!rec || rec.gameId === undefined || rec.gameId === null) return;
         const gameId = String(rec.gameId);
-        if (/^\d{1,12}$/.test(gameId)) byGame.set(gameId, rec);
+        if (!/^\d{1,12}$/.test(gameId)) return;
+        // Only records mergeRecord would actually apply belong here: a record
+        // with invalid stars or a non-positive updatedAt is rejected by
+        // mergeRecord, and counting it would skip the local live value that
+        // should still be queued while migration marks itself complete.
+        if (validStars(rec.stars) == null) return;
+        const up = Number(rec.updatedAt);
+        if (!Number.isFinite(up) || up <= 0) return;
+        byGame.set(gameId, rec);
       });
       // mergeRecord takes the per-account lock itself; it must stay OUTSIDE
       // the lock held below (the lock is not reentrant).
@@ -1507,8 +1517,8 @@
         for (const gameId of Object.keys(games)) {
           if (syncEpoch !== epoch) return null;
           // Already queued (a prior handleEdit or a failed migration pass):
-          // nothing to do.
-          if (queue[gameId]) continue;
+          // nothing to do. A dead entry is not queued and must be replaced.
+          if (queue[gameId] && !queue[gameId].dead) continue;
           const meta = metas[gameId] || null;
           const hasLocal = Object.prototype.hasOwnProperty.call(local, gameId);
           let stars;
@@ -1730,13 +1740,23 @@
                 // Keep every tombstone of a stale batch and retry it with a
                 // stamp that breaks the tie.
                 if (staleCount > 0 && snapshot.stars === 0) {
+                  // Bounded like every other retry: the server names no ids, so
+                  // a stale batch retries every tombstone with a tie-breaking
+                  // stamp, and without a cap an already-accepted tombstone that
+                  // keeps losing the guard would loop forever.
+                  const attempts = (Number(e.attempts) || 0) + 1;
+                  if (attempts >= PUSH_MAX_ATTEMPTS) {
+                    reasons.add('stale_tombstone');
+                    retries.push({ gameId: gameId, entry: snapshot, patch: { attempts: attempts, dead: true, retryAt: null, lastError: 'stale_tombstone' } });
+                    return;
+                  }
                   const bumped = Math.max(snapshot.updatedAt, now());
-                  const retryAt = now() + entryBackoffMs(1);
+                  const retryAt = now() + entryBackoffMs(attempts);
                   if (!nextRetryAt || retryAt < nextRetryAt) nextRetryAt = retryAt;
                   retries.push({
                     gameId: gameId,
                     entry: snapshot,
-                    patch: { updatedAt: bumped, retryAt: retryAt },
+                    patch: { updatedAt: bumped, attempts: attempts, retryAt: retryAt, lastError: 'stale_tombstone' },
                   });
                   return;
                 }
@@ -2098,6 +2118,8 @@
       scheduleDrain: scheduleDrain,
       status: status,
       isNewer: isNewer,
+      markEdited: markEdited,
+      eligibleDevices: eligibleDevices,
       getState: function () { return state; },
     };
   }

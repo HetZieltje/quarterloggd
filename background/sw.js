@@ -326,6 +326,23 @@
     return (await getActiveBoundTarget()).device;
   }
 
+  // The share toggle mutates server state, so it must address the SAME device
+  // the sync engine would push with: the session-eligible device whenever a
+  // session is reported, the active-scope pointer only in legacy mode. The
+  // active pointer alone can name another account's device in a
+  // session-follow/multi-account install, patching the wrong share flag.
+  async function resolveShareDevice() {
+    try {
+      if (engine && typeof engine.eligibleDevices === 'function') {
+        const resolved = await engine.eligibleDevices();
+        if (resolved && resolved.legacy) return getActiveBoundDevice();
+        if (resolved && Array.isArray(resolved.devices) && resolved.devices.length === 1) return resolved.devices[0];
+        return null; // session mode without exactly one eligible device
+      }
+    } catch (_) { /* fall through to the legacy pointer */ }
+    return getActiveBoundDevice();
+  }
+
   async function getSettings() {
     return { ok: true, settings: await store.getSettings() };
   }
@@ -356,7 +373,7 @@
       if (settings.storageMode !== 'sync') {
         await store.setSharePushPending(true);
       } else {
-        const device = await getActiveBoundDevice();
+        const device = await resolveShareDevice();
         if (!device) {
           await store.setSharePushPending(true);
           return { ok: true, settings: settings };
@@ -1274,13 +1291,22 @@
         if (!/^\d{1,12}$/.test(gameId) || stars === null || !Number.isFinite(rawAt) || rawAt <= 0) { skipped++; continue; }
         const updatedAt = Math.min(rawAt, now());
         const meta = { updatedAt: updatedAt, deviceId: deviceId, syncedAt: null };
-        const local = await store.getMeta(target, gameId);
-        if (!engine.isNewer(meta, local)) { skipped++; continue; }
-        await store.apply(target, gameId, stars, meta);
-        if (settings.storageMode === 'sync' && linked) {
-          const queued = await store.upsertQueue(target, gameId, { stars: stars, updatedAt: updatedAt, deviceId: deviceId }, QUEUE_CAP);
-          if (!queued.ok) await store.setLastError('queue_full');
-        }
+        // The meta read and the write must be atomic against a concurrent
+        // handleEdit or pull merge, and the write must bump the engine edit
+        // generation so an in-flight pull re-reads this game instead of
+        // overwriting the imported value (or a newer local edit).
+        const applied = await store.withAccountLock(target, async function () {
+          const local = await store.getMeta(target, gameId);
+          if (!engine.isNewer(meta, local)) return false;
+          await store.apply(target, gameId, stars, meta);
+          if (settings.storageMode === 'sync' && linked) {
+            const queued = await store.upsertQueue(target, gameId, { stars: stars, updatedAt: updatedAt, deviceId: deviceId }, QUEUE_CAP);
+            if (!queued.ok) await store.setLastError('queue_full');
+          }
+          return true;
+        });
+        if (!applied) { skipped++; continue; }
+        engine.markEdited(target, gameId);
         imported++;
       }
       totalImported += imported; totalSkipped += skipped;
@@ -1325,7 +1351,7 @@
       return { ok: true, ratings: cached.ratings, cached: true };
     }
     const bound = await getActiveBoundTarget();
-    const device = bound.device;
+    let device = bound.device;
     const account = bound.account;
     const path = '/v1/users/' + encodeURIComponent(username) + '/ratings';
     // Bound installs use the signed read tier (higher server limits); only an
@@ -1358,6 +1384,9 @@
         if (account && activeNow === account) await store.setActiveAccount(null);
         await engine.refreshMode();
       } catch (_) {}
+      // The binding is gone: stop signing with the dead device for the rest of
+      // this read (the cursor loop below would otherwise keep signing with it).
+      device = null;
       res = await http(settings.serverUrl, path, { method: 'GET' });
     } else if (device && (res.status === 401 || res.status === 429 || res.status === 0)) {
       // Signed-tier failures that say nothing about the binding (bad
@@ -1403,6 +1432,7 @@
     let cursor = res.json && res.json.cursor;
     let more = !!(res.json && res.json.more);
     let pages = 0;
+    let truncated = false;
     while (more && cursor && pages < 20) {
       const p = path + (path.indexOf('?') === -1 ? '?' : '&') + 'cursor=' + encodeURIComponent(cursor);
       let r2;
@@ -1411,15 +1441,18 @@
         try { r2 = await signedRequestTagged(device, 'GET', p); }
         catch (_) { r2 = { ok: false, status: 0 }; }
       }
-      if (!r2.ok) break;
+      if (!r2.ok) { truncated = true; break; }
       const raw2 = r2.json && Array.isArray(r2.json.ratings) ? r2.json.ratings : [];
       raw2.map(sanitizeProfileRating).filter(function (r) { return !!r; }).forEach(function (r) { ratings.push(r); });
       cursor = r2.json && r2.json.cursor;
       more = !!(r2.json && r2.json.more);
       pages++;
     }
-    cachePut(cacheKey, { at: now(), ttl: PROFILE_CACHE_POSITIVE_MS, ratings: ratings });
-    return { ok: true, ratings: ratings, cached: false };
+    // Only cache a complete read: a truncated page list would pin a partial
+    // histogram for the whole positive-cache window.
+    if (!truncated && more) truncated = true; // page cap reached with pages left
+    if (!truncated) cachePut(cacheKey, { at: now(), ttl: PROFILE_CACHE_POSITIVE_MS, ratings: ratings });
+    return { ok: true, ratings: ratings, cached: false, truncated: truncated };
   }
 
   // v2.4.0 session-follow: a content script's report of the Backloggd page's

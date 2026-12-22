@@ -413,7 +413,16 @@
         return null;
       }
       if (now() > pending.expiresAt || now() - pending.createdAt > PENDING_MAX_TTL_MS) {
-        try { await remove(PENDING_KEY); } catch (_) { await setLastError('pending_expired_clear_failed'); }
+        // Compare-and-set: a concurrent startChallenge may have written a fresh
+        // challenge between this read and the cleanup; only remove the stale
+        // one, never the replacement.
+        try {
+          const re = await get(PENDING_KEY);
+          const cur = normalizePending(re[PENDING_KEY]);
+          if (!cur || (cur.token === pending.token && cur.createdAt === pending.createdAt)) {
+            await remove(PENDING_KEY);
+          }
+        } catch (_) { await setLastError('pending_expired_clear_failed'); }
         return null;
       }
       return pending;
@@ -1704,9 +1713,14 @@
       const uidIdx = normalizeAliasEntry(items[uidKey(userId)]);
       const pubIdx = publicId ? normalizeAliasEntry(items[pubKey(publicId)]) : null;
       let canonicalSid = null;
-      const idxEntry = pubIdx || uidIdx;
-      if (idxEntry && idxEntry.sid &&
-          identityCompatible(idxEntry, { userId: userId, publicId: publicId })) {
+      // Prefer the first COMPATIBLE index entry, uid_ before pub_: a pub_ entry
+      // pointing at a stale or forked sid must not shadow a compatible uid_
+      // entry, or the bind forks to a new scope instead of adopting the live
+      // sid and strands its local ratings.
+      const idxEntry = [uidIdx, pubIdx].find(function (e) {
+        return e && e.sid && identityCompatible(e, { userId: userId, publicId: publicId });
+      }) || null;
+      if (idxEntry) {
         canonicalSid = idxEntry.sid;
       } else if (alias && alias.userId === null) {
         canonicalSid = alias.sid;
@@ -1895,7 +1909,10 @@
       }
       await set(batch);
       // Copy finished: drop the source scope (re-run safe if interrupted before this).
-      var removals = [queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid), devKey(srcSid)];
+      // wipegen_ is not part of the parseAccountKey families, so the source
+      // scope's wipe-generation key must be named explicitly or it survives
+      // the auto-join removal.
+      var removals = [queueKey(srcSid), migratedKey(srcSid), lastPullKey(srcSid), applyKey(srcSid), devKey(srcSid), wipeGenerationKey(srcSid)];
       Object.keys(fresh).forEach(function (k) {
         var p = parseAccountKey(k);
         if (p && p.account === srcSid) removals.push(k);

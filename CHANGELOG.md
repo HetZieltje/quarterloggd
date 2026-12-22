@@ -2,6 +2,23 @@
 
 ### Changed
 
+- (2.8.126) Background sync-engine audit remediation. Dead queue entries no
+  longer count as "already queued", so a lost or local-mode edit for a game
+  whose entry died is revived instead of skipped, and the migration pass only
+  counts server records it would actually apply. Import ratings now decide
+  under the per-account lock with the meta re-read inside it and bump the
+  engine edit generation, so an import can no longer interleave with a user
+  edit or a pull merge and lose the newer value. A revoked device during the
+  signed profile read stops the cursor loop from re-signing with the dead
+  device, and a truncated page list is never cached. The share toggle now
+  addresses the same session-eligible device the engine pushes with instead
+  of the active-account pointer, which could patch another account's share
+  flag in a multi-account install. Stale-batch tombstone retries are bounded
+  like every other retry instead of looping forever. Bind adoption prefers
+  the first compatible uid_/pub_ index entry instead of blindly preferring
+  pub_, expired pending-challenge cleanup is a compare-and-set that can no
+  longer delete a concurrently written fresh challenge, and the auto-join
+  removal now drops the source scope's wipe-generation key.
 - (2.8.125) Audit remediation across the retirement, seed and read-tier paths.
   The own-profile surface no longer mistakes an adopted positive site rating for
   a user clear (which queued a tombstone and deleted the server rating), the
