@@ -1,4 +1,4 @@
-/* Quarterloggd — shared Personal Ratings histogram treatment
+/* Quarterloggd - shared Personal Ratings histogram treatment
  *
  * The quarter-bar painting pass both histogram callers used to carry
  * separately: content/own-profile.js refinePersonalRatings (own profile,
@@ -18,7 +18,7 @@
  *
  * CHROME GOTCHA: a JS file listed in two content_scripts entries is
  * injected only once, into the first matching world. This file is listed
- * ONCE, in the isolated-world entry only — never share it across worlds.
+ * once, in the isolated-world entry only - never share it across worlds.
  */
 (() => {
   'use strict';
@@ -311,7 +311,7 @@
 
   function treatNativeColumn(n, qc, opts) {
     const a = n.a, bar = n.bar, qi = n.qi;
-    const max = Math.max(1, ...qc.slice(1));
+    const max = Math.max(1, ...qc.slice(1)); // index 0 is the empty/no-rating bucket (always 0): intentionally excluded
     const c = qc[qi] || 0;
     setBarStyle(bar, 'height', (c === 0 ? 1 : Math.max(1, c / max * 100)).toFixed(1) + '%');
     bar.classList.toggle('empty', c === 0);

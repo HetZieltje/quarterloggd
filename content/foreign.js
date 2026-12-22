@@ -467,7 +467,7 @@
   // page while the signed-in identity is unknown, so the client announces the
   // hydrated username and this module re-runs load().
   try {
-    window.addEventListener('bgd-qs-self', () => { load(); });
+    window.addEventListener('bgd-qs-self', () => { load().catch(err => console.warn(LOG, 'foreign load failed:', err)); });
   } catch (_) { /* dead context: no window listener this page */ }
   function renderRows() {
     cancelScheduledRender();
@@ -492,10 +492,11 @@
         const stars = fetched.get(gameId);
         if (stars != null) {
           preserveServerRating(row);
-          geom.fixStaticRow(row, stars);
-          // Ownership mark for undoPaint: The own-profile surface paints its own rows through the
-          // SAME geometry helper, so an unscoped undo would strip the own-profile styles.
-          row.__qsV2Painted = true;
+          const ok = geom.fixStaticRow(row, stars);
+          // M5: mark the row only when the geometry helper actually painted it;
+          // a refused row stays unmarked so undoPaint skips it instead of
+          // restoring a row it never painted.
+          if (ok) row.__qsV2Painted = true;
         }
       });
     }
@@ -546,9 +547,11 @@
       const stars = feedStars(en.rater, en.gameId);
       if (stars == null) return; // rater shares nothing for this game
       preserveServerRating(en.row);
-      geom.fixStaticRow(en.row, stars);
-      en.row.__qsV2Painted = true;
-      painted++;
+      const ok = geom.fixStaticRow(en.row, stars);
+      if (ok) {
+        en.row.__qsV2Painted = true;
+        painted++;
+      }
     });
     return painted;
   }
@@ -856,6 +859,10 @@
 
   function selfReviewPromiseFor(gameId) {
     const gid = String(gameId);
+    // N5: return a cached value first so top-up/load passes do not re-read
+    // storage for the same game on every pass.
+    const rec = reviewSelfCache.get(gid);
+    if (rec) return Promise.resolve(rec.value);
     if (reviewSelfPending.has(gid)) return reviewSelfPending.get(gid);
     const p = selfReviewReadLocal(gid).then(res => {
       // A re-rate (or a newer read) replaced the pending entry while this
@@ -978,7 +985,10 @@
     // Usernames can be percent-encoded in hrefs - compare decoded (own-profile rule).
     let path = href;
     try { path = decodeURIComponent(href); } catch (_) { /* malformed escape: keep the encoded href */ }
-    return path.startsWith('/u/' + user + '/games/') && /rating:\d+/.test(path);
+    // M3: site usernames are case-insensitive and the canonical href may use a
+    // different casing than the raw URL segment; normalize both sides with
+    // userNorm (NFC+lowercase) before the prefix test, matching ownSurface().
+    return userNorm(path).startsWith('/u/' + userNorm(user) + '/games/') && /rating:\d+/.test(path);
   }
 
   function graphColumns() {
@@ -1007,6 +1017,15 @@
     if (ownSurface()) return 0; // own-profile storage path owns the own profile
     const cols = graphColumns();
     if (!cols.length) return 0;
+    // N3: treat only one host - the first visible one, else the first column's
+    // host. hist.treatColumns rebuilds into cols[0].parentElement and would
+    // remove the originals from every other host on the page (the own path at
+    // own-profile.js:3583-3595 already guards this).
+    const firstVisible = cols.find(c => c.offsetParent !== null);
+    const host = (firstVisible || cols[0]).parentElement;
+    if (!host) return 0;
+    const oneHost = cols.filter(c => c.parentElement === host);
+    if (!oneHost.length) return 0;
     // Quarter counts (index 2..20 = 0.5-star..5-star; the product floor is
     // 0.5, index 1 is dead). The site's half-star
     // counts are exact even quarter positions; the fetched exact values move
@@ -1023,9 +1042,9 @@
     // rebuilds from). A Turbo restore that lost them leaves only
     // generated columns, which still carry exact per-quarter counts:
     // read those directly and skip the moves.
-    let countCols = cols, quarterDirect = false;
+    let countCols = oneHost, quarterDirect = false;
     if (hist && typeof hist.countSource === 'function') {
-      const src = hist.countSource(cols);
+      const src = hist.countSource(oneHost);
       countCols = src.originals || cols;
       quarterDirect = src.quarterDirect === true;
     }
@@ -1065,7 +1084,7 @@
       });
     }
     if (!hist) return 0; // shared module missing: leave the native widget untouched
-    const painted = hist.treatColumns(cols, qc);
+    const painted = hist.treatColumns(oneHost, qc);
     // The axis legend must start at the real minimum (0.5-star), not 1-star
     // (own-profile v1.11.9 rule); the undo puts the site's minimum back.
     hist.rewriteAxis(graphAxisRow());
@@ -1310,16 +1329,15 @@
     cancelScheduledRender();
     if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
     scheduleReviewRetry(true);
-    clearProfileRatings(); load();
+    clearProfileRatings(); load().catch(err => console.warn(LOG, 'foreign load failed:', err));
   }
   function onTurboClick() {
+    // M2: turbo:click is cancelable and a visit can fail without ever emitting
+    // turbo:load, so do NOT destroy the maps here - leave map clearing to
+    // onTurboLoad (which already does it). Only retire the generation so
+    // in-flight reads settle null, and announce the retirement so own-profile's
+    // sort/filter refinement drops the stale order.
     reqSeq++;
-    fetched = null; fetchedFor = ''; feedFetched = null; feedFetchedFor = '';
-    reviewSelfCache.clear(); reviewSelfPending.clear();
-    requestedRaters = new Set();
-    cancelScheduledRender();
-    if (raterTopUpTimer) { clearTimeout(raterTopUpTimer); raterTopUpTimer = null; }
-    scheduleReviewRetry(true);
     clearProfileRatings();
   }
 
@@ -1424,7 +1442,7 @@
       // order stands again without waiting for the next mutation.
       window.dispatchEvent(new CustomEvent('bgd-qs2-profile'));
     } else {
-      load(); // toggled back on: re-read, re-paint, re-publish
+      load().catch(err => console.warn(LOG, 'foreign load failed:', err));
     }
   }
 

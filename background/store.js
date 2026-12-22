@@ -125,7 +125,10 @@
     // exclusion-by-re-read and echo suppression both hold after a wake.
     function withLock(name, fn) {
       const prev = locks.get(name) || Promise.resolve();
-      const next = prev.then(fn, fn);
+      // Run fn only after a successful predecessor: passing fn as the
+      // rejection handler would feed a prior error in as its argument and
+      // turn a synchronous throw (or that error) into a resolved value.
+      const next = prev.then(function () { return fn(); });
       const tail = next.then(function () {}, function () {});
       locks.set(name, tail);
       tail.then(function () {
@@ -856,8 +859,11 @@
     // the key when nothing remains.
     async function consumePersistedEcho(k, marker, key, value, cutoff) {
       const list = pruneApplies(Array.isArray(marker.recent) ? marker.recent.slice() : []);
+      // Newest first: apply() dedupes by (key, stars) keeping the newest, so
+      // consuming the oldest match would retire a marker a later edit still
+      // needs.
       let hit = -1;
-      for (let i = 0; i < list.length; i++) {
+      for (let i = list.length - 1; i >= 0; i--) {
         if (list[i].key === key && list[i].stars === value && list[i].at >= cutoff) { hit = i; break; }
       }
       if (hit >= 0) list.splice(hit, 1);
@@ -894,7 +900,8 @@
       const mem = recentApplies.get(key);
       if (mem) {
         pruneApplies(mem);
-        for (let i = 0; i < mem.length; i++) {
+        // Newest first, matching apply()'s newest-wins dedupe.
+        for (let i = mem.length - 1; i >= 0; i--) {
           if (mem[i].stars === value) {
             const consumed = mem[i];
             mem.splice(i, 1);
@@ -916,7 +923,9 @@
         if (!marker || typeof marker !== 'object') return false;
         const recent = Array.isArray(marker.recent) ? marker.recent : [];
         let recentHitAt = null;
-        for (let i = 0; i < recent.length; i++) {
+        // Newest first, matching apply()'s newest-wins dedupe and the
+        // consume order in consumePersistedEcho().
+        for (let i = recent.length - 1; i >= 0; i--) {
           const m = recent[i];
           if (m && m.key === key && m.stars === value && Number.isFinite(m.at) && m.at >= cutoff) { recentHitAt = m.at; break; }
         }

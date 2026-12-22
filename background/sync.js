@@ -295,6 +295,21 @@
     const attempts = { pull: 0, push: 0 };
     let draining = false;
     let pulling = false;
+    // Waiters for a pull/migration guard handoff: migrateIfNeeded waits for an
+    // in-flight pull instead of racing it, and then holds the guard itself.
+    let pullWaiters = [];
+    function releasePull() {
+      pulling = false;
+      const waiters = pullWaiters;
+      pullWaiters = [];
+      waiters.forEach(function (fn) { fn(); });
+    }
+    async function acquirePull() {
+      while (pulling) {
+        await new Promise(function (resolve) { pullWaiters.push(resolve); });
+      }
+      pulling = true;
+    }
     let drainRequested = false;
     let chain = Promise.resolve();
     // Public lastError remains a string for backward-compatible options
@@ -1354,7 +1369,7 @@
         await failError(err);
         return { ok: false };
       } finally {
-        pulling = false;
+        releasePull();
         if (drainRequested) { drainRequested = false; scheduleDrain(0); }
       }
     }
@@ -1454,6 +1469,22 @@
       if (settings.storageMode !== 'sync') return { skipped: 'local' };
       const devRecord = await store.getDevice(account);
       if (!devRecord) return { skipped: 'unbound' };
+      // Serialize with pull: both merge server records through a cached merge
+      // ctx, and a concurrent merge is invisible to the other's preload, so
+      // they can invert LWW. Wait for an in-flight pull, then hold the same
+      // guard for the whole migration.
+      await acquirePull();
+      try {
+        // Re-check under the guard: a migration that ran while we waited may
+        // have completed (and marked itself migrated).
+        if (await store.isMigrated(account)) return requeueUnpushed(account);
+        return await migrateLocked(account, devRecord);
+      } finally {
+        releasePull();
+      }
+    }
+
+    async function migrateLocked(account, devRecord) {
       const dev = Object.assign({ account: account }, devRecord);
       const epoch = syncEpoch;
       const server = await fetchAllRatings(dev, null, epoch);
@@ -1734,6 +1765,7 @@
             });
             const done = [];
             const retries = [];
+            const metaRetries = [];
             const reasons = new Set();
             batchIds.forEach(function (gameId) {
               const e = q[gameId];
@@ -1758,7 +1790,16 @@
                     retries.push({ gameId: gameId, entry: snapshot, patch: { attempts: attempts, dead: true, retryAt: null, lastError: 'stale_tombstone' } });
                     return;
                   }
-                  const bumped = Math.max(snapshot.updatedAt, now());
+                  const bumped = Math.max(
+                    snapshot.updatedAt,
+                    now(),
+                    // Server rows carry the server's receive time, so a
+                    // client clock behind the server loses every guard
+                    // forever. Anchor on the push response's server clock:
+                    // the row was received before this response, so its
+                    // stamp cannot be ahead of it.
+                    pushClock && Number.isFinite(pushClock.at) ? pushClock.at : 0
+                  );
                   const retryAt = now() + entryBackoffMs(attempts);
                   if (!nextRetryAt || retryAt < nextRetryAt) nextRetryAt = retryAt;
                   retries.push({
@@ -1766,6 +1807,11 @@
                     entry: snapshot,
                     patch: { updatedAt: bumped, attempts: attempts, retryAt: retryAt, lastError: 'stale_tombstone' },
                   });
+                  // Carry the same stamp into the meta below: a winning
+                  // retry must still match the meta for stampSyncedAt, or it
+                  // leaves syncedAt null and requeueUnpushed re-creates a
+                  // losing tombstone on the next enable.
+                  metaRetries.push({ gameId: gameId, entry: snapshot, updatedAt: bumped });
                   return;
                 }
                 done.push({
@@ -1789,6 +1835,28 @@
               }
             });
             if (retries.length) await store.updateQueueEntries(dev.account, retries);
+            // Follow the retry stamp into the meta under the account lock.
+            // The queue patch is compare-and-set, so only a retry that is
+            // still the current entry may move the meta, and only while the
+            // meta is still the one that tombstone came from.
+            if (metaRetries.length && syncEpoch === epoch) {
+              await store.withAccountLock(dev.account, async function () {
+                const qNow = await store.getQueue(dev.account);
+                for (const item of metaRetries) {
+                  const cur = qNow[item.gameId];
+                  if (!cur || cur.stars !== 0 || cur.updatedAt !== item.updatedAt) continue;
+                  const metaNow = await store.getMeta(dev.account, item.gameId);
+                  // A newer edit or pull-apply owns the meta now; never drag
+                  // it forward to a stamp it did not choose.
+                  if (!metaNow || metaNow.updatedAt !== item.entry.updatedAt) continue;
+                  await store.setMeta(dev.account, item.gameId, {
+                    updatedAt: item.updatedAt,
+                    deviceId: metaNow.deviceId || item.entry.deviceId || null,
+                    syncedAt: metaNow.syncedAt || null,
+                  });
+                }
+              });
+            }
             const removed = await store.removeQueueEntries(dev.account, done);
             // Stamp syncedAt for accepted entries whose meta still matches
             // the pushed snapshot: this is the discriminator the
@@ -1874,7 +1942,15 @@
           }
         }
         if (revokedAccounts.size) {
-          await recordSubsystemError(rejectionError ? 'device_revoked; ' + rejectionError : 'device_revoked', 'auth');
+          // handleRevokedDevice already recorded the auth-owned
+          // device_revoked. Do not fold the push rejection into that string:
+          // clearRevokedError matches exact codes, so a combined
+          // 'device_revoked; push_rejected: ...' was never cleared after a
+          // later reconnect. The rejection stays on the queue entries and in
+          // the debug log.
+          if (rejectionError) {
+            try { if (globalThis.QS2Debug) globalThis.QS2Debug.log('sync.push_rejected_after_revoke', { error: rejectionError }); } catch (_) {}
+          }
         } else if (rejectionError) {
           await recordSubsystemError(rejectionError, 'push');
         } else if (existingError !== 'ratings_guard' && existingError !== 'device_revoked' && !queueFullRemains) {
@@ -1976,6 +2052,11 @@
         // whichever fires first must cancel the other or the cycle runs twice.
         if (retryTimerPull) { clearTimer(retryTimerPull); retryTimerPull = null; }
         if (retryTimerPush) { clearTimer(retryTimerPush); retryTimerPush = null; }
+        // Local mode: retry() returns immediately, but leftover queue retryAt
+        // entries would make ensureRetryAlarm re-arm this one-shot alarm every
+        // second forever. Clear it instead of re-arming.
+        const settings = await store.getSettings();
+        if (settings.storageMode !== 'sync') { clearRetryAlarm(); return; }
         await retry();
         // Re-arm from whatever retryAt entries remain (drain already armed
         // the in-memory timer; this keeps the durable shadow in step).

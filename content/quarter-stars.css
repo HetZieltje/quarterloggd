@@ -3,15 +3,19 @@
  * mirror the native Backloggd UI and are exempt from the extension's 4px scale.
  * Do not substitute popup/options radii or control heights for these values.
  *
- * Quarterloggd — clone widget styles.
+ * Quarterloggd - clone widget styles.
  *
  * The clone mirrors the native widget's font, size, glyph and colors at
- * runtime (see content/quarter-stars.js mirrorMetrics), exposed here as
- * CSS custom properties with safe fallbacks:
+ * runtime. These are applied through CSS custom properties with safe fallbacks,
+ * measured from the native label's ::before computed style by content script
+ * JS (mirrorMetrics in content/own-profile.js) and set as inline styles:
  *   --qs-font        FontAwesome (mirrored from native label ::before)
  *   --qs-size         font-size (mirrored)
  *   --qs-base-color   unchecked star color (= var(--back-interact) mirrored)
  *   --qs-fill-color   checked/hover star color (= var(--back-pink-dk) mirrored)
+ *
+ * No content/quarter-stars.js module exists: the properties fall back to the
+ * defaults below when no isolated-world script measures them.
  *
  * Quarter fill technique: each star is a base glyph + an absolutely-positioned
  * duplicate glyph layer clipped to an exact pixel width (the site's own

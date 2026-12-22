@@ -2680,6 +2680,8 @@
         filterBinFallback.clear();
         sortReqSeq++; // v1.9.3: invalidate in-flight reads, not just the caches
         filterReqSeq++;
+        interactionEpoch++; // M1: generation token so in-flight fixStaticRows/refinePersonalRatings reads bail on stale values
+        writeBoundaryEpoch++; // M1: same gate for any write-path in-flight work
         staticRowStars.clear(); // v1.9.5: resolved rows are stale after a rating change
         scan(); // v1.6.2: invalidation alone left the visual order stale
       }
@@ -4183,9 +4185,9 @@
           // removal owns the newer value and must not be deleted.
           const ids = [...stale.keys()];
           chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
-            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) return;
-            if (accountKey() !== scope) return;
-            if (epoch !== interactionEpoch) return; // navigated/interacted mid-proof
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) { captureReconcileKey = ''; return; }
+            if (accountKey() !== scope) { captureReconcileKey = ''; return; }
+            if (epoch !== interactionEpoch) { captureReconcileKey = ''; return; } // navigated/interacted mid-proof
             ids.forEach(gid => {
               const s = state.get(gid);
               if (s && s.busy) return;
@@ -4220,7 +4222,7 @@
         // collection". Only trust the union when every column contributed a card.
         if (bin == null && absent.length && cards.length === cols.length) {
           collectionUnion(cards, full => {
-            if (epoch !== interactionEpoch || accountKey() !== scope) return;
+            if (epoch !== interactionEpoch || accountKey() !== scope) { captureReconcileKey = ''; return; }
             if (full) {
               absent.forEach(gid => {
                 if (full.has(gid)) return;
@@ -4387,6 +4389,9 @@
       if (scopeNow && !signedOut) lastResolvedScope = scopeNow;
       if (scopeNow && scopeAtLastScan !== scopeNow) {
         scopeAtLastScan = scopeNow;
+        // M1: generation token so in-flight reads under the old scope bail on stale values
+        interactionEpoch++;
+        writeBoundaryEpoch++;
         // First resolve ('' -> name) or a non-scopeChanged transition: caches
         // may hold unscoped values from before identity resolved, and the
         // migration below is about to move them.
@@ -4647,14 +4652,22 @@
       // re-rendering a rating in place would never reach the own surface.
       // Our own painted nodes are excluded so our writes do not retrigger
       // the sweep.
-      const isOurs = n => !!(n && n.nodeType === 1 && n.hasAttribute &&
-        (n.hasAttribute('data-qs-native') || n.hasAttribute('data-qs-local-written') ||
-         (n.classList && n.classList.contains('qs-field'))));
+      const isOurs = n => {
+        if (!(n && n.nodeType === 1 && n.hasAttribute)) return false;
+        if (n.hasAttribute('data-qs-native')) return true;
+        if (n.classList && n.classList.contains('qs-field')) return true;
+        if (n.hasAttribute('data-qs-local-written')) {
+          // N2: treat as ours only when the mark matches the live value; a site
+          // re-render that overwrote data-rating must not be classified as ours.
+          return n.getAttribute('data-rating') === n.dataset.qsLocalWritten;
+        }
+        return false;
+      };
       if (rec.type === 'attributes') {
         const t = rec.target;
         if (!t || t.nodeType !== 1 || isOurs(t)) return false;
         const name = rec.attributeName;
-        if (name !== 'data-rating' && name !== 'style' && name !== 'class') return false;
+        if (name !== 'data-rating' && name !== 'style') return false; // N1: class arm dead (observer never delivers class records)
         if (t.matches && t.matches(SCAN_RELEVANT)) return true;
         const p = t.parentElement;
         return !!(p && p.nodeType === 1 && p.matches && p.matches(SCAN_RELEVANT));
@@ -4868,7 +4881,16 @@
     if (!m) return;
     const field = document.getElementById('modal-rating');
     const checked = field && field.querySelector('input[name="rating_modal"]:checked');
-    if (checked) noteLogSave(m[1], checked.value, 'ok', null, 'submit');
+    // M4: submit channel only remembers the candidate value (mo.clicked is set by
+    // commitStars when the user picks a quarter). Do NOT confirm/persist here: a
+    // submit can be canceled by the site's own handler or never reach the server,
+    // so confirming without bridge evidence leaves a phantom capture. Persistence
+    // happens when bridge-main observes the matching request (rid) complete via
+    // noteLogSave's 'ok' path.
+    if (checked) {
+      const mo = modalOptimistic.get(m[1]);
+      if (mo) mo.clicked = Number(checked.value) / 2; // site scale 0-10 -> stars
+    }
   }, true);
   const logSaveMo = new MutationObserver(records => {
     records.forEach(rec => {

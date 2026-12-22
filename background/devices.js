@@ -44,9 +44,14 @@
     }
     async function clearRevokedError() {
       const settings = await store.getSettings();
-      if (settings.lastError === 'device_revoked' ||
-          settings.lastError === 'revoked_device' ||
-          settings.lastError === 'unknown_device') {
+      const err = settings.lastError;
+      // 'device_revoked; <reason>' is the legacy combined form an older sync
+      // folded a push rejection into. Clear it too, so a disconnect clears a
+      // stored combined error and not only the bare code.
+      if (err === 'device_revoked' ||
+          err === 'revoked_device' ||
+          err === 'unknown_device' ||
+          (typeof err === 'string' && err.indexOf('device_revoked;') === 0)) {
         await store.setLastError(null);
       }
     }

@@ -1,8 +1,14 @@
 // Verbose debugging (opt-in, settings.verboseDebug, default off).
 // When enabled: console prefix [QS], bounded ring buffer (500 entries, 48 KB,
 // 24 hours) mirrored to
-// chrome.storage.local under bgd_qs2_debuglog so it survives SW suspend.
+// chrome.storage.local so it survives SW suspend.
 // When off: log() is a no-op and retained events are removed.
+//
+// Every context (the service worker and each content-script instance) writes
+// its OWN key and merges every context's key on read. One shared key made the
+// last writer erase the others' history, which is exactly the cross-context
+// trail the log exists for. The service worker keeps the base key so the
+// options page can still read it directly.
 (function (root) {
   'use strict';
   var KEY = 'bgd_qs2_debuglog';
@@ -13,9 +19,26 @@
   var enabled = false;
   var ready = false;
   var buffer = [];
+  var own = [];
   var writeTimer = null;
   var persistDisabled = false;
   var surface = (typeof location !== 'undefined' && location.href || '');
+  // Stable per-context slot: the SW owns the base key; a content script keeps
+  // its id in sessionStorage so a reload of the same tab reuses one key
+  // instead of leaving an orphan per document.
+  var contextId = 'sw';
+  try {
+    if (typeof document !== 'undefined' && typeof sessionStorage !== 'undefined') {
+      contextId = sessionStorage.getItem('bgd_qs2_debug_ctx') || '';
+      if (!contextId) {
+        contextId = 'cs_' + Math.random().toString(36).slice(2, 10);
+        sessionStorage.setItem('bgd_qs2_debug_ctx', contextId);
+      }
+    }
+  } catch (e) {
+    contextId = 'cs_' + Math.random().toString(36).slice(2, 10);
+  }
+  var OWN_KEY = contextId === 'sw' ? KEY : KEY + '_' + contextId;
   function safeGet(keys, cb) {
     try {
       if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) { cb({}); return; }
@@ -29,9 +52,11 @@
     if (!enabled || persistDisabled) return;
     try {
       if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return;
-      trimBuffer();
-      var copy = buffer.slice();
-      chrome.storage.local.set({ bgd_qs2_debuglog: copy }, function () {
+      trimOwn();
+      var copy = own.slice();
+      var batch = {};
+      batch[OWN_KEY] = copy;
+      chrome.storage.local.set(batch, function () {
         if (chrome.runtime.lastError) {
           persistDisabled = true;
           setTimeout(function () { persistDisabled = false; }, 5 * 60 * 1000);
@@ -103,12 +128,54 @@
     while (buffer.length > MAX) buffer.shift();
     while (buffer.length && JSON.stringify(buffer).length * 2 > MAX_BYTES) buffer.shift();
   }
+  function trimOwn() {
+    var cutoff = Date.now() - RETENTION_MS;
+    own = own.filter(function (entry) {
+      var at = entry && Date.parse(entry.t);
+      return isFinite(at) && at >= cutoff;
+    });
+    while (own.length > MAX) own.shift();
+    while (own.length && JSON.stringify(own).length * 2 > MAX_BYTES) own.shift();
+  }
+  function isLogKey(k) {
+    return k === KEY || String(k).indexOf(KEY + '_') === 0;
+  }
+  // Union of every context's slot, de-duplicated by exact entry and ordered by
+  // time. Stale entries are dropped here, so old keys cannot grow forever.
+  function mergeAll(items) {
+    var seen = {};
+    var merged = [];
+    var cutoff = Date.now() - RETENTION_MS;
+    Object.keys(items || {}).forEach(function (k) {
+      if (!isLogKey(k)) return;
+      var arr = Array.isArray(items[k]) ? items[k] : [];
+      arr.forEach(function (e) {
+        if (!e || typeof e !== 'object') return;
+        var at = Date.parse(e.t);
+        if (!isFinite(at) || at < cutoff) return;
+        var sig;
+        try { sig = JSON.stringify(e); } catch (_) { sig = String(e.t) + e.ev; }
+        if (seen[sig]) return;
+        seen[sig] = true;
+        merged.push(e);
+      });
+    });
+    merged.sort(function (a, b) { return (Date.parse(a.t) || 0) - (Date.parse(b.t) || 0); });
+    return merged;
+  }
   function clearLog() {
     if (writeTimer) { clearTimeout(writeTimer); writeTimer = null; }
     buffer = [];
+    own = [];
     try {
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
         chrome.storage.local.remove(KEY, function () {});
+        chrome.storage.local.get(null, function (all) {
+          var others = Object.keys(all || {}).filter(function (k) {
+            return String(k).indexOf(KEY + '_') === 0;
+          });
+          if (others.length) chrome.storage.local.remove(others, function () {});
+        });
       }
     } catch (e) {}
   }
@@ -117,21 +184,39 @@
     var entry = { t: new Date().toISOString(), ev: String(event || 'event').slice(0, 80), data: clean(data, 0) };
     try { console.info('[QS]', entry.ev, entry.data === undefined ? '' : entry.data); } catch (e) {}
     buffer.push(entry);
+    own.push(entry);
     trimBuffer();
+    trimOwn();
     schedulePersist();
   }
   function refresh() {
-    safeGet([SETTINGS_KEY, KEY], function (items) {
+    safeGet([SETTINGS_KEY], function (items) {
       var s = items[SETTINGS_KEY] || {};
       enabled = s.verboseDebug === true;
       ready = true;
-      if (enabled) {
-        buffer = Array.isArray(items[KEY]) ? items[KEY].slice(-MAX) : [];
-        trimBuffer();
-        log('debug.init', { surface: surface });
-      } else {
-        clearLog();
+      if (!enabled) {
+        buffer = [];
+        own = [];
+        // Off: drop this context's retained slot (the SW's base key included).
+        // Other contexts clean up on the next enable's merge or a disable.
+        try {
+          if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            chrome.storage.local.remove(OWN_KEY, function () {});
+          }
+        } catch (e) {}
+        return;
       }
+      // Merge on read: each context's slot holds only what it wrote.
+      safeGet(null, function (all) {
+        if (!enabled) return;
+        buffer = mergeAll(all);
+        // This context's slot is reused across reloads (sessionStorage id), so
+        // adopt its history before appending: persist replaces the key.
+        own = all && Array.isArray(all[OWN_KEY]) ? all[OWN_KEY].slice() : [];
+        trimBuffer();
+        trimOwn();
+        log('debug.init', { surface: surface });
+      });
     });
   }
   try {
@@ -142,6 +227,7 @@
         var wasEnabled = enabled;
         enabled = nv.verboseDebug === true;
         if (wasEnabled && !enabled) clearLog();
+        else if (!wasEnabled && enabled) refresh();
       });
     }
   } catch (e) {}
@@ -151,7 +237,7 @@
     isEnabled: function () { return enabled; },
     isReady: function () { return ready; },
     events: function () { return buffer.slice(); },
-    setEvents: function (arr) { buffer = Array.isArray(arr) ? arr.slice(-MAX) : []; },
+    setEvents: function (arr) { buffer = Array.isArray(arr) ? arr.slice(-MAX) : []; own = buffer.slice(); },
     persistNow: persist,
     refresh: refresh,
     KEY: KEY,

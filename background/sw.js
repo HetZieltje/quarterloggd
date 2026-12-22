@@ -714,18 +714,29 @@
     // defaults to shared, and a user who turned sharing off before
     // connecting must not be shared until they say so. Best-effort - a
     // failed push is retried by the alarm reconciliation (pending flag).
+    // Re-read the settings: the verify round trip is long, and a toggle that
+    // flipped meanwhile must not be overwritten with the pre-verify snapshot.
+    let freshSettings = settings;
+    try { freshSettings = await store.getSettings(); } catch (_) { freshSettings = settings; }
     try {
-      const shareRes = await signedRequestTagged(
-        { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
-        'PATCH',
-        '/v1/me',
-        { shareEnabled: settings.shareEnabled },
-      );
-      await store.setSharePushPending(!shareRes.ok);
+      // A pending push already carries the user's newer intent (the toggle
+      // wrote it): leave the flag alone and let the alarm reconciliation push
+      // the fresh value instead of clearing it with an old one.
+      const sharePending = typeof store.getSharePushPending === 'function'
+        ? await store.getSharePushPending() : false;
+      if (!sharePending) {
+        const shareRes = await signedRequestTagged(
+          { account: account, deviceId: pending.deviceId, serverUrl: pending.serverUrl },
+          'PATCH',
+          '/v1/me',
+          { shareEnabled: freshSettings.shareEnabled },
+        );
+        await store.setSharePushPending(!shareRes.ok);
+      }
     } catch (_) {
       await store.setSharePushPending(true);
     }
-    if (settings.storageMode === 'sync') await engine.enableSync();
+    if (freshSettings.storageMode === 'sync') await engine.enableSync();
     return { ok: true, username: username, userId: userId, account: account };
   }
 
@@ -784,7 +795,10 @@
         Number.isFinite(saved.at)) {
       issuedPow = saved;
     }
-  })();
+  })().catch(function () {
+    // A failed read means "no issued challenge": one storage error must not
+    // reject this memoized promise for the rest of the worker's life.
+  });
   async function saveIssuedPow(record) {
     if (record) await store.set({ [ISSUED_POW_KEY]: record });
     else await store.remove(ISSUED_POW_KEY);
@@ -1178,6 +1192,18 @@
     return account;
   }
 
+  // Fork scope id for an identity with no canonical alias. Keys' forkSid
+  // namespaces the identity ('u:pub:<publicId>' / 'u:uid:<userId>') so a
+  // numeric publicId cannot collide with another user's userId; the legacy
+  // bare 'u:<x>' is kept only as the fallback for a store without the helper.
+  function forkTarget(gUser, gPub) {
+    if (typeof store.forkSid === 'function') {
+      const sid = store.forkSid(gUser, gPub);
+      if (sid) return sid;
+    }
+    return 'u:' + (gPub || String(gUser));
+  }
+
   async function resolveImportTarget(group) {
     const gUser = validExportUserId(group.userId);
     const gPub = validExportPublicId(group.publicId);
@@ -1215,9 +1241,9 @@
     if (alias && alias.sid && hintsConflict(gUser, gPub, validExportUserId(alias.userId), validExportPublicId(alias.publicId))) conflict = true;
     if (!alias && !conflict && label) return { target: encScope(label), reason: (gUser || gPub) ? 'local' : 'name-fallback' };
     if (conflict && (gUser || gPub)) {
-      return { target: 'u:' + (gPub || String(gUser)), reason: 'fork' };
+      return { target: forkTarget(gUser, gPub), reason: 'fork' };
     }
-    if (!alias && !label && (gUser || gPub)) return { target: 'u:' + (gPub || String(gUser)), reason: 'fork' };
+    if (!alias && !label && (gUser || gPub)) return { target: forkTarget(gUser, gPub), reason: 'fork' };
     if (alias && alias.sid) return { target: alias.sid, reason: 'local', entry: alias, conflict: true };
     if (label) return { target: encScope(label), reason: 'name-fallback' };
     return { target: await resolveLegacyTarget(), reason: 'local' };
@@ -1226,18 +1252,32 @@
   async function writeAliasHintIfNew(group, target, entry) {
     if (!target || entry) return;
     const label = typeof group.account === 'string' && group.account ? group.account : null;
-    if (!label || typeof store.getScopeByName !== 'function' || typeof store.set !== 'function') return;
-    let existing = null;
-    try { existing = await store.getScopeByName(label); } catch (_) { existing = null; }
-    if (existing) return;
+    if (!label || typeof store.set !== 'function') return;
     let nk = null;
     try { nk = encodeURIComponent(label.toLowerCase()); } catch (_) { return; }
-    const batch = {};
-    batch['bgd_qs2_scope_' + nk] = {
-      sid: target, userId: validExportUserId(group.userId),
-      publicId: validExportPublicId(group.publicId), username: label, at: now(),
+    const aliasKey = typeof store.scopeKey === 'function' ? store.scopeKey(nk) : 'bgd_qs2_scope_' + nk;
+    const write = async function () {
+      // Raw read inside the registry lock: store.getScopeByName takes the
+      // lock itself, so calling it here would deadlock. A concurrent
+      // bind/commitBind may have created the canonical alias since the
+      // resolver looked; never replace it with this (possibly fork) target.
+      let existing = null;
+      try {
+        const items = await store.get(aliasKey);
+        existing = items ? items[aliasKey] : null;
+      } catch (_) { existing = null; }
+      if (existing && existing.sid) return;
+      const batch = {};
+      batch[aliasKey] = {
+        sid: target, userId: validExportUserId(group.userId),
+        publicId: validExportPublicId(group.publicId), username: label, at: now(),
+      };
+      await store.set(batch);
     };
-    await store.set(batch);
+    // Registry keys are written under withRegistryLock everywhere else; the
+    // check-then-write must be one critical section or it is a TOCTOU.
+    if (typeof store.withRegistryLock === 'function') await store.withRegistryLock(write);
+    else await write();
   }
 
   function groupStructurallyValid(g) {
@@ -1303,10 +1343,13 @@
             const queued = await store.upsertQueue(target, gameId, { stars: stars, updatedAt: updatedAt, deviceId: deviceId }, QUEUE_CAP);
             if (!queued.ok) await store.setLastError('queue_full');
           }
+          // Inside the same critical section as the write: a pull merge
+          // acquiring the lock after us must see the bumped generation, not
+          // the pre-import caches and old epoch.
+          engine.markEdited(target, gameId);
           return true;
         });
         if (!applied) { skipped++; continue; }
-        engine.markEdited(target, gameId);
         imported++;
       }
       totalImported += imported; totalSkipped += skipped;
@@ -1390,10 +1433,13 @@
       res = await http(settings.serverUrl, path, { method: 'GET' });
     } else if (device && (res.status === 401 || res.status === 429 || res.status === 0)) {
       // Signed-tier failures that say nothing about the binding (bad
-      // signature, clock skew, rate limit, network error) keep the device:
-      // a transient failure must never force a reconnect. Read anonymously
-      // once so the page still shows what the public tier has.
+      // signature, clock skew, rate limit, network error) keep the stored
+      // device: a transient failure must never force a reconnect. Read
+      // anonymously once so the page still shows what the public tier has,
+      // and stop signing the cursor pages with the device that just failed
+      // (the binding itself is untouched).
       res = await http(settings.serverUrl, path, { method: 'GET' });
+      device = null;
     }
     if (res.status === 429) {
       // The read tier is throttled for this key. Negative-cache for the
@@ -1768,11 +1814,14 @@ if (typeof importScripts === 'function' && typeof chrome !== 'undefined' &&
         if (m) name = decodeURIComponent(m[1]);
       }
       const signedIn = !signedOut && !!name;
-      chrome.runtime.sendMessage({
+      const sent = chrome.runtime.sendMessage({
         type: 'bgd_qs2_session',
         signedIn: signedIn,
         username: signedIn ? name : null,
       });
+      // MV3 returns a promise: an orphaned/dead extension context rejects it,
+      // and the surrounding try/catch only covers synchronous throws.
+      if (sent && typeof sent.catch === 'function') sent.catch(function () {});
     } catch (_) { /* page not injectable */ }
   }
   async function refreshSessionFromOpenTabs() {

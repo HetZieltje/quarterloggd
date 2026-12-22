@@ -127,9 +127,14 @@
       String(p.nonce),
       String(p.deviceId),
     ];
-    if (p.serverOrigin !== undefined && p.serverOrigin !== null && String(p.serverOrigin) !== '') {
-      lines.push(normalizeOrigin(p.serverOrigin));
+    // The seventh line binds the signature to one server. Every production
+    // caller supplies it, and a canonical without it is the legacy six-field
+    // form the server stops accepting at the cutoff, so refuse to build one
+    // rather than silently signing a portable request.
+    if (p.serverOrigin === undefined || p.serverOrigin === null || String(p.serverOrigin) === '') {
+      throw new Error('identity_server_origin_required');
     }
+    lines.push(normalizeOrigin(p.serverOrigin));
     return lines.join('\n');
   }
 
@@ -484,13 +489,20 @@
       const storedFallback = await readFallbackJwk();
       if (storedFallback) return adoptFallback(storedFallback);
       let pair = null;
+      // extractable=false: the private key can never be exported. The public
+      // key is always exportable per WebCrypto. A generation failure may be
+      // transient, so retry once before giving up: falling straight back to
+      // an extractable key would silently downgrade this device forever.
       try {
-        // extractable=false: the private key can never be exported. The public
-        // key is always exportable per WebCrypto.
         pair = await generateKeypair(cryptoApi, false);
-      } catch (err) {
-        logIdentityFailure('identity.keypair.generate_failed', err);
-        return loadFallback();
+      } catch (firstErr) {
+        try {
+          pair = await generateKeypair(cryptoApi, false);
+        } catch (err) {
+          logIdentityFailure('identity.keypair.generate_failed', firstErr);
+          logIdentityFailure('identity.keypair.generate_failed', err);
+          throw err;
+        }
       }
       let publicJwk = null;
       try {

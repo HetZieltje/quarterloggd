@@ -2,6 +2,43 @@
 
 ### Changed
 
+- (2.8.131) Audit remediation across the sync engine, the storage model and
+  the content surfaces. The push retry for a stale tombstone now advances the
+  queue stamp with the server's own clock and writes that stamp into the meta
+  under the account lock, so a server-ahead clock no longer makes every attempt
+  lose and a winning retry records syncedAt instead of leaving the entry to be
+  requeued as a losing tombstone. The migration pull waits for an in-flight
+  pull and holds the same pulling guard for its whole fetch and merge, closing
+  a last-write-wins inversion with a concurrent pull. A profile read stops
+  re-signing cursor pages with a device that just failed a signed request,
+  importRatings marks the edit inside the account lock next to the apply and
+  queue write, adoptBinding re-reads settings after the verify round trip
+  instead of pushing a pre-verify snapshot, and the registry alias check and
+  write run inside the registry lock. The manifest gains unlimitedStorage and
+  the debug buffer is written per context so one context no longer clobbers
+  another's history. Storage forks are namespaced: a fork sid is now
+  u:pub:<publicId> or u:uid:<userId>, so a numeric public id can no longer
+  collide with another user's id, while legacy bare u:<id> sids still parse so
+  stored keys keep working. The storage lock no longer swallows a synchronous
+  throw as a resolved value, keypair generation retries a non-extractable
+  failure once before surfacing it instead of silently downgrading to an
+  extractable key, the signed-request canonical now requires the seventh
+  server-origin line rather than quietly signing the legacy six-field form, the
+  proof-of-work solver rejects a non-hex challenge before hashing, and echo
+  suppression matches and consumes the newest marker so it agrees with the
+  apply dedupe. On the content surfaces the own-profile caches gain generation
+  tokens so an in-flight read cannot re-latch a stale value after a rating
+  change or a late scope resolve, the rating-modal submit channel only
+  remembers the candidate quarter and persistence rides the bridge's observed
+  request or the native radio change instead of firing blind at submit, the
+  mutation classifier drops its dead class arm and treats a marked node as ours
+  only while the mark matches the live value, and the foreign surface recovers
+  from a canceled or failed turbo visit, matches the page username
+  case-insensitively against the histogram links, marks a row painted only when
+  the geometry helper accepted it, guards every load() call against rejection,
+  keeps the foreign histogram to one host and serves cached self-reviews
+  without re-reading storage. The histogram comment describing a mirror that
+  does not exist is rewritten to the real fallback behavior.
 - (2.8.130) Echo-suppression TOCTOU fixed in the storage model. isEcho now
   reads, matches and consumes the persisted echo marker atomically inside one
   apply-lock acquisition, so a concurrent apply cannot slip a replacement

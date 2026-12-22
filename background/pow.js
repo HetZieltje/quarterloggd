@@ -31,7 +31,7 @@
   // Difficulty 5 = ~16^5 = ~1.05M expected hashes. The hard timeout bounds a
   // runaway solve (e.g. a server-side difficulty bump) so the wizard can show
   // an error instead of spinning forever.
-  var SOLVE_TIMEOUT_MS = 20000;
+  const SOLVE_TIMEOUT_MS = 20000;
   // Candidates per event-loop chunk: large enough to amortize the yield,
   // small enough that the SW stays responsive between chunks.
   var CHUNK_SIZE = 20000;
@@ -167,6 +167,12 @@
       randomData.length > MAX_RANDOM_DATA_LENGTH
     ) {
       return Promise.reject(new Error('pow_random_data_out_of_range'));
+    }
+    // Fail fast on a malformed challenge: randomData is hex by contract, and
+    // hashing non-hex input just burns the solve timeout on a solution the
+    // server's parsing will reject.
+    if (!/^[0-9a-fA-F]+$/.test(randomData)) {
+      return Promise.reject(new Error('pow_random_data_invalid_hex'));
     }
     if (
       typeof difficulty !== 'number' || !isFinite(difficulty) ||

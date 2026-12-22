@@ -179,17 +179,21 @@
   function validPublicId(v) {
     return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
   }
-  // A sid is a bare encoded name (never contains ':') or a fork 'u:<identity>'.
+  // A sid is a bare encoded name (never contains ':') or a fork:
+  // 'u:<identity>' (legacy, still accepted so stored keys keep parsing),
+  // 'u:pub:<publicId>' or 'u:uid:<userId>'. The namespaced forms keep a
+  // numeric publicId from colliding with another user's userId.
   function isValidSid(sid) {
     if (typeof sid !== 'string' || !sid || sid.length > 160) return false;
     if (sid.indexOf('/') !== -1 || /[\x00-\x1f\x7f]/.test(sid)) return false;
-    return sid.indexOf(':') === -1 || /^u:[A-Za-z0-9_-]+$/.test(sid);
+    return sid.indexOf(':') === -1 ||
+      /^u:(?:[A-Za-z0-9_-]+|pub:[A-Za-z0-9_-]{1,64}|uid:\d+)$/.test(sid);
   }
   function forkSid(userId, publicId) {
     const p = validPublicId(publicId);
-    if (p) return 'u:' + p;
+    if (p) return 'u:pub:' + p;
     const u = validUserId(userId);
-    return u ? 'u:' + u : null;
+    return u ? 'u:uid:' + u : null;
   }
   function identityOf(rec) {
     if (!rec || typeof rec !== 'object') return null;
@@ -234,8 +238,10 @@
     return String(srcMeta.deviceId || '') > String(dstMeta.deviceId || '');
   }
   function accountGroupKey(account) {
-    try { return encodeURIComponent(decodeURIComponent(String(account)).toLowerCase()); }
-    catch (_) { return String(account).toLowerCase(); }
+    // Always return an encoded lowercase key, even for a malformed percent
+    // sequence (treated as already-bare), so it stays consistent with the
+    // nameKey() keys the rest of the registry uses.
+    return encodeURIComponent(displayNameFor(account).toLowerCase());
   }
   function displayNameFor(account) {
     try { return decodeURIComponent(String(account)); } catch (_) { return String(account); }
