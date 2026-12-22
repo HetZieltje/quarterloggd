@@ -3,6 +3,51 @@
 Releases of the `qs-sync-server` package in this directory. The root
 `CHANGELOG.md` covers the extension and cross-cutting releases.
 
+## 2.8.4
+
+- Schema: migration 0011 no longer aborts on a legacy `game_id` that starts
+  with a digit but is not all digits ("12abc" passed the old
+  `GLOB '[0-9]*'` CHECK). Every copied id is normalized through SQLite's
+  integer cast, which reads the leading digit run, and an id with no leading
+  digit at all is skipped rather than folded into game 0. Same
+  clamp-don't-abort policy as 0004. The `WHERE` filter runs inside the ranking
+  sub-select, so a skipped row cannot take its partition's first slot and drop
+  the canonical rows ranked below it.
+- Schema: new migration 0014 recounts `users.ratings_count` from the rows
+  themselves. It repairs accounts whose count drifted while 0012 and 0013 were
+  being applied, and being a plain recount it is safe to run more than once.
+  Apply it after the worker deploy. Migration 0013's header now records that
+  rollout order and the write cost of its triggers.
+- Push: records the per-user cap rejects are re-checked in chunks of 99 game
+  ids instead of one query per rejected record, so a full 500-record push costs
+  about six extra queries rather than five hundred.
+- Rate limits: an IPv4-mapped IPv6 address keeps its IPv4 caller as the bucket
+  key, so IPv4 clients behind such an address no longer share one bucket. The
+  `/64` collapse still applies to genuine IPv6 callers.
+- Rate limits: a counter never moves its window backwards. A request that
+  computed the previous window before the boundary but runs after the rollover
+  adds to the new window instead of resetting it, and the stored `window_start`
+  stays at the newer window.
+- Cron: every purge delete is bounded by a row chunk (20,000 rows for
+  challenges, nonces and rate keys, 10,000 for tombstones, which cost two
+  writes each through the 0013 trigger). A day of accumulated rows can then
+  exceed the free daily write budget without failing the whole purge and
+  leaving nothing deleted.
+- Verify: revoked device rows are capped at 64 per user, evicting the oldest
+  revoked rows before a fresh device row is inserted, so repeated re-verify
+  cannot grow `devices` without bound.
+- Deletes: the hard delete of a revoked device runs its per-device cleanup only
+  when the delete matched a revoked row, so a device re-verified in the
+  meantime keeps its fresh row and keys.
+- Verify-pow: the pinned host and path guard runs before the response body is
+  read, so a document that landed off the pin costs no body bytes.
+- Tests: the legacy six-field request canonical is asserted on both sides of
+  its deprecation cutoff; a stranger list sharing the slug no longer hides the
+  pinned owner's card in the turbo search; the signed tier's per-IP ceiling is
+  asserted on top of the per-device budget; and a new `test/unit/sql.test.js`
+  runs migrations 0011 and 0014 and the rate-limit statements against real
+  SQLite.
+
 ## 2.8.3
 
 - Push: `users.ratings_count` is now maintained by AFTER INSERT/UPDATE/DELETE

@@ -144,10 +144,33 @@ function normalizeIp(ip) {
   try {
     const parts = expandIpv6(ip);
     if (!parts) return ip;
+    const mapped = ipv4MappedTail(parts);
+    if (mapped) return mapped;
     return `${parts.slice(0, 4).map((h) => h.toString(16)).join(':')}::/64`;
   } catch {
     return ip;
   }
+}
+
+/**
+ * The embedded IPv4 of an IPv4-mapped address (::ffff:0:0/96), as a dotted
+ * quad, or null. Such an address IS an IPv4 caller: collapsing it to its
+ * /64 would put every IPv4 client that ever arrives in that form into the
+ * single bucket 0:0:0:0::/64, throttling all of them together. Only the
+ * ::ffff: form counts - '::1.2.3.4' and '::1' share the same leading zero
+ * groups, and the latter is a real IPv6 host.
+ */
+function ipv4MappedTail(groups) {
+  if (groups[5] !== 0xffff) return null;
+  for (let i = 0; i < 5; i++) {
+    if (groups[i] !== 0) return null;
+  }
+  return [
+    (groups[6] >> 8) & 0xff,
+    groups[6] & 0xff,
+    (groups[7] >> 8) & 0xff,
+    groups[7] & 0xff,
+  ].join('.');
 }
 
 /**

@@ -397,7 +397,7 @@ describe('POST /v1/verify', () => {
     expect(requests.filter((r) => r.path === `/u/${username}/reviews/`).length).toBe(1);
   });
 
-  it('caps outbound profile fetches at 3 per verify attempt', async () => {
+  it(`caps outbound profile fetches at MAX_FETCHES_PER_VERIFY (${MAX_FETCHES_PER_VERIFY}) per verify attempt`, async () => {
     const username = nextUsername('fetchcap');
     const token = freshToken();
     // Every surface is anti-bot blocked: the ladder must stop at the budget.
@@ -1486,6 +1486,26 @@ describe('POST /v1/verify carrier list_title (Read A)', () => {
       .bind(token)
       .first();
     expect(challenge.used_at).toBeNull();
+  });
+
+  it('prefers the pinned owner card when a stranger list shares the slug', async () => {
+    const username = nextUsername('readapref');
+    const canonical = username.charAt(0).toUpperCase() + username.slice(1);
+    // The fake search returns the stranger's card FIRST: the real search order
+    // is not the pinned owner's, and taking the first slug match would report
+    // username_changed for a legitimate owner.
+    const { res, data, token } = await readA(username, {
+      ownerHref: canonical,
+      extraCards: [{ owner: 'Stranger' }],
+    });
+
+    expect(res.status).toBe(200);
+    expect(data.username).toBe(canonical);
+    const challenge = await testEnv.DB
+      .prepare('SELECT used_at FROM verify_challenges WHERE token = ?')
+      .bind(token)
+      .first();
+    expect(challenge.used_at).toBeGreaterThan(0);
   });
 
   it('verifies even when the list PAGE is Anubis-walled (the turbo surface is Anubis-free)', async () => {

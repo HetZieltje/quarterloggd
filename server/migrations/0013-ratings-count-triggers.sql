@@ -6,6 +6,22 @@
 -- atomic with the row write itself, so every path (push, tombstone, cron
 -- purge, account delete, future writers) stays correct without app code.
 -- An UPDATE that moves a row between users adjusts both sides.
+--
+-- Rollout order: the worker that stopped doing app-level count updates ships
+-- in the same release as this migration, and the two cannot be ordered so
+-- that neither window is wrong - with the triggers live while the old worker
+-- still increments, a new row is counted twice, and with the new worker live
+-- while the triggers are missing, nothing counts at all. Migration 0014 is
+-- the recount that runs AFTER the worker deploy and repairs whatever the
+-- overlap window did to the count. Apply it last, and re-run it whenever the
+-- two sides are suspected to have diverged: it is a plain recount and safe to
+-- repeat.
+--
+-- Write cost: every ratings row write now also writes its users row. A
+-- full-corpus operation pays for it - deleting a 100,000-row account writes
+-- 200,000 rows, and a large tombstone purge writes two per tombstone - which
+-- is why the cron purge deletes in bounded chunks (src/index.js) instead of
+-- draining the whole table in one run.
 
 CREATE TRIGGER IF NOT EXISTS ratings_count_insert
 AFTER INSERT ON ratings

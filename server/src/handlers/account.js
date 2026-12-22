@@ -30,6 +30,13 @@ export async function handleDeleteAccount(request, env, now, auth) {
   // One atomic batch: a failure midway can no longer leave a half-deleted
   // account (ratings without a user, orphaned devices). Order matters while
   // the child rows still reference the user row.
+  //
+  // Cost note: the ratings_count delete trigger (migration 0013) writes the
+  // users row once per deleted rating, so this is two row writes per rating -
+  // a corpus at the 100,000-row cap needs 200,000 writes against the D1 Free
+  // daily budget. Deleting the user row first would make those trigger updates
+  // no-ops, but that ordering depends on D1 not enforcing the ratings -> users
+  // foreign key, which is not guaranteed, so the child rows go first.
   const statements = [
     db.prepare('DELETE FROM ratings WHERE user_id = ?').bind(userId),
     db.prepare('DELETE FROM devices WHERE user_id = ?').bind(userId),

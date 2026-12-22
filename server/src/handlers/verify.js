@@ -250,6 +250,41 @@ function newPublicId() {
 export const MAX_DEVICES_PER_USER = 32;
 
 /**
+ * Total device rows a user may hold, revoked ones included. The cap above
+ * counts live rows only, so revoked rows would otherwise accumulate for as
+ * long as the account lives: a client that churns device ids (bind, revoke,
+ * bind again) grows the row count without bound, and every row is returned by
+ * GET /v1/me, scanned by the live-device cap subquery and cleaned up
+ * statement-by-statement on account deletion. Binding a device past this total
+ * evicts the oldest revoked rows instead (evictOldestRevokedDevices). 64 leaves
+ * room for the 32 live slots plus 32 revoked ones.
+ */
+export const MAX_DEVICE_ROWS_PER_USER = 64;
+
+/**
+ * Delete the oldest revoked device rows of `userId` so the user is one row
+ * short of `maxRows` (the row about to be inserted fits). A no-op while the
+ * user is under the cap or holds no revoked rows. The evicted rows' nonces and
+ * device-keyed rate buckets are left to their normal expiry purge: both fail
+ * closed for a reused device id (an old nonce cannot be replayed, a spent
+ * bucket is not reopened) and the cron removes them within hours.
+ */
+async function evictOldestRevokedDevices(db, userId, maxRows) {
+  await db
+    .prepare(
+      `DELETE FROM devices
+       WHERE id IN (
+         SELECT id FROM devices
+         WHERE user_id = ? AND revoked_at IS NOT NULL
+         ORDER BY created_at ASC, id ASC
+         LIMIT (SELECT MAX(0, (SELECT COUNT(*) FROM devices WHERE user_id = ?) - ? + 1))
+       )`,
+    )
+    .bind(userId, userId, maxRows)
+    .run();
+}
+
+/**
  * Rename recovery write (section 5.1): re-attach an unverified user
  * (username_key NULL) to the challenge's free name. The conditional update
  * loses to a concurrent squat: zero rows changed -> 409 (token already
@@ -711,6 +746,12 @@ export async function finalizeBinding(opts) {
         .bind(userId, challenge.pubkey_jwk, now, deviceId)
         .run();
     } else {
+      // Revoked rows are kept (GET /v1/me lists them) but bounded: a client
+      // that churns device ids would otherwise grow the user's rows forever,
+      // and every one of them is returned by /v1/me, scanned by the cap
+      // subquery above and cleaned up statement-by-statement on account
+      // deletion. Evict the oldest revoked rows to make room for this bind.
+      await evictOldestRevokedDevices(db, userId, MAX_DEVICE_ROWS_PER_USER);
       // Single-statement cap + conflict guard: the WHERE subquery makes the
       // per-user device count atomic with the insert (no check-then-insert
       // race), and ON CONFLICT DO NOTHING turns a concurrent same-deviceId

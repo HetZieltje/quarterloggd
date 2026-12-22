@@ -49,6 +49,13 @@ export function retryAfterSeconds(now, windowMs = HOUR_MS) {
 /**
  * Count one request against a bucket. Resets the counter when the window has
  * rolled over. Returns { allowed, count, retryAfter }.
+ *
+ * The window never moves backwards. A request that computed its window before
+ * an hour boundary but runs after one that already opened the next window
+ * would otherwise write the old window_start back and reset the new window's
+ * count to 1, granting a fresh budget for every straddling request. A late
+ * request instead over-counts the window that is already open: the safe
+ * direction.
  */
 export async function checkAndIncrement(db, bucket, now, limit, windowMs = HOUR_MS) {
   const ws = windowStart(now, windowMs);
@@ -59,9 +66,9 @@ export async function checkAndIncrement(db, bucket, now, limit, windowMs = HOUR_
     .prepare(
       `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, 1)
        ON CONFLICT(bucket) DO UPDATE SET
-         count = CASE WHEN rate_counters.window_start = excluded.window_start
-                      THEN rate_counters.count + 1 ELSE 1 END,
-         window_start = excluded.window_start
+         count = CASE WHEN rate_counters.window_start < excluded.window_start
+                      THEN 1 ELSE rate_counters.count + 1 END,
+         window_start = MAX(rate_counters.window_start, excluded.window_start)
        RETURNING count`,
     )
     .bind(bucket, ws)
@@ -128,15 +135,30 @@ export async function checkDistinctUsername(db, key, usernameKey, now, limit) {
  * Purge stale windows and membership rows (cron + defensive).
  * The window_start/hour_start indexes (migration 0008) keep both DELETEs
  * off a full table scan.
+ *
+ * Each delete is bounded to `chunkRows`: one day of abuse can expire more
+ * rows than the D1 Free daily rows-written budget, and an over-budget
+ * statement fails and rolls back, purging nothing until the next run. The
+ * rows left behind are already expired, so they cost storage only.
  */
-export async function purgeRateLimits(db, now) {
+export const RATE_LIMIT_PURGE_CHUNK = 20_000;
+
+export async function purgeRateLimits(db, now, chunkRows = RATE_LIMIT_PURGE_CHUNK) {
   await db
-    .prepare('DELETE FROM rate_counters WHERE window_start < ?')
-    .bind(now - 2 * HOUR_MS)
+    .prepare(
+      `DELETE FROM rate_counters WHERE rowid IN (
+         SELECT rowid FROM rate_counters WHERE window_start < ? LIMIT ?
+       )`,
+    )
+    .bind(now - 2 * HOUR_MS, chunkRows)
     .run();
   await db
-    .prepare('DELETE FROM rate_reads_seen WHERE hour_start < ?')
-    .bind(now - HOUR_MS)
+    .prepare(
+      `DELETE FROM rate_reads_seen WHERE rowid IN (
+         SELECT rowid FROM rate_reads_seen WHERE hour_start < ? LIMIT ?
+       )`,
+    )
+    .bind(now - HOUR_MS, chunkRows)
     .run();
 }
 

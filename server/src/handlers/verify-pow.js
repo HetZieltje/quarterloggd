@@ -147,6 +147,14 @@ export async function handleVerifyPowBegin(request, env, now) {
       cache: 'no-store', // never persisted, never cached
       signal: AbortSignal.timeout(fetchTimeoutMs(env)),
     });
+    // A redirect must never steer the challenge: the landed URL must keep the
+    // pinned target's host AND path (the same guard the relayed read applies),
+    // or a redirect could store a challenge minted by an arbitrary host or
+    // page. Checked BEFORE the body is read (as anubis.js does), so a document
+    // that landed off the pin is never buffered at all.
+    if (res.status === 200 && !landedOnPinnedPath(res, targetUrl)) {
+      return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
+    }
     if (res.status === 200) html = await readTextCapped(res);
   } catch {
     return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
@@ -158,14 +166,6 @@ export async function handleVerifyPowBegin(request, env, now) {
     return jsonError('token_not_found', request, env, 404);
   }
   if (res.status !== 200) {
-    return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
-  }
-
-  // A redirect must never steer the challenge: the landed URL must keep the
-  // pinned target's host AND path (the same guard the relayed read applies),
-  // or a redirect could store a challenge minted by an arbitrary host or
-  // page.
-  if (!landedOnPinnedPath(res, targetUrl)) {
     return jsonError('retry_later', request, env, 503, {}, { 'retry-after': '30' });
   }
 

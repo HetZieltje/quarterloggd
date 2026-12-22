@@ -342,6 +342,13 @@ export async function handlePostRatings(request, env, now, auth) {
   // observes the count left by the inserts before it.
   const results = statements.length ? await env.DB.batch(statements) : [];
   const staleIds = [];
+  // Fresh inserts the batch refused: each is either at the cap or lost to a
+  // concurrent insert of the same game. Resolved with one chunked existence
+  // read after the loop, not one query per record: a full 500-record push at
+  // the cap is exactly the state this guard exists for, and 500 follow-up
+  // SELECTs would blow the per-invocation D1 query ceiling before the
+  // rejections were ever reported.
+  const capCandidates = [];
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
     const meta = statementMeta[i];
@@ -352,33 +359,45 @@ export async function handlePostRatings(request, env, now, auth) {
         ((result.meta && result.meta.changes > 0) ||
           (Array.isArray(result.results) && result.results.length > 0)),
     );
-    if (!wrote && meta.isNew) {
-      // A fresh insert can only fail on the cap guard - unless a concurrent
-      // push inserted the same game between the existence read and this
-      // batch, in which case the conflict-update's LWW guard rejected it.
-      // One follow-up read tells the two apart (failures are rare, so the
-      // extra query costs nothing on the hot path).
-      const survivor = await env.DB
-        .prepare('SELECT 1 FROM ratings WHERE user_id = ? AND game_id = ?')
-        .bind(userId, meta.gameId)
-        .first();
-      if (!survivor) {
-        rejected.push({ gameId: meta.gameId, reason: 'user_cap' });
-        continue;
-      }
+    if (wrote) {
+      accepted++;
+      continue;
+    }
+    if (!meta.isNew) {
+      // An update-shaped statement that wrote nothing is the LWW guard: the
+      // server kept an existing newer value. accepted stays "valid record
+      // processed" (clients rely on it), so a stale record counts there too;
+      // stale/staleIds tell them the server kept the other value instead.
       stale++;
       staleIds.push(meta.gameId);
       accepted++;
       continue;
     }
-    if (!wrote) {
-      stale++;
-      staleIds.push(meta.gameId);
+    capCandidates.push(meta.gameId);
+  }
+  for (let i = 0; i < capCandidates.length; i += 99) {
+    const chunk = capCandidates.slice(i, i + 99);
+    const rows = await env.DB
+      .prepare(
+        `SELECT game_id FROM ratings WHERE user_id = ? AND game_id IN (${chunk
+          .map(() => '?')
+          .join(', ')})`,
+      )
+      .bind(userId, ...chunk)
+      .all();
+    const nowExisting = new Set(rows.results.map((row) => row.game_id));
+    for (const gameId of chunk) {
+      if (nowExisting.has(gameId)) {
+        // A concurrent push inserted the same game between the existence read
+        // above and this batch, so the conflict-update's LWW guard rejected
+        // this record: the server kept the row that won.
+        stale++;
+        staleIds.push(gameId);
+        accepted++;
+        continue;
+      }
+      rejected.push({ gameId, reason: 'user_cap' });
     }
-    // accepted stays "valid record processed" (clients rely on it), so a
-    // stale record counts here exactly as before; stale/staleIds tell them
-    // the server kept an existing newer value instead.
-    accepted++;
   }
 
   // serverNow lets the client anchor its push clock reconciliation on the

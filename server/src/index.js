@@ -11,6 +11,21 @@ import { route } from './router.js';
 import { purgeRateLimits } from './ratelimit.js';
 import { NONCE_PURGE_MS, TOMBSTONE_RETENTION_MS } from './lww.js';
 
+// Rows each purge delete may remove in one run. D1 Free allows 100,000 rows
+// written per day, and a ratings delete also writes the users row through the
+// 0013 trigger, so an unbounded purge of a day's abuse backlog could exceed
+// the budget, fail and roll the whole batch back - purging nothing and leaving
+// the storage growth in place until the next run. Bounding each delete leaves
+// the rest for the next run: every one of these rows is already expired, so
+// keeping it costs storage only, never correctness (an expired challenge is
+// still rejected, a stale rate window is never read again, and a tombstone
+// that outlives retention only makes an in-retention peer's pull bigger).
+export const CHALLENGE_PURGE_CHUNK = 20_000;
+export const NONCE_PURGE_CHUNK = 20_000;
+// The ratings delete writes two rows per tombstone (the delete trigger), so
+// its chunk is half the others.
+export const TOMBSTONE_PURGE_CHUNK = 10_000;
+
 export async function runCron(env, now) {
   const db = env.DB;
   const tombstoneCutoff = now - TOMBSTONE_RETENTION_MS;
@@ -20,7 +35,8 @@ export async function runCron(env, now) {
     // Expired challenges: the TTL delete also removes used rows, which always
     // expire within 15 minutes of issuance. A used_at predicate would only
     // match fabricated rows and scan without an index.
-    db.prepare('DELETE FROM verify_challenges WHERE expires_at < ?').bind(now),
+    db.prepare('DELETE FROM verify_challenges WHERE rowid IN (SELECT rowid FROM verify_challenges WHERE expires_at < ? LIMIT ?)')
+      .bind(now, CHALLENGE_PURGE_CHUNK),
     // Tombstones past the documented 90-day retention. A device that has not
     // pulled within retention degrades to a full pull (lww.js shouldFullPull),
     // so the delete can never be missed by an in-retention peer. received_at,
@@ -29,10 +45,12 @@ export async function runCron(env, now) {
     // this predicate, so the scan stays on stars = 0 rows. The ratings_count
     // triggers (migration 0013) decrement users.ratings_count for each row
     // deleted here, so no manual count fix-up runs.
-    db.prepare('DELETE FROM ratings WHERE stars = 0 AND received_at < ?').bind(tombstoneCutoff),
+    db.prepare('DELETE FROM ratings WHERE rowid IN (SELECT rowid FROM ratings WHERE stars = 0 AND received_at < ? LIMIT ?)')
+      .bind(tombstoneCutoff, TOMBSTONE_PURGE_CHUNK),
     // Nonces older than 15 min; the only purge site (auth no longer deletes
     // per request).
-    db.prepare('DELETE FROM nonces WHERE seen_at < ?').bind(now - NONCE_PURGE_MS),
+    db.prepare('DELETE FROM nonces WHERE rowid IN (SELECT rowid FROM nonces WHERE seen_at < ? LIMIT ?)')
+      .bind(now - NONCE_PURGE_MS, NONCE_PURGE_CHUNK),
   ]);
   // Stale rate-limit windows and membership rows.
   await purgeRateLimits(db, now);

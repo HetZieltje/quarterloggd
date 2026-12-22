@@ -17,6 +17,7 @@ import {
   READ_ANON_USERNAMES_PER_HOUR,
   READ_SIGNED_PER_HOUR,
   READ_SIGNED_USERNAMES_PER_HOUR,
+  READ_SIGNED_PER_IP_PER_HOUR,
   HOUR_MS,
 } from '../../src/ratelimit.js';
 
@@ -368,6 +369,45 @@ describe('read tier rate limits', () => {
     });
     expect(fresh.status).toBe(429);
     expect((await fresh.json()).error).toBe('too_many_usernames');
+  });
+
+  it('charges the signed tier per-IP ceiling on top of the per-device budget', async () => {
+    const bound = await sharerWithRating();
+    const now = Date.now();
+    const hourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+
+    // The device's own bucket is fresh, so only the shared per-IP ceiling can
+    // reject this read: device ids are client-chosen, and without the ceiling
+    // one IP could mint unlimited ids and bypass every per-device limit.
+    await testEnv.DB.prepare(
+      `INSERT INTO rate_counters (bucket, window_start, count) VALUES (?, ?, ?)
+       ON CONFLICT(bucket) DO UPDATE SET count = ?`,
+    )
+      .bind(
+        `rip:unknown:${hourStart}`,
+        hourStart,
+        READ_SIGNED_PER_IP_PER_HOUR,
+        READ_SIGNED_PER_IP_PER_HOUR,
+      )
+      .run();
+
+    const res = await signedFetch({
+      method: 'GET',
+      pathAndQuery: `/v1/users/${bound.username.toLowerCase()}/ratings`,
+      body: null,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+    });
+    expect(res.status).toBe(429);
+    expect((await res.json()).error).toBe('too_many_reads');
+    expect(res.headers.get('retry-after')).toBeTruthy();
+
+    // The per-device bucket was not charged by the rejected read.
+    const device = await testEnv.DB
+      .prepare('SELECT count FROM rate_counters WHERE bucket = ?')
+      .bind(`r:dev:${bound.deviceId}:${hourStart}`)
+      .first();
+    expect(device).toBeFalsy();
   });
 
   it('a request with malformed signing headers is rejected, not downgraded to anonymous', async () => {

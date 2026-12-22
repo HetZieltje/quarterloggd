@@ -19,6 +19,7 @@ import {
 import { generateKeyPair } from '../../src/canonical.js';
 import { MAX_SIGNED_BODY_BYTES } from '../../src/http.js';
 import { CLOCK_WINDOW_MS, NONCE_PURGE_MS } from '../../src/lww.js';
+import { LEGACY_REQUEST_CANONICAL_CUTOFF_MS } from '../../src/auth.js';
 
 beforeEach(async () => {
   await adminReset();
@@ -324,6 +325,64 @@ describe('auth middleware', () => {
     });
     expect(replay.status).toBe(401);
     expect((await replay.json()).error).toBe('replayed_nonce');
+  });
+
+  it('accepts the six-field legacy request canonical while the transition window is open', async () => {
+    const bound = await bindDevice({ username: nextUsername('legacyreq') });
+
+    // A pre-2.5.12 client signs the six-line canonical with no origin line:
+    // the server must rebuild that exact shape from the request's own fields
+    // and accept it, not only the current seven-field form.
+    const { headers, canonical } = await signRequest({
+      method: 'GET',
+      pathAndQuery: '/v1/me',
+      body: null,
+      deviceId: bound.deviceId,
+      keyPair: bound.keyPair,
+      origin: null,
+    });
+    expect(canonical.split('\n')).toHaveLength(6);
+
+    const res = await fetchWorker('GET', '/v1/me', { headers });
+    expect(res.status).toBe(200);
+    expect((await res.json()).userId).toBe(bound.userId);
+  });
+
+  it('stops accepting the six-field legacy canonical exactly at the deprecation cutoff', async () => {
+    const bound = await bindDevice({ username: nextUsername('legacycut') });
+    const realNow = Date.now;
+
+    const legacyRequest = async () => {
+      const { headers } = await signRequest({
+        method: 'GET',
+        pathAndQuery: '/v1/me',
+        body: null,
+        deviceId: bound.deviceId,
+        keyPair: bound.keyPair,
+        origin: null,
+      });
+      return fetchWorker('GET', '/v1/me', { headers });
+    };
+
+    // One millisecond before the cutoff the legacy form still verifies.
+    Date.now = () => LEGACY_REQUEST_CANONICAL_CUTOFF_MS - 1;
+    try {
+      expect((await legacyRequest()).status).toBe(200);
+    } finally {
+      Date.now = realNow;
+    }
+
+    // At the cutoff it is rejected: only the seven-field form verifies. The
+    // branch could invert (a >= instead of a <) and every other test would
+    // still pass, so the boundary is asserted here.
+    Date.now = () => LEGACY_REQUEST_CANONICAL_CUTOFF_MS;
+    try {
+      const res = await legacyRequest();
+      expect(res.status).toBe(401);
+      expect((await res.json()).error).toBe('invalid_signature');
+    } finally {
+      Date.now = realNow;
+    }
   });
 
   it('updates last_seen_at on authenticated requests', async () => {

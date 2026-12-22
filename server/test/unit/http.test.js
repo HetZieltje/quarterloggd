@@ -61,6 +61,32 @@ test('clientIp collapses IPv6 addresses to their /64 prefix', () => {
   assert.equal(d, '2001:db8:1:2::/64');
 });
 
+test('clientIp keeps an IPv4-mapped IPv6 address as its IPv4 caller', () => {
+  // ::ffff:0:0/96 is an IPv4 address in IPv6 clothing. Collapsing it to its
+  // /64 would put every IPv4 caller in that form into the one bucket
+  // 0:0:0:0::/64 - the same bucket as ::1 - and throttle them all together.
+  assert.equal(
+    clientIp(ipRequest({ 'cf-connecting-ip': '::ffff:203.0.113.7' })),
+    '203.0.113.7',
+  );
+  // The fully expanded hex form maps to the same caller.
+  assert.equal(
+    clientIp(ipRequest({ 'cf-connecting-ip': '0:0:0:0:0:ffff:cb00:7107' })),
+    '203.0.113.7',
+  );
+  // Two different IPv4 callers stay in different buckets.
+  assert.notEqual(
+    clientIp(ipRequest({ 'cf-connecting-ip': '::ffff:203.0.113.7' })),
+    clientIp(ipRequest({ 'cf-connecting-ip': '::ffff:198.51.100.9' })),
+  );
+  // ::1 is a real IPv6 host, not a mapped IPv4 one: it keeps its /64 key and
+  // no longer shares it with an IPv4 caller.
+  assert.equal(clientIp(ipRequest({ 'cf-connecting-ip': '::1' })), '0:0:0:0::/64');
+  // The v4-compatible form (::1.2.3.4) is not the mapped form and stays a
+  // /64 key.
+  assert.equal(clientIp(ipRequest({ 'cf-connecting-ip': '::203.0.113.7' })), '0:0:0:0::/64');
+});
+
 test('clientIp leaves IPv4 and unparseable values untouched', () => {
   assert.equal(clientIp(ipRequest({ 'cf-connecting-ip': '203.0.113.7' })), '203.0.113.7');
   assert.equal(clientIp(ipRequest({})), 'unknown');

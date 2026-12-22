@@ -23,6 +23,7 @@ import challengesExpirySql from '../../migrations/0010-challenges-by-expiry.sql?
 import ratingsGameIdSql from '../../migrations/0011-ratings-game-id-check.sql?raw';
 import ratingsCountSql from '../../migrations/0012-user-ratings-count.sql?raw';
 import ratingsTriggersSql from '../../migrations/0013-ratings-count-triggers.sql?raw';
+import ratingsCountRecountSql from '../../migrations/0014-ratings-count-recount.sql?raw';
 
 function splitStatements(sql) {
   const cleaned = sql.replace(/--[^\n]*/g, '');
@@ -47,7 +48,7 @@ function splitStatements(sql) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql, ratingsFloorSql, publicIdSql, ratingsReceivedSql, ratingsTombstoneSql, ratelimitPurgeSql, siteUserIdSql, challengesExpirySql, ratingsGameIdSql, ratingsCountSql, ratingsTriggersSql]) {
+  for (const sql of [schemaSql, rateLimitsSql, anubisPowSql, ratingsFloorSql, publicIdSql, ratingsReceivedSql, ratingsTombstoneSql, ratelimitPurgeSql, siteUserIdSql, challengesExpirySql, ratingsGameIdSql, ratingsCountSql, ratingsTriggersSql, ratingsCountRecountSql]) {
     for (const stmt of splitStatements(sql)) {
       await env.DB.prepare(stmt).run();
     }

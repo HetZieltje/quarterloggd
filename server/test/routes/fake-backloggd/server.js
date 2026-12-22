@@ -147,9 +147,15 @@ function htmlForTurboListCard(list) {
 }
 
 function htmlForTurbo(lists, query) {
-  const cards = lists
-    .filter((l) => !l.hidden && l.title.toLowerCase().includes(query))
-    .map(htmlForTurboListCard);
+  const cards = [];
+  for (const l of lists) {
+    if (l.hidden || !l.title.toLowerCase().includes(query)) continue;
+    // Extra cards first: they model other accounts' lists sharing this slug,
+    // returned by the search ahead of the owner's own card. The real search
+    // order is not the pinned owner's, and the server must prefer the owner.
+    for (const extra of l.extraCards) cards.push(htmlForTurboListCard(extra));
+    cards.push(htmlForTurboListCard(l));
+  }
   return [
     '<turbo-stream action="append" target="search-results"><template>',
     '\t',
@@ -231,6 +237,15 @@ export function createFakeBackloggdServer() {
       ownerHref: fixture.ownerHref || owner,
       ownerCanonical: fixture.ownerCanonical || null,
       title: String(fixture.title),
+      // Other accounts' lists that share this slug (same title, different
+      // owner). Rendered into the turbo search only; the list page still
+      // resolves by its own owner.
+      extraCards: (Array.isArray(fixture.extraCards) ? fixture.extraCards : []).map((card) => ({
+        slug,
+        owner: String(card.owner || '').toLowerCase(),
+        ownerHref: card.ownerHref || String(card.owner || ''),
+        title: String(fixture.title),
+      })),
       notFound: Boolean(fixture.notFound),
       hidden: Boolean(fixture.hidden),
       redirectTo: fixture.redirectTo || null,

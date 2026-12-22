@@ -447,8 +447,9 @@ Migration (runs once per scope, on first sync-mode enable, after the account is 
     );
 
 Migrations are numbered SQL files in `server/migrations/`; the shipped schema is the sum of
-0001 through 0013 (0004 raised the minimum rating from 0.25 to 0.5, 0011 tightened
-`game_id` to canonical decimal and rebuilt the table).
+0001 through 0014 (0004 raised the minimum rating from 0.25 to 0.5, 0011 tightened
+`game_id` to canonical decimal and rebuilt the table, 0014 recounts `ratings_count` to
+repair drift from the 0012/0013 rollout).
 
 No cookies, passwords, Backloggd content or log ids are ever stored. Ratings and devices
 are attached to `users.id`; a rename never moves or deletes rows.

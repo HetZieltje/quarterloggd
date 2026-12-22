@@ -528,8 +528,9 @@ describe('pull semantics: since, cursor, caps', () => {
 
   it('enforces the 100,000-ratings per-user cap', async () => {
     const bound = await makeUser();
-    // Seed exactly 100,000 rows via a recursive CTE. The per-user count is
-    // maintained by the write paths, so a direct seed must set it too.
+    // Seed exactly 100,000 rows via a recursive CTE. Migration 0013's insert
+    // trigger counts every row this statement writes, so the explicit set
+    // below is a floor rather than the only source of the count.
     await testEnv.DB.prepare(
       `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x < 100000)
        INSERT INTO ratings (user_id, game_id, stars, updated_at, received_at, device_id)
