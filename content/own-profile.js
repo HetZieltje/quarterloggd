@@ -3943,6 +3943,14 @@
               const v = validStoredStars(items[prefix + gid]);
               if (v != null) stale.set(gid, v);
             });
+            try {
+              chrome.storage.local.set({
+                bgd_qs_dbg_profile_retire: JSON.stringify({
+                  scope: scope, unionSize: union.size, absent: absent.length,
+                  retired: [...stale.keys()],
+                }),
+              });
+            } catch (_) {}
             if (!stale.size) return;
             const ids = [...stale.keys()];
             chrome.storage.local.get(ids.map(gid => prefix + gid), again => {
@@ -3956,8 +3964,16 @@
             });
             return;
           }
-          fetchTabGids(tabs[idx++], set => {
-            if (!set) { captureReconcileKey = ''; return; } // unknown: retry next scan
+          const tab = tabs[idx++];
+          fetchTabGids(tab, set => {
+            if (!set) {
+              try {
+                chrome.storage.local.set({
+                  bgd_qs_dbg_profile_retire: JSON.stringify({ scope: scope, failedTab: tab, unionSize: union.size, absent: absent.length }),
+                });
+              } catch (_) {}
+              captureReconcileKey = ''; return; // unknown: retry next scan
+            }
             set.forEach(g => union.add(g));
             next();
           });
