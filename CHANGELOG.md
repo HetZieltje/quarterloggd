@@ -2,6 +2,15 @@
 
 ### Changed
 
+- (2.8.124) Deleting a game from the site now actually retires its capture and
+  drops it from the personal ratings histogram. The cross-tab absence proof
+  walked the played collection's pagination by reading the next-page frame's
+  src, but that src carries the HTML entity for its query separator, so used
+  raw it dropped the page parameter and re-fetched the same page forever until
+  the hop limit marked the union unknown and the retirement never ran. The frame
+  src is now decoded before resolving and a frame that repeats the current URL
+  ends the chain, so the union of the four status tabs resolves, the deleted
+  game's capture is removed and its tombstone is queued.
 - (2.8.123) The cross-tab absence proof now completes on a real collection: the
   per-tab reader remembered the "Showing N" total only from the page it last read,
   and the later turbo fragments carry no such subtitle, so an exhausted chain was

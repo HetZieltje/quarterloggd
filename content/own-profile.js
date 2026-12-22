@@ -3872,9 +3872,17 @@
           // Chain ended: complete when the site gave a readable total, unknown otherwise.
           if (!frame) { done(total != null ? seen : null); return; }
           if (hops >= 30) { done(null); return; }
-          hops++;
-          try { url = new URL(frame[1], location.href).href; }
+          // The frame src carries the HTML entity (&amp;) for its query separator;
+          // using it raw drops the page parameter and re-fetches the same page
+          // forever, so decode it before resolving. A frame that repeats the
+          // current URL is the same loop: end the chain with what we have.
+          const nextUrl = frame[1].replace(/&amp;/g, '&');
+          let resolved;
+          try { resolved = new URL(nextUrl, location.href).href; }
           catch (_) { done(null); return; }
+          if (resolved === url) { done(total != null ? seen : null); return; }
+          hops++;
+          url = resolved;
           step();
         })
         .catch(() => done(null));
